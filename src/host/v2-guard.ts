@@ -203,9 +203,11 @@ export interface BackgroundForceReport {
  * foreground `subagent` call blocks the lead for the whole child run, which is
  * the one thing the throughput mandate cannot survive — and on v2 background is
  * a first-class host capability (`subagent {background:true}` returns
- * immediately and the parent is notified when the child finishes), so nothing
- * has to be opted into at the environment level the way v1 needed
- * `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS`.
+ * immediately and the parent is notified when the child finishes). Host 2.3.0
+ * made that the DEFAULT for every dispatch; on 2.1.x / 2.2.x it stayed behind
+ * `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS`, which the installer sets for
+ * exactly those host versions. Nothing is opted into at the environment level
+ * on a 2.3.0+ host.
  *
  * `execute.before` takes a mutable `input` (docs say "inspect or REPLACE"; a
  * live host confirmed the write lands), so this is the honest place to enforce

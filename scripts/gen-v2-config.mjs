@@ -128,8 +128,10 @@ const V2_TEXT = [
    * `execute.before {tool:"subagent"}` and `permission.evaluate {action:"subagent"}`.
    * A mandate that names `task` points at a tool the role cannot call, which costs
    * the round it exists to save (the tm_ptc_run lesson, same shape).  And on v2
-   * `background` needs no operator flag — the plugin sets it on every dispatch —
-   * so the "pick the shape by rule" instruction is not a choice the model has.
+   * the plugin forces background on every dispatch, so the "pick the shape by
+   * rule" instruction is not a choice the model has.  Host 2.3.0 made background
+   * the host default; 2.1/2.2 need the installer-set environment flag, which is
+   * why the fork drops the version conditional instead of repeating it.
    */
   /* The section heading says `subagent` in the SOURCE now (the v1 personality is
    * gone, so nothing reads a v1 wording any more); the fork below still carries
@@ -137,19 +139,14 @@ const V2_TEXT = [
   ["delegation goes through the host's `task` — governed, visible, killable.", "delegation goes through the host's `subagent` — governed, visible, killable."],
   ["you will keep following up while they run → `task { background: true }`: the", "you will keep following up while they run → `subagent { background: true }`: the"],
   ["`task`. Do not choose background when you would only park waiting for it.",
-   "`subagent`. On this host the plugin forces `background: true` on EVERY dispatch, so this is not a choice you make, and the operator flag v1 needed does not exist here."],
-  ["Background needs the operator flag `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true`;",
-   "Assume the card is asynchronous: say who is running instead of pretending to block."],
+   "`subagent`. On this host the plugin forces `background: true` on EVERY dispatch, so this is not a choice you make."],
+  ["Background is the host default on 2.3.0 and later; older hosts expose it only\n  after the installer sets `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true`, so\n  never treat that flag as the switch you reason about;",
+   "Assume the card is asynchronous: say who is running instead of pretending to block;"],
   ["without it `task` only blocks, so say so rather than pretending to overlap.",
-   "There is no flag to check and no synchronous fallback to fall back on."],
+   "there is no flag to check and no synchronous fallback to fall back on."],
   ["A `task`\n  call with no `sessionID` creates a fresh child session", "A `subagent`\n  call with no `sessionID` creates a fresh child session"],
   ["a background `task` names its own session id", "a background `subagent` names its own session id"],
   ["a synchronous `task` call, so chaining waits", "a synchronous `subagent` call, so chaining waits"],
-  ["blocking on `task`", "blocking on `subagent`"],
-  ["FIRST there, because that is the only path with the domain allowlist, the\nper-request dialog and the R6 red lines; an MCP fetcher of the same page\nsilently skips all three (and dumps raw HTML into your context).  Fall to a",
-   "FIRST there, because that is the only path with the address red line (no\nmetadata / private-range fetch) and the threshold offload; an MCP fetcher of the\nsame page silently skips both (and dumps raw HTML into your context).  Fall to a"],
-  ["file tool at all (architect and researcher have no write/edit/bash; reviewer\n  has only the read-only bash, which refuses redirection). Pass the `session`",
-   "file tool at all (architect and researcher have no write / edit / shell, and\n  reviewer's shell is the host's own, classified per command). Pass the `session`"],
   /*
    * The LEDGER.  v2 gives a plugin no `todowrite` (V2_ONLY_ACTIONS names it as a
    * key with no v2 counterpart), so the mandate's tool is the one this plugin
@@ -166,11 +163,7 @@ const V2_TEXT = [
    "- Keep it LIVE: an item is `doing` while you or a dispatched child is\n  actually working it, and `done` only after its work is verified —"],
   ["genuinely are in `doing` at once; that is the intended shape, not a\n  violation of single-task focus (one worker, one `doing`).",
    "genuinely are `doing` at once; that is the intended shape, not a\n  violation of single-task focus (one worker, one `doing`)."],
-  ["- The goal travels with the work: it goes in the ledger, into every dispatch",
-   "- The goal travels with the work: it goes in `tm_ledger`, into every dispatch"],
   ["NO MANIFEST.md — your state memory is the ledger.", "NO MANIFEST.md — your state memory is `tm_ledger`."],
-  ["  ledger, dispatched to `implementer` with the exact finding text.",
-   "  ledger, dispatched to `implementer` with the exact finding text."],
   ["  list, lay out the merge structure,", "  ledger (`tm_ledger { action:\"list\" }` marks what the round finished), lay out the merge structure,"],
   ["Do NOT store task state or oversized content there — todo list and\nboard files own those.",
    "Do NOT store task state or oversized content there — the lead's `tm_ledger`\nand board files own those."],

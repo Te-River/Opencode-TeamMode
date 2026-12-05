@@ -151,6 +151,16 @@ const whitelist = (
   // The host's native `browser_*` catalog is the ONLY browser path now (the
   // self-built browser is retired).  Default DENY here; applyNetworkPermission
   // lifts it for the two network roles and the tester.
+  // `browser` is the ONE namespaced family that legitimately gets a named action:
+  // measured on 2.4.4 (`v2-surface` of run r-20261205-004056-a85e5a), `browser` DOES
+  // reach `permission.evaluate`.  The host's other new namespaced built-ins do NOT,
+  // which is why no triple is written for them and they are governed by tool NAME at
+  // `execute.before` instead — see `src/host/v2-hostns-gate.ts` (`HOST_NS_PREFIXES` is
+  // the single roster; a second list here would drift).  Evidence: `automation_*` never
+  // appeared among the evaluated actions, and `opencode_*` appeared for only one of two
+  // observed names (`opencode_list_mcp_events` yes, `opencode_worktree_list` no).  A
+  // triple for a name the host never evaluates claims a capability that does not exist
+  // (AGENTS.md red line), so this map stays silent about them on purpose.
   permission["browser"] = "deny"
   // Nobody creates sub-agents through us any more: a tm_dispatch child is a
   // session the user can neither open from a card nor stop from the UI, so

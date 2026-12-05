@@ -111,7 +111,7 @@ All of it is outside this repo; the installer prints what it changed and reads t
 - **Config entry** → `~/.config/opencode/opencode.jsonc` (created if missing; our entry is reclaimed from `opencode.json` — the two files merge, so exactly one Team entry is kept) — until you delete the line.
 - **Seven roles + six commands** → `~/.config/opencode/agents/*.md` and `~/.config/opencode/commands/*.md`, generated from the installed package (a 2.x plugin cannot create an agent, so this step is not optional).
 - **Default agent** → `default_agent: "Team"` written last, after the role files exist, and read back from disk.
-- **Not touched:** the host's npm cache and `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS` — 2.x runs background sub-agents natively, so no env flag is set.
+- **Not touched:** the host's npm cache and `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS` — 2.x runs background sub-agents natively (host **2.3.0** made background the default, and the installer's 2.x path never sets the flag), so no env flag is needed on the tested **2.4.x** host line.
 - **Undo:** delete the `plugins` line (optionally the generated `agents/` / `commands/` files) and restart.
 
 </details>
@@ -286,9 +286,9 @@ Scratch work is told to live in the OS temp dir and be deleted before a run repo
 
 That walk and precedence are the host's own config-layering rule, copied rather than invented. JSONC comments are masked at the byte level, so a commented-out key cannot read as live; a layer that fails to parse is skipped **whole**; a single bad key loses only itself, and unknown keys are warned about and never applied.
 
-**It writes itself.** When the global file is absent the plugin creates it — atomically, never overwriting an existing file — with all **65** registry keys present as *comments* under a one-line description. It parses to `{}` and sets nothing until you uncomment. `autoCreate: false` (or `TM_CONFIG_AUTOCREATE=off`) turns that off.
+**It writes itself.** When the global file is absent the plugin creates it — atomically, never overwriting an existing file — with all **60** registry keys present as *comments* under a one-line description. It parses to `{}` and sets nothing until you uncomment. `autoCreate: false` (or `TM_CONFIG_AUTOCREATE=off`) turns that off.
 
-**Red-line keys** (`envProtect`, `r6FineAsk`, `privateSpace`, `webfetchAllowedDomains`, `bashReadonlyAllowed`) are honored **only in the global or `system` layer**. A project file may set them; the value is ignored and reported, because a committed project config must not switch off a guard for everyone who clones the repo. The set is derived from the registry, so a new red-line key is red-line by declaration.
+**Red-line keys** (`envProtect`, `r6FineAsk`, `privateSpace`, `webfetchAllowedDomains`, `bashReadonlyAllowed`) are honored **only in the global or `system` layer**. A project file may set them; the value is ignored and reported, because a committed project config must not switch off a guard for everyone who clones the repo. The set is derived from the registry, so a new red-line key is red-line by declaration. **`hostNamespaceGate` (default `on`, not a red-line key)** narrows the host's own built-in namespaced tools (`automation_*` / `opencode_*`): read-shaped calls pass for every role, state-changing calls are lead-only, and a shape the gate does not recognise passes and is counted rather than guessed at.
 
 **Plugin options** live on the plugin entry, not in `team-mode.jsonc`:
 
@@ -303,7 +303,7 @@ That walk and precedence are the host's own config-layering rule, copied rather 
 
 | Option | Default | Meaning |
 |---|---|---|
-| `defaultAgent` | `true` | Check and report which agent the installer's `default_agent` names. The 2.x plugin ctx has no `agent.default`, so the plugin cannot promote anything; `false` skips the check. |
+| `defaultAgent` | `true` | Check and report which agent the installer's `default_agent` names. The runtime `ctx.agent` has no `default`; host 2.4.4 exposes `default(id)` on the AgentDraft handed to `ctx.agent.transform`, but its effect is unverified, so the plugin does not rely on it — the installer's `default_agent` is the mechanism. `false` skips the check. |
 | `autoCreate` | `true` | Write the inert global `team-mode.jsonc` at boot when absent. |
 | `envProtect` | `true` | Scope of `false`/`"off"`: the R6 **fine-grained ask face + extra-deny**. It does NOT lift the env-file path red line or the address red lines — a red line has no consent path. **Shipped as of 1.9.8 (`65f738f`) — releases before 1.9.8 let `off` short-circuit the path face; that bug is fixed.** |
 

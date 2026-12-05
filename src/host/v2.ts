@@ -52,6 +52,8 @@ import { applyV2NativeOffload } from "./v2-offload.js"
 import { applyV2ProbeChain } from "./v2-probe-chain.js"
 import { applyV2SubagentRegistry, applyV2CompletionWatch } from "./v2-subagent.js"
 import { applyV2ComputerUseGate, computerUseGateSummary } from "./v2-computeruse-gate.js"
+import { applyV2HostNsGate, hostNsGateSummary, HOST_NS_PREFIXES } from "./v2-hostns-gate.js"
+import { applyV2HttpObserve, httpObserveFields, NO_MESSAGE_THROW } from "./v2-http-observe.js"
 import { v2CapabilityRows } from "./v2-capabilities.js"
 import { applyV2SessionLayer, removalPlan, resolveSplitConfig } from "./v2-session.js"
 import { applyV2RetryGovernor, createRetryGovernor, resolveRetryConfig, roleOfSession, sessionIDOf } from "./v2-retry.js"
@@ -424,14 +426,15 @@ export const v2Personality: V2Plugin = {
     }
     // How our tools reach the model at all — said every boot, because the two
     // answers differ by thousands of tokens and by whether our governance text
-    // arrives at all. Both branches describe only what WE send: on 2.0.16 a live
-    // session showed `options.codemode:false` does not actually move the tools out of
-    // the Code Mode catalog, so the outcome is verified from the shutdown line's
-    // `tools_in_request` (or tm_stats), never from this flag.
+    // arrives at all. Both branches describe ONLY what WE send (sent). The host's own
+    // word is the probe-collected `codemode` flag on its execute events (observed —
+    // the `delivery*` fields); the assembled-request reading `tools_in_request` is an
+    // inference on top of that. On 2.0.16 a live session showed
+    // `options.codemode:false` does not actually move the tools out of the catalog.
     notes.push(
       v2CodeModeDirect
-        ? "v2CodeMode: \"direct\"：我们发了 options.codemode=false。宿主是否因此改成直接交付，要看 tm_stats 的 tools_in_request（2.0.16 实测：仍然只在 Code Mode 目录里，模型可直接调用的是那九个原生工具）"
-        : "tm_* 未带 options.codemode=false：宿主把它们放进 Code Mode 目录，模型看到的只有描述首行（≤120 字）——我们写在下面的治理文案大部分没送到。2.0.16 实测：v2CodeMode: \"direct\" 也不改变这一点，所以默认留在此状态，真实交付情况以 tools_in_request 为准",
+        ? "v2CodeMode: \"direct\"：我们发了 options.codemode=false（发出侧）。宿主是否因此改成直接交付，看 tm_stats 的「宿主投递(observed)」（execute 事件自带的 codemode 实测）与「请求内可见(inferred)」，不看这个发出标记（2.0.16 实测：发了 direct 仍只在 Code Mode 目录里）"
+        : "tm_* 未带 options.codemode=false：按目录投递发出（模型看到描述首行 ≤120 字，我们的治理文案大部分没送到）。真实交付以「宿主投递(observed)」为准，请求面另有「请求内可见(inferred)」三态（unobserved=没见到组装请求，不下结论）；发出标记本身不是证据（2.0.16 实测：v2CodeMode: \"direct\" 也不改变结果）",
     )
     registrations.push(
       await ctx.tool.transform((editor) => {
@@ -669,6 +672,32 @@ export const v2Personality: V2Plugin = {
       notes.push("computeruse 的门禁一条都没装上（ctx.tool.hook / ctx.permission.hook 都不可用）：被拒角色仍能驱动桌面")
     }
     registrations.push(...computerUseGate.registrations)
+    // The host's own namespaced built-in tools (`automation_*`, `opencode_*` on 2.4.x):
+    // MEASURED on 2.4.4 that `automation_*` never reaches `permission.evaluate` and that
+    // `opencode_*` reaches it for only ONE of two observed names
+    // (`opencode_list_mcp_events` yes, `opencode_worktree_list` no) — so no named action
+    // triple is written for either family (AGENTS.md red line: an allow/deny for an
+    // action the host never evaluates claims a capability that does not exist).  The seam
+    // that saw EVERY name is `execute.before`, so that is where the roster lives, in one
+    // place: `HOST_NS_PREFIXES` in v2-hostns-gate.ts.  Read verbs pass for all seven
+    // roles; write verbs pass for the lead only.
+    // REGISTERED LATER, right below the probe — see the m6 note there for why the order
+    // is load-bearing rather than cosmetic.
+    // 2.4.4 `session.hook("http.request")` — the observation-only half of the ADR
+    // (candidate 2): key names and counts, Team-scoped, and NEVER an `event.response`
+    // write (the takeover would burn the cache 口径, the isolation rule and retry
+    // ownership; a future takeover needs its own ADR + measurements from this row).
+    // Registered BEFORE the probe because the probe's `onSummary` closure spreads this
+    // layer's fields at its attach-time flush — a `const` declared after would sit in
+    // the temporal dead zone the comment below names, and the swallowed throw would
+    // silently delete the whole surface row.
+    const httpObs = await applyV2HttpObserve(ctx, { scope })
+    registrations.push(...httpObs.registrations)
+    if (!httpObs.report.seamPresent) {
+      notes.push('session.hook("http.request")（2.4.4 传输层观测）没接上：这个宿主的 session 域没有 hook()——能力行=missing，这是宿主事实，不是「没有模型请求」')
+    } else if (!httpObs.report.registered) {
+      notes.push(`session.hook("http.request") 注册失败（${httpObs.report.registerError || NO_MESSAGE_THROW}）：传输层观测缺席，能力行=missing`)
+    }
     // ---- late-bound observation readers (A2 / A3) ----
     // Both of these are `let` for one reason each: the layers they read register
     // BELOW this point, and the probe takes its first snapshot at attach — a closure
@@ -701,6 +730,11 @@ export const v2Personality: V2Plugin = {
       counters_note:
         "观察计数器还没接上（请求层与事件流当时尚未注册）——这一行里缺失的字段是「没有地方去读」，不是 0 次，别把它读成「宿主从没调用过」",
     })
+    /** Times the throttled surface row could not be written at all.  A MISSING `v2-surface`
+     *  row and a row whose construction threw are different facts, and the old silent swallow
+     *  made the second one read like the first — which is how "we looked and recorded nothing"
+     *  becomes "nobody ever looked".  Counted, and written as its own fallback row. */
+    let surfaceRowFailed = 0
     const probe = await applyV2Probe(ctx, {
       // Registered BEFORE the session layer registers its own context hook, so the
       // probe sees the host's full surface rather than the set we trimmed — that
@@ -751,10 +785,32 @@ export const v2Personality: V2Plugin = {
             // #58: the delivery fact the CLI could never see — it only rode
             // `v2-shutdown`, which a CLI run never reaches.
             tools_in_request: tmInRequestSurface(),
+            // The transport-seam counters ride the throttled snapshot too: a run that
+            // never reaches dispose still records whether the seam fired.
+            ...httpObserveFields(httpObs.report),
             ...summary,
           })
-        } catch {
-          /* the probe is an extra */
+        } catch (err) {
+          // THE ROW IS STILL WRITTEN. Everything above this line is a dozen field reads on
+          // other layers' reports; a single TypeError used to abort the write in silence, and
+          // tm_stats then had NO row to describe — which reads as "we never observed anything",
+          // the exact inversion goal #6 forbids. So: count it, and append a degraded row that
+          // keeps the probe's own summary plus two fields naming the failure.
+          surfaceRowFailed++
+          const message = (err as { message?: unknown } | null | undefined)?.message
+          try {
+            tmRuntime.pipelines.store.appendTrajectory({
+              tool: "host",
+              step_id: "v2-surface",
+              event: "personality",
+              api: 2,
+              surface_row_failed: surfaceRowFailed,
+              surface_row_error: (typeof message === "string" ? message : "").slice(0, 120) || "写入抛出且无消息",
+              ...summary,
+            })
+          } catch {
+            /* a store that cannot write AT ALL is carried by the counter on the boot/shutdown row */
+          }
         }
       },
     })
@@ -762,6 +818,39 @@ export const v2Personality: V2Plugin = {
     if (probe.report.hooksMissing.length) {
       notes.push(`探针没挂上的钩子：${probe.report.hooksMissing.join(", ")}`)
     }
+    // ---- the hostns gate, registered AFTER the probe (m6, order is load-bearing) ----
+    // Its refusal is a THROW from `execute.before`, and a throwing handler earlier in the
+    // chain costs every layer registered after it that observation: with the gate BEFORE
+    // the probe, a name WE blocked never reached `probe_executed` — while
+    // `hostNsGateSummary` and tm_stats' hostns section both teach the reader to settle
+    // "nobody called it" versus "the host stopped raising the inner event" with exactly
+    // that list.  A blocked name then printed the same as an unobserved one, which is the
+    // overstated claim in the opposite direction.  So: observe (probe) first, refuse (gate)
+    // last.  Relative order versus the guard and the computer-use gate is unchanged — the
+    // probe only observes, so it cannot weaken the gate, and the gate's throw still stops
+    // the call.  Both facts are now readable side by side:
+    // `hostns_refused_tools` AND `probe_executed`.
+    const hostNsGate = applyV2HostNsGate(ctx, {
+      scope,
+      // `hostNamespaceGate: "off"` is the user's exit: the gate registers nothing and
+      // reports `disabled`.  That is a configuration, not a broken seam.
+      enabled: cfg.hostNamespaceGate !== "off",
+      onRow: (row) => {
+        try {
+          tmRuntime.pipelines.store.appendTrajectory({ tool: "host", step_id: "v2-hostns", api: 2, ...row })
+        } catch {
+          /* the trajectory is an extra, never a reason to fail a call */
+        }
+      },
+    })
+    // Only a gate we ASKED for can fail to install: when the key is `off` there is nothing
+    // registered by design, and saying 一条都没装上 would report an opt-out as a defect.
+    if (cfg.hostNamespaceGate !== "off" && !hostNsGate.registrations.length) {
+      notes.push(
+        `宿主命名空间门禁一条都没装上（ctx.tool.hook 不可用）：${HOST_NS_PREFIXES.join(" / ")} 的写动词对六个专家角色不再受限`,
+      )
+    }
+    registrations.push(...hostNsGate.registrations)
     // Three states, three sentences: "no seam", "you turned it off" and "it is
     // running" are different facts for the user, and collapsing them is how a
     // fallback gets read as a setting.
@@ -955,7 +1044,16 @@ export const v2Personality: V2Plugin = {
     })
     // #58: point the late-bound reader at the real observation now that the
     // request layer exists, so `v2-surface` carries `tools_in_request` too.
-    tmInRequestSurface = () => (session.report.tmInRequestSurface ? "tm-in-request" : "catalog-only")
+    // Three states: with NO assembled request ever seen, "catalog-only" would
+    // launder "we never looked" into a conclusion — the probe's tool-name set is the
+    // evidence that a request surface was actually observed. This channel stays an
+    // INFERENCE either way; the host's own word on delivery is the `delivery*` fields.
+    tmInRequestSurface = () =>
+      probe.report.toolNames.length === 0
+        ? "unobserved"
+        : session.report.tmInRequestSurface
+          ? "tm-in-request"
+          : "catalog-only"
     // 任务状态卡: the LEAD's request carries its own state — ledger totals,
     // running children and the board root — as ONE ≤300-token entry whose sections
     // the tail layer renders into the request's LAST message.  It reads the SAME
@@ -1115,6 +1213,43 @@ export const v2Personality: V2Plugin = {
         storageState: storageProbe.state,
         scope,
       })
+    // The 2.4.4 transport seam's row is appended HERE rather than inside
+    // v2-capabilities.ts: every state reads off `httpObs.report`, and the layer that
+    // makes the observation owns its matrix line. The four states are the ADR's claim
+    // discipline — `missing` (no hook() at all, or the registration threw: the layer
+    // AWAITS the call, so a refusal always lands here with `registerError` filled, even
+    // when the host gives no message), `not-seen` (registered, nothing fired: armed and
+    // waiting, NOT a break) and `ok` (a real firing). `declared` is kept as the defensive
+    // bucket for a registration that neither resolved nor threw — which this layer cannot
+    // produce today, so its note says "无法归因" and no longer claims the host merely has
+    // not settled yet. A never-firing seam therefore never reads as health through silence.
+    const baseV2Matrix = v2Matrix
+    v2Matrix = () => [
+      ...baseV2Matrix(),
+      {
+        seam: 'session.hook("http.request")',
+        feature: "2.4.4 模型 HTTP 请求的传输层证据（只观测：键名+计数；绝不写 event.response，接管要先有新 ADR）",
+        state:
+          !httpObs.report.seamPresent || httpObs.report.registerError
+            ? "missing"
+            : !httpObs.report.registered
+              ? "declared"
+              : httpObs.report.fired > 0
+                ? "ok"
+                : "not-seen",
+        evidence: httpObs.report.fired > 0 ? "hook" : "runtime",
+        note:
+          !httpObs.report.seamPresent
+            ? "这个宿主的 session 域没有 hook()，seam 无从注册——missing 是宿主事实，不是我们的层坏了"
+            : httpObs.report.registerError
+              ? `hook("http.request") 注册未成功（调用抛出）：${httpObs.report.registerError}`
+              : !httpObs.report.registered
+                ? "session 域有 hook()，注册调用既没抛错也没记为成功——无法归因（本层 await 了注册，所以这不是「还没落定」，也不是宿主拒绝）"
+                : httpObs.report.fired
+                  ? `本进程实测 ${httpObs.report.fired} 次触发（ours=${httpObs.report.scopedOurs} · foreign=${httpObs.report.scopedForeign} · unknown=${httpObs.report.scopedUnknown}）——细节见 tm_stats「传输层观测」小节`
+                  : "缝已注册，本进程还没等到一次触发——not-seen 是「没等到」，不是「缝坏了」",
+      },
+    ]
     registrations.push(...session.registrations)
     registrations.push(...stateCard.registrations)
     registrations.push(...sessionInstructions.registrations)
@@ -1180,6 +1315,14 @@ export const v2Personality: V2Plugin = {
     }
     observationCounters = (source) => ({
       counters_at: source,
+      // The two faces of "a row that should exist and does not", counted rather than
+      // inferred: `probe_summary_failed` = `probeSummary` itself threw (v2-probe's guard
+      // still delivered a row of `unobserved` fields), `surface_row_failed` = the row could
+      // only be written in degraded form. Both are 0 on a healthy process, and a NON-zero
+      // number means the rows in this run are thinner than they look, NOT that the host was
+      // quiet. Names and counts only — no path, command or value (R6 binds a diagnostic).
+      probe_summary_failed: probe.report.summaryFailed,
+      surface_row_failed: surfaceRowFailed,
       // The build that wrote this row. It rides the shared counter set (boot /
       // surface / shutdown) so a reader never has to cross-reference two rows to
       // learn the version of the process a snapshot came from.
@@ -1305,6 +1448,18 @@ export const v2Personality: V2Plugin = {
       completion_skipped: completion.report.skipped,
       completion_envelopes: completion.report.seen,
       completion_settled: completion.report.settled,
+      // FIX-3: two readings that must not collapse into 「没结算」. `quoted` = the text
+      // carried an envelope shape but ALSO prose around it, i.e. a quotation, deliberately
+      // not treated as a delivery. `unmatched_tag` = we read a tag carrying `state=` and a
+      // `ses_…` id that is NOT on the list — the host renamed again. Silent before this
+      // round, and that silence is the root cause of the defect this package fixes.
+      completion_quoted: completion.report.quoted,
+      completion_unmatched_tag: completion.report.unmatchedTag,
+      completion_malformed: completion.report.malformedHead,
+      // FIX-7's fourth reading: a part EXPLICITLY marked `synthetic:false` whose whole text
+      // is an envelope — seen, and deliberately not treated as a delivery.  Without this key
+      // the bucket had no surface reader at all.
+      completion_typed_refused: completion.report.typedRefused,
       event_feed: feed.report.active ? "subscribed" : "absent",
       event_stopped: feed.report.stopped ?? "",
       event_received: feed.report.received,
@@ -1317,6 +1472,34 @@ export const v2Personality: V2Plugin = {
       computeruse_leak_rows_failed: computerUseGate.report.leakRowFailed,
       computeruse_permission: computerUseGate.report.permissionSeam ? "ok" : "missing",
       computeruse_gate_note: computerUseGateSummary(computerUseGate.report),
+      hostns_seen: hostNsGate.report.seen,
+      hostns_read: hostNsGate.report.readSeen,
+      // Names the classifier could not put a verb shape on (noun-shaped probes and any
+      // future family member): released by design AND counted, because "not refused" and
+      // "not recognised" must not print as one another.
+      hostns_unshaped: hostNsGate.report.unshapedSeen,
+      hostns_lead: hostNsGate.report.leadSeen,
+      hostns_refused: hostNsGate.report.refused,
+      hostns_refused_roles: Object.entries(hostNsGate.report.refusedByRole).map(([k, v]) => `${k}=${v}`).join(" "),
+      hostns_refused_tools: Object.entries(hostNsGate.report.refusedByTool).map(([k, v]) => `${k}=${v}`).join(" "),
+      hostns_observed: [...hostNsGate.report.observed].sort().join(" "),
+      hostns_after_denied: hostNsGate.report.afterDeniedSeen,
+      // An `execute.after` whose `execute.before` carries no matching refusal — the gate's
+      // fail-open paths, i.e. the NORMAL state.  Only `hostns_after_denied` may be read as
+      // a plugin defect, so the two are separate numbers.
+      hostns_after_unrefused: hostNsGate.report.afterUnrefused,
+      hostns_foreign_skipped: hostNsGate.report.foreignSkipped,
+      hostns_unknown_skipped: hostNsGate.report.unknownSkipped,
+      hostns_no_agent_skipped: hostNsGate.report.noAgentSkipped,
+      // The total, unchanged in meaning (tm_stats reads it); the split says WHICH failure
+      // it was: before = a call went unjudged, after = the call happened and only our
+      // observation was lost.
+      hostns_threw: hostNsGate.report.threw,
+      hostns_threw_before: hostNsGate.report.threwBefore,
+      hostns_threw_after: hostNsGate.report.threwAfter,
+      hostns_rows: hostNsGate.report.rows,
+      hostns_disabled: hostNsGate.report.disabled,
+      hostns_gate_note: hostNsGateSummary(hostNsGate.report),
       native_seen: offload.report.seen,
       native_ours: offload.report.ours,
       native_unmatched: offload.report.unmatched,
@@ -1374,7 +1557,14 @@ export const v2Personality: V2Plugin = {
         scope_foreign: scope.report.foreign,
         scope_unknown: scope.report.unknown,
         private_space: privateSpace,
+        // SENT side only: what OUR config asked the host to do — never the outcome.
+        // The host's own answer arrives as `delivery*` (probe-observed `codemode`) on
+        // the surface/shutdown rows; `tools_in_request` is a request-surface INFERENCE.
         tools_codemode: v2CodeModeDirect ? "direct" : "catalog",
+        // 2.4.4 `session.http.request` — observation-only (ADR candidate 2). The field
+        // set prints even when the host has no seam, so "missing" is a reading here
+        // rather than an absence the reader has to guess.
+        ...httpObserveFields(httpObs.report),
         guard_foreign_skipped: guards.report.foreignSkipped,
         subagent_background: bgForce.registrations.length ? "forced-true" : "no-hook",
         subagent_cap_limit: cfg.subagentConcurrency,
@@ -1532,9 +1722,29 @@ export const v2Personality: V2Plugin = {
           computeruse_leak_rows_failed: computerUseGate.report.leakRowFailed,
           computeruse_permission: computerUseGate.report.permissionSeam ? "ok" : "missing",
           computeruse_gate_note: computerUseGateSummary(computerUseGate.report),
-          // What the model could actually call, read off the assembled requests —
-          // the half of the delivery story the sent flag cannot tell.
-          tools_in_request: session.report.tmInRequestSurface ? "tm-in-request" : "catalog-only",
+          hostns_seen: hostNsGate.report.seen,
+          hostns_read: hostNsGate.report.readSeen,
+          hostns_unshaped: hostNsGate.report.unshapedSeen,
+          hostns_lead: hostNsGate.report.leadSeen,
+          hostns_refused: hostNsGate.report.refused,
+          hostns_refused_roles: Object.entries(hostNsGate.report.refusedByRole).map(([k, v]) => `${k}=${v}`).join(" "),
+          hostns_refused_tools: Object.entries(hostNsGate.report.refusedByTool).map(([k, v]) => `${k}=${v}`).join(" "),
+          hostns_observed: [...hostNsGate.report.observed].sort().join(" "),
+          hostns_after_denied: hostNsGate.report.afterDeniedSeen,
+          hostns_after_unrefused: hostNsGate.report.afterUnrefused,
+          hostns_foreign_skipped: hostNsGate.report.foreignSkipped,
+          hostns_unknown_skipped: hostNsGate.report.unknownSkipped,
+          hostns_no_agent_skipped: hostNsGate.report.noAgentSkipped,
+          hostns_threw: hostNsGate.report.threw,
+          hostns_threw_before: hostNsGate.report.threwBefore,
+          hostns_threw_after: hostNsGate.report.threwAfter,
+          hostns_rows: hostNsGate.report.rows,
+          hostns_disabled: hostNsGate.report.disabled,
+          hostns_gate_note: hostNsGateSummary(hostNsGate.report),
+          // What the model could actually call, read off the assembled requests — an
+          // INFERENCE, three-valued now: "never saw a request" is not "catalog-only".
+          tools_in_request: tmInRequestSurface(),
+          ...httpObserveFields(httpObs.report),
           native_capped: offload.report.capped,
           native_report_capped: offload.report.reportCapped,
           // Did the collect side see the host's children at all?  A zero here with a
@@ -1569,6 +1779,10 @@ export const v2Personality: V2Plugin = {
           completion_skipped: completion.report.skipped,
           completion_envelopes: completion.report.seen,
           completion_settled: completion.report.settled,
+          completion_quoted: completion.report.quoted,
+          completion_unmatched_tag: completion.report.unmatchedTag,
+          completion_malformed: completion.report.malformedHead,
+          completion_typed_refused: completion.report.typedRefused,
           // A3: same set as the throttled snapshot, labelled as the final total.
           // The explicit fields above stay (they are this row's own record); the
           // spread is what stamps `counters_at:"shutdown"` and adds the rest.

@@ -407,10 +407,44 @@ assert.equal(
     (dr.warns ?? []).some((w) => /tm_stats 的 tools_in_request|Code Mode 目录/.test(w)),
     "and the boot note says the outcome is verified, not promised",
   )
+  // 2.4.4: the DIRECT branch must carry the same sent-vs-observed split (this is the pin that
+  // proves the two calibers are two words even when we asked for direct).
+  {
+    const dnote = (dr.warns ?? []).find((w) => /options\.codemode/.test(w)) ?? ""
+    assert.ok(/发出/.test(dnote), "the direct branch labels itself as the SENT side")
+    assert.ok(/宿主投递\(observed\)/.test(dnote) && /请求内可见\(inferred\)/.test(dnote), "…and points at both measured calibers instead of asserting a mode")
+    assert.ok(!/一定会|必然/.test(dnote), "…and promises nothing about what the host does with the flag")
+  }
+  /* ① The DEFAULT note must name both MEASURED calibers — the host's own `codemode` reading
+        (observed) and the request-surface reading (inferred) — and must state that an unseen
+        request surface draws no conclusion. These are the semantic anchors of the 2.4.4 rewrite. */
+  const defaultNote = (warns ?? []).join("\n")
   assert.ok(
-    warns.some((w) => /Code Mode 目录/.test(w)),
-    "the DEFAULT boot says so out loud — the default is catalog-only, and the note points at tools_in_request instead of promising a delivery mode",
+    /宿主投递\(observed\)/.test(defaultNote) && /请求内可见\(inferred\)/.test(defaultNote) && /unobserved=没见到组装请求/.test(defaultNote),
+    `the default boot names both measured calibers and says an un-seen request surface concludes nothing: ${defaultNote.slice(0, 200)}`,
   )
+  /* ② …and the delivery sentence may NOT state a mode as an established outcome of the flag we
+        send. The banned wording is the RETIRED sentence itself (that is what makes this a
+        judgment rather than a formality), plus the promise forms that claim takes. Scoped to the
+        codemode sentence, because 一定 is an ordinary Chinese word elsewhere in the boot notes. */
+  const deliveryNotes = (warns ?? []).filter((w) => /options\.codemode|投递/.test(w))
+  assert.ok(deliveryNotes.length >= 1, "there IS a delivery note to judge (an empty selection would pass ② by accident)")
+  const OVERSTATE_DELIVERY = /宿主把它们放进 Code Mode 目录|一定会?以? ?direct|必然|即以 direct 投递|就是 catalog-only/
+  for (const note of deliveryNotes) {
+    assert.ok(!OVERSTATE_DELIVERY.test(note), `the delivery sentence states no host outcome as settled fact: ${note.slice(0, 160)}`)
+  }
+  assert.ok(
+    OVERSTATE_DELIVERY.test("tm_* 未带 options.codemode=false：宿主把它们放进 Code Mode 目录，模型看到的只有描述首行（≤120 字）"),
+    "the ban predicate rejects the retired sentence it was written against — counter-example, so ② bites",
+  )
+  assert.ok(
+    OVERSTATE_DELIVERY.test("发了 options.codemode=false，宿主一定会以 direct 投递"),
+    "…and it rejects the promise form too",
+  )
+  /* ③ the sent side is labelled as ours, never as the host's answer. */
+  for (const note of deliveryNotes) {
+    assert.ok(/发出/.test(note), `the delivery sentence marks which side it describes: ${note.slice(0, 120)}`)
+  }
   fs.rmSync(cfgFile, { force: true })
   await dr.value?.()
 }
@@ -2156,6 +2190,230 @@ console.log("7d3. P2 — a payload tm_fetch already served is not hidden a secon
 }
 console.log("   OK (served bytes pass through byte-exact + counted + on the trajectory, only when govern WOULD have hidden them; other output, concatenations and browser snapshots are governed as before; 64-slot window; count rides BOTH observation rows off the same report field; real pipeline wired end to end)")
 
+console.log("7d4. host 2.4.4's completion envelope — three spellings, ONE grammar, ONE source")
+{
+  const { HOST_COMPLETION_TAGS, hostCompletionHeadOf, parseHostEnvelope, renderOffloadedSubagent } = await import("./dist/task-offload.js")
+  const { completionFromText } = await import("./dist/host/v2-subagent.js")
+  const { childrenFromParentHistory } = await import("./dist/tm/dispatch.js")
+  const SID = "ses_env1"
+  const asTranscript = (text) => [{ info: { role: "user" }, parts: [{ type: "text", text }] }]
+
+  /* ① The roster is ONE array in ONE file. Two matchers each hard-coding their own
+        tag list is exactly what cost the 2.4.4 round (`completion_settled:0` beside a
+        child that had already finished), so the list itself is a pinned contract. */
+  assert.deepEqual(
+    [...HOST_COMPLETION_TAGS],
+    ["task", "subagent", "background-result"],
+    "the tag roster is the three spellings the host has actually emitted, in no other order-dependent meaning",
+  )
+
+  /* ② Table-driven: every spelling must satisfy BOTH sides — the settle reader
+        (`completionFromText`, which moves the row out of 运行中) and the body reader
+        (`parseHostEnvelope` / the transcript scan). A spelling the settle side knows and
+        the body side does not is the 2.4.4 bug wearing the opposite face. */
+  const spellings = [
+    ["2.4.4 verbatim attribute order", `<background-result kind="subagent" sessionID="${SID}" state="completed" description="Host 2.4.x tool/changelog research">BODY-244</background-result>`],
+    ["2.4.4 with attributes REVERSED", `<background-result state="completed" description="rev" kind="subagent" sessionID="${SID}">BODY-REV</background-result>`],
+    ["2.4.4 under the v1 `id` key", `<background-result id="${SID}" state="completed">BODY-ID</background-result>`],
+    ["2.0.16–2.3.x subagent, sessionID first", `<subagent sessionID="${SID}" state="completed" description="old">BODY-OLD</subagent>`],
+    ["2.0.16–2.3.x subagent, attributes swapped", `<subagent state="completed" sessionID="${SID}">BODY-SWAP</subagent>`],
+    ["v1 task with the nested task_result", `<task id="${SID}" state="completed"><task_result>BODY-TASK</task_result></task>`],
+  ]
+  for (const [label, text] of spellings) {
+    const head = hostCompletionHeadOf(text)
+    assert.ok(head, `${label}: the head is read at all`)
+    assert.equal(head.sessionID, SID, `${label}: the child id is extracted (${head.sessionID})`)
+    assert.equal(head.state, "completed", `${label}: the host's own state word survives verbatim`)
+    assert.deepEqual(
+      completionFromText(text),
+      { sessionID: SID, state: "completed" },
+      `${label}: the SETTLE side recognises it — this is what moves a row out of 运行中`,
+    )
+    const env = parseHostEnvelope(text)
+    assert.ok(env, `${label}: the BODY side recognises it too (no state-yes/body-no split)`)
+    assert.equal(env.sessionId, SID, `${label}: the body belongs to the id the envelope names`)
+    assert.ok(env.body.length > 0, `${label}: a completed envelope carries a body`)
+    const cand = childrenFromParentHistory(asTranscript(text))
+    assert.equal(cand.length, 1, `${label}: the parent-transcript scan finds exactly one candidate`)
+    assert.equal(cand[0].sessionID, SID, `${label}: the candidate is keyed by the child id`)
+    assert.equal(cand[0].state, "completed", `${label}: and the state comes from the envelope, not from a guess`)
+    assert.equal(cand[0].body, env.body, `${label}: the scan hands back the SAME body the parser did`)
+  }
+  // the 2.4.4 head is reproduced VERBATIM by the rewrite — `kind="subagent"` included,
+  // because the host and the UI key on that element and a normalised wrapper is a new tag.
+  {
+    const bg = `<background-result kind="subagent" sessionID="${SID}" state="completed" description="取证">BODY</background-result>`
+    const env = parseHostEnvelope(bg)
+    assert.equal(env.tag, "background-result", "the envelope carries WHICH generation emitted it")
+    assert.equal(env.attrs, ' kind="subagent" sessionID="ses_env1" state="completed" description="取证"', "and its attribute text verbatim (leading space kept), so the rewrite cannot lose `kind`")
+    const rewrapped = renderOffloadedSubagent(env, "PREVIEW", 3000)
+    assert.ok(rewrapped.startsWith(`<background-result kind="subagent" sessionID="${SID}" state="completed" description="取证">`), "the rewrite reopens the SAME tag with the SAME attributes")
+    assert.ok(rewrapped.trimEnd().endsWith("</background-result>"), "…and closes the SAME tag (no `<subagent` normalisation)")
+    assert.ok(rewrapped.includes("PREVIEW") && rewrapped.includes(SID) && rewrapped.includes("tm_join"), "preview + a pointer naming the child the lead fetches back")
+    assert.ok(!rewrapped.includes("BODY\n"), "the body itself left the context")
+  }
+
+  /* ③ The grammar boundary, stated as the deliberate rule it is: an attribute value is
+        double-quoted or it is not read. `sessionID='ses_x'` yields NOTHING on either side,
+        so the split "the state is recognised but the body is not" is structurally impossible
+        — which is the reason the same rule is applied to both readers rather than the
+        lenient single-quote form. */
+  const negatives = [
+    ["single-quoted sessionID", `<background-result kind="subagent" sessionID='ses_q1' state="completed">BODY</background-result>`],
+    ["single-quoted everything", `<subagent sessionID='ses_q2' state='completed'>BODY</subagent>`],
+    ["an unquoted sessionID", `<subagent sessionID=ses_q3 state="completed">BODY</subagent>`],
+    ["the PLURAL pseudo-tag", `<background-results kind="subagent" sessionID="ses_p" state="completed">BODY</background-results>`],
+    ["an ellipsis placeholder id", `<background-result kind="subagent" sessionID="ses_…" state="completed">BODY</background-result>`],
+    ["an id that is not a session", `<subagent sessionID="1" state="completed">BODY</subagent>`],
+    ["no state attribute at all", `<subagent sessionID="ses_ns">BODY</subagent>`],
+    ["prose that only mentions the tag", "the host sends a subagent envelope, no markup here"],
+  ]
+  for (const [label, text] of negatives) {
+    assert.equal(hostCompletionHeadOf(text), null, `${label}: no head is read — the grammar is double-quoted attributes only (deliberate)`)
+    assert.equal(completionFromText(text), null, `${label}: the settle side says NO — a row is never settled on a half-parsed envelope`)
+    assert.equal(parseHostEnvelope(text), null, `${label}: the body side says NO too — both sides keep the same verdict`)
+    assert.deepEqual(childrenFromParentHistory(asTranscript(text)), [], `${label}: the parent scan invents no candidate`)
+  }
+
+  /* ④ `state` decides the BODY, never the settle: an error/running envelope IS a host
+        statement about the child (the row moves to 失败/运行中 accordingly) and contributes
+        no report text — rewriting it would hide why it broke. */
+  for (const [state, expect] of [["error", "error"], ["running", "running"], ["interrupted", "error"]]) {
+    const text = `<background-result kind="subagent" sessionID="ses_st" state="${state}">半成品正文</background-result>`
+    const head = hostCompletionHeadOf(text)
+    assert.equal(head.state, state, `state="${state}": the head still reads the host's own word`)
+    assert.equal(completionFromText(text).state, state, `state="${state}": the settle side gets it lower-cased, unfiltered`)
+    assert.equal(parseHostEnvelope(text), null, `state="${state}": NO body is offered for offload — the failure text stays readable`)
+    const cand = childrenFromParentHistory(asTranscript(text))
+    assert.equal(cand[0].state, expect, `state="${state}": the row is classified ${expect}`)
+    assert.equal(cand[0].body, undefined, `state="${state}": the lead is never handed 半成品正文 as a delivery`)
+  }
+
+  /* ⑤ An unclosed wrapper: the HEAD reader tolerates it by design (task-offload.ts:143 —
+        whether the host happened to close is not evidence about the child), so the two sides
+        DIFFER on purpose here: the offload path may still swap the body (the whole text is
+        still recoverable from the child session), while the collect path gives state and
+        NO body, so a host truncated by a cap can never be read as a finished report. */
+  {
+    const open = `<background-result kind="subagent" sessionID="ses_unclosed" state="completed">被截断的半截正文`
+    const head = hostCompletionHeadOf(open)
+    assert.ok(head, "an unclosed head IS read — 2.4.4's spelling is not judged by a string older hosts wrote")
+    const cand = childrenFromParentHistory(asTranscript(open))
+    assert.equal(cand.length, 1, "the child is still recognised (the state is the host's own assertion)")
+    assert.equal(cand[0].body, undefined, "…and no body is taken from an unclosed wrapper: 半截正文 is not a delivery")
+    assert.ok(parseHostEnvelope(open), "the OFFLOAD side does take it (documented divergence: the text stays retrievable via tm_join, and the pointer is what the rewrite ships)")
+    const quoted = `lead 复述了一句：${`<subagent sessionID="ses_mid" state="completed">B</subagent>`}然后继续写`
+    assert.equal(parseHostEnvelope(quoted), null, "a message that merely QUOTES an envelope is never rewritten — the injection must BE the text")
+  }
+
+  /* ⑥ End to end through `execute.after`: a 2.4.4 result really is offloaded, and the
+        wrapper that comes back is the host's own. */
+  {
+    const big244 = `<background-result kind="subagent" sessionID="ses_big" state="completed" description="大正文">${BIG}</background-result>`
+    const t = handled("subagent", { content: [{ type: "text", text: big244 }], metadata: { sessionID: "ses_big" }, output: big244 })
+    t.run()
+    const txt = String(t.ev.result.content[0].text)
+    assert.ok(/^<background-result kind="subagent" sessionID="ses_big" state="completed" description="大正文">/.test(txt), "the offloaded text STILL opens with the 2.4.4 tag, attributes verbatim")
+    assert.ok(txt.trimEnd().endsWith("</background-result>"), "…and closes it")
+    assert.ok(txt.includes("PREVIEW≤80") && txt.includes("tm_join") && txt.includes("ses_big"), "preview + a pointer naming the child")
+    assert.ok(!txt.includes(BIG.slice(0, 200)), "the body left the context")
+    assert.equal(t.o.report.envelopes, 1, "recognised is counted for the new spelling too — a zero must not read as 'nothing was big'")
+  }
+
+  /* ⑦ The single-source rule, scanned at the source layer (dist can be stale): nobody may
+        write a second ENVELOPE MATCHER. Prose that NAMES a spelling (the tm_join description,
+        a module header) is allowed; a compiled pattern or a string-compare on the tag is not,
+        because a second pattern is what drifts.
+
+        Each pattern requires the tag to carry an ATTRIBUTE (`sessionID=` / `id=` / `state=`):
+        the board path uses `<task>` as a directory placeholder (`<board>/<task>/…`, ten lines
+        across blackboard.ts / note.ts / board.ts / lead.ts / agents.ts) and a matcher-shaped
+        pattern that accepted a bare `<task` flagged that prose as an implementation — which
+        killed the group, then everything after it. The attribute requirement is the real
+        signature of an envelope matcher, and it is verified BOTH ways below. */
+  const ATTR = String.raw`[^\n]{0,40}(?:sessionID|sessionid|state|kind|\bid\b)`
+  const SECOND_MATCHER = [
+    // a regex literal assigned to a *RE-shaped* name, matching a tag WITH an attribute
+    [new RegExp(`(?:const|let|var)\\s+\\w*(?:RE|REGEX|PATTERN)\\w*\\s*=\\s*/[^\\n]*<(?:subagent|background-result|task)\\b${ATTR}`, "u"), "a second regex constant naming an envelope head"],
+    // a RegExp built from a string, naming a tag with an attribute
+    [/new RegExp\([^)\n]*<(?:subagent|background-result|task)\b[^)\n]{0,40}(?:sessionID|sessionid|state|kind|\bid\b)/, "a new RegExp naming an envelope head"],
+    // a string comparison against the literal tag head (an attribute always follows in a matcher)
+    [/\.(?:indexOf|startsWith|endsWith|includes|match|search|split|replace)\(\s*[`"']<(?:subagent|background-result|task)\b[^`'"\n]{0,40}(?:sessionID|sessionid|state|kind|\bid\b)/, "a string comparison against a literal envelope head"],
+  ]
+  const scanMatchers = (rootDir) => {
+    const files = []
+    const walk = (dir) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, ent.name)
+        if (ent.isDirectory()) walk(p)
+        else if (ent.name.endsWith(".ts")) files.push(p)
+      }
+    }
+    walk(rootDir)
+    const hits = []
+    for (const f of files) {
+      const code = fs.readFileSync(f, "utf8")
+      for (const [re, why] of SECOND_MATCHER) {
+        const m = code.match(re)
+        if (m) hits.push(`${path.basename(f)}: ${why} — ${String(m[0]).slice(0, 72).replace(/\s+/g, " ")}`)
+      }
+    }
+    return hits
+  }
+  const repoRoot = path.dirname(fileURLToPath(import.meta.url))
+  {
+    /* Both directions, on a fixture tree the test itself writes (so the predicate is proven
+       without touching src, which three fix packages are editing right now): a planted matcher
+       MUST be found, and the board-shaped placeholders MUST NOT be. */
+    const fix = workspace("matcher-fixture")
+    const badDir = path.join(fix, "bad")
+    const okDir = path.join(fix, "ok")
+    fs.mkdirSync(badDir)
+    fs.mkdirSync(okDir)
+    fs.writeFileSync(
+      path.join(badDir, "copy.ts"),
+      [
+        'const SUBAGENT_RE2 = /^<subagent\\s+sessionID="([^"]*)"\\s+state="completed">/',
+        'const alien = new RegExp("<background-result\\\\s+sessionID")',
+        'if (text.indexOf("<task id=") === 0) settle()',
+      ].join("\n"),
+    )
+    fs.writeFileSync(
+      path.join(okDir, "prose.ts", ),
+      [
+        'const SEG = /<task>/' + "", // the board placeholder: a path segment, no attributes
+        'export const note = "run 目录下的 <task> 段与 <session-key>"',
+        'const line = "the host injects <subagent …> per round, see tm_join"',
+      ].join("\n"),
+    )
+    const found = scanMatchers(badDir)
+    assert.equal(found.length, 3, `the predicate catches all three ways a second matcher is written (got ${found.length}): ${found.join(" | ").slice(0, 200)}`)
+    const clean = scanMatchers(okDir)
+    assert.deepEqual(clean, [], `the predicate does NOT fire on a path placeholder (<task>) or on prose — that false positive is what silenced this whole group: ${clean.join(" | ")}`)
+    fs.rmSync(fix, { recursive: true, force: true })
+  }
+  {
+    const hits = scanMatchers(path.join(repoRoot, "src")).filter((h) => !h.startsWith("task-offload.ts"))
+    assert.deepEqual(hits, [], `no src file outside task-offload.ts compiles a second envelope matcher (the 2.4.4 failure mode) — hits: ${hits.join(" | ")}`)
+    console.log(`   · 单源扫描命中数 = ${hits.length}（真源 task-offload.ts 不在扫描范围内），反例植入 3/3 报警、占位符 0 误报`)
+    // and the two consumers go through the single source rather than re-declaring the list
+    const subSrc = fs.readFileSync(path.join(repoRoot, "src", "host", "v2-subagent.ts"), "utf8")
+    const dispSrc = fs.readFileSync(path.join(repoRoot, "src", "tm", "dispatch.ts"), "utf8")
+    assert.match(subSrc, /import \{[^}]*hostCompletionHeadOf[^}]*\} from "\.\.\/task-offload\.js"/, "v2-subagent.ts reads the head through the single source")
+    assert.match(dispSrc, /HOST_COMPLETION_TAGS/, "dispatch.ts takes the tag list from the single source")
+    /* Currency lock: the lead-facing wording may not name a tag this roster does NOT know.
+       (dispatch.ts:1832/1834 hard-code two of the three spellings in the tm_join DESCRIPTION
+       instead of rendering `ENVELOPE_TAG_HINT`; that is a maintenance hazard, reported as a
+       finding — what IS pinned here is the direction that actually lies: naming a generation
+       the roster dropped, which is how 2.4.4 read as "the child never reported".) */
+    const namedTags = [...dispSrc.matchAll(/<(subagent|background-result|task)\b/g)].map((m) => m[1])
+    const stale = [...new Set(namedTags)].filter((t) => !HOST_COMPLETION_TAGS.includes(t))
+    assert.deepEqual(stale, [], "dispatch.ts names no completion tag outside the roster")
+    assert.ok(/background-result/.test(dispSrc), "…and it does name the 2.4.4 spelling, so the lead is not told to look for a retired tag")
+  }
+  console.log("   OK (6 spellings settle AND deliver; 8 negatives agree on both sides; error/running give state only; unclosed gives no body; 2.4.4 wrapper reproduced verbatim end to end; one matcher, one roster, no stale tag named)")
+}
+
 console.log("8. the config projection — what the installer copies onto disk")
 const genRoot = workspace("gen")
 const GEN = fileURLToPath(new URL("./scripts/gen-v2-config.mjs", import.meta.url))
@@ -2863,7 +3121,71 @@ console.log("13. the host's own sub-agents are collectable (decision 4, 2026-09-
   assert.match(capped.text, /完成注入监听/, "a fact bullet survives the report cap")
   assert.match(capped.text, /\| 调用 \| 42 \|/, "the table survives")
   assert.ok(!/段落散文 5：/.test(capped.text), "and it is the paragraph prose that pays")
-  console.log("   OK (measured ack shape → registry row → tm_join, Team-scoped, provenance-labelled)")
+  // (f) THE 2.4.4 REGRESSION, end to end through the hooks the personality actually
+  //     registered. Host 2.4.4 injects `<background-result kind="subagent" …>` instead of
+  //     `<subagent …>`; the two matchers that each knew only the old spellings left
+  //     `completion_envelopes:0 / completion_settled:0` beside a child that had already
+  //     finished, i.e. tm_join reported a settled sub-agent as 运行中 forever. This block is
+  //     the symptom-layer check for that claim: real hooks, real row, real verdict.
+  {
+    const fire244 = (name, input) => fake.hook(`tool.${name}`).handlers.forEach((h) => h(input))
+    fire244("execute.before", {
+      tool: "subagent",
+      sessionID: CTX.sessionID,
+      agent: "team",
+      input: { agent: "tester", background: true, description: "2.4.4 信封结算", prompt: "只回一句 PROBE-244" },
+    })
+    fire244("execute.after", {
+      tool: "subagent",
+      sessionID: CTX.sessionID,
+      agent: "team",
+      result: {
+        content: [{ type: "text", text: "The subagent is working in the background (sessionID: ses_host244)." }],
+        metadata: { sessionID: "ses_host244", status: "running", truncated: false },
+        output: "",
+      },
+    })
+    const mid = textOf(await byName.tm_join.execute({}, CTX))
+    assert.match(mid, /ses_host244[^\n]*运行中/, "the child starts out 运行中 (the row exists before any envelope)")
+    // the host's own completion injection, in the 2.4.4 spelling, riding the 2.0.20 message
+    // shape (`{role, content[]}`) — so this leg pins the tag fix and the normaliser at once.
+    fake.hook("session.context").handlers.forEach((h) =>
+      h({
+        sessionID: CTX.sessionID,
+        agent: "team",
+        tools: {},
+        system: [],
+        options: {},
+        model: { providerID: "p", modelID: "m" },
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                // synthetic:true is the host's own injection marker (task-offload's three
+                // locks); the fixture carries it so the rule holds when the scanner starts
+                // honouring the flag too.
+                synthetic: true,
+                text: '<background-result kind="subagent" sessionID="ses_host244" state="completed" description="2.4.4 信封结算">STATUS: done\\nEVIDENCE: PROBE-244</background-result>',
+              },
+            ],
+          },
+        ],
+      }),
+    )
+    const after244 = textOf(await byName.tm_join.execute({}, CTX))
+    assert.match(after244, /ses_host244/, "the row is still listed after settling")
+    assert.ok(!/ses_host244[^\n]*运行中/.test(after244), "and it is NO LONGER 运行中 — the 2.4.4 tag settled it (the bug this fix exists for)")
+    assert.match(after244, /ses_host244[^\n]*已完成/, "with the completed tag, from the host's own assertion")
+    assert.match(after244, /2\.4\.4 信封结算/, "the label came from the envelope's own description, not from the generic fallback")
+    assert.deepEqual(
+      completionFromText('<background-result kind="subagent" sessionID="ses_host244" state="completed" description="x">B</background-result>'),
+      { sessionID: "ses_host244", state: "completed" },
+      "and the pure reader behind that wiring recognises the same string (the failure was in the reader, so the reader is pinned too)",
+    )
+  }
+  console.log("   OK (measured ack shape → registry row → tm_join, Team-scoped, provenance-labelled, 2.4.4 background-result settles through the wired hooks)")
 }
 
 console.log("14. the lead can STOP a background child — five verdicts, not one success word (#33)")
@@ -5866,6 +6188,13 @@ console.log("41. computeruse MCP — 按角色删除的哨兵、两种拼写、�
   // (e) 探针摘要带上这三个字段——它们从探针已经采集的工具名里算，不新开观测面
   PR.resetComputerUseObservation(true)
   const cuSummary = probeSummary({
+    // 2.4.4 widened the report with `delivery` and `envelopeTags`; this hand-built fixture
+    // carries both, because `probeSummary` reads them unguarded (src/host/v2-probe.ts →
+    // deliveryFields / probe_envelope_tags). The missing guards are pinned as anchor A10 in
+    // group 46, not papered over here: an onSummary throw is swallowed by v2.ts and the whole
+    // v2-surface row disappears, which is 「没有地方去读」 printing as 「没有」.
+    delivery: new Map(),
+    envelopeTags: new Set(),
     agentsSeen: [],
     toolNames: ["read", "computeruse.screenshot"],
     executed: [],
@@ -6240,6 +6569,652 @@ console.log("42. noUnusedLocals / noUnusedParameters 闸门 —— flag 在位 +
   } else {
     console.log("   SKIP (没有本地 typescript/bin/tsc，只校验了 tsconfig 的两个 flag)")
   }
+}
+
+console.log("43. host 2.4.x 的宿主内建命名空间门禁 — automation_* / opencode_* 在 execute.before 按名字收窄")
+{
+  const { applyV2HostNsGate, classifyHostNsName, hostNsGateSummary, HOST_NS_PREFIXES } = await import("./dist/host/v2-hostns-gate.js")
+  const { createTeamScope } = await import("./dist/host/v2-scope.js")
+  const ROLES = ["team", "architect", "implementer", "reviewer", "tester", "researcher", "computerUser"]
+  const mkGate = (sc) => {
+    const hooks = []
+    const rows = []
+    const ctx = { tool: { hook: (name) => { hooks.push(name); return Promise.resolve({ dispose() {} }) } } }
+    return { gate: applyV2HostNsGate(ctx, { scope: sc, onRow: (r) => rows.push(r) }), hooks, rows }
+  }
+  const attempt = (gate, ev) => {
+    try { gate.fireBefore(ev); return "" } catch (e) { return String(e?.message ?? e) }
+  }
+  assert.deepEqual([...HOST_NS_PREFIXES], ["automation_", "opencode_"], "the roster is the two namespaces with DIRECT evidence of arriving at execute.before")
+
+  // 0 — both hooks attach, and the registrations are held for teardown
+  {
+    const { gate, hooks } = mkGate(createTeamScope(ROLES))
+    assert.deepEqual(hooks, ["execute.before", "execute.after"], "both execute hooks are attached under the names the host calls")
+    assert.equal(gate.registrations.length, 2, "…and two disposables are handed back (a leak here means a hook nobody can unhook after a plugin reload)")
+  }
+  // 1 — a write-shaped name on a specialist is refused, with BOTH exits in the sentence
+  {
+    const { gate, rows } = mkGate(createTeamScope(ROLES))
+    const msg = attempt(gate, { tool: "automation_create", agent: "implementer", sessionID: "ses_impl" })
+    assert.ok(msg.length > 0, "automation_create on a specialist is refused (a cron entry a specialist minted keeps running after its round settles, with no card to stop)")
+    assert.ok(msg.includes('"automations": false'), `the refusal names the user-side exit — the host's own key: ${msg.slice(0, 80)}`)
+    assert.ok(msg.includes("lead"), "…and the delegation exit (T3: only the lead dispatches)")
+    assert.ok(msg.includes("不要换写法反复重试"), `the refusal sends the NAME to the lead's roster instead of implying every read shape passes: ${msg.slice(0, 90)}`)
+    assert.ok(!/只读探测不在拦截范围内/.test(msg), "…and the retired ABSOLUTE claim 「只读探测不在拦截范围内」 is gone — measured, a noun-shaped read probe had been refused under it, which is a tool overstating itself (goal 6)")
+    assert.ok(msg.includes("execute.before"), "…and it says WHO refused, at which seam (not the host permission table)")
+    assert.equal(gate.report.refused, 1, "refused is counted")
+    assert.equal(gate.report.refusedByRole.implementer, 1, "per role")
+    assert.equal(gate.report.refusedByTool.automation_create, 1, "per tool name")
+    assert.equal(gate.report.seen, 1, "and the call is in `seen` — a refusal that is not counted reads as silence")
+    assert.deepEqual(Object.keys(rows[0]), ["event", "agent", "hostns_tool"], "the trajectory row carries NAMES only, never arguments or cron expressions (R6 binds a diagnostic too)")
+    assert.equal(rows[0].event, "hostns_denied", "…under its own event name")
+  }
+  // 1b — a NOUN-shaped name (no verb in either deciding slot) passes for every role and lands in
+  //      its OWN counter and its OWN event. Refusing `opencode_models` as a fake write was the
+  //      over-refusal this fixes; passing it silently would hide a naming shape nobody observed.
+  {
+    const { gate, rows } = mkGate(createTeamScope(ROLES))
+    const thrown = ROLES.filter((r) => attempt(gate, { tool: "opencode_models", agent: r, sessionID: `s_${r}` }))
+    assert.deepEqual(thrown, [], `a noun-shaped name is refused on no role (refusals: ${thrown.join(",") || "none"})`)
+    assert.equal(gate.report.unshapedSeen, 7, "…all seven pass through the UNSHAPED counter")
+    assert.equal(gate.report.readSeen, 0, "…and NOT through the read counter: the layer does not claim it recognised a read verb it never saw")
+    assert.equal(gate.report.refused, 0, "…nothing refused")
+    assert.equal(rows.filter((r) => r.event === "hostns_unshaped").length, 7, "one trajectory row per unshaped name — the shape is visible in the trail, not only in a counter")
+    assert.ok(/形状未识放行 7/.test(hostNsGateSummary(gate.report)), "the summary prints the unshaped count (放行 and 拦住 stay different readings of the same row)")
+  }
+  // 1c — `execute.after` separates 拒了没拦住 from 本来就没拒. The split keys on the CALL ID the
+  //      layer refused: a write-shaped call that reaches `after` with no refusal on record is the
+  //      fail-open path (no role name, or the analysis threw) — the normal state, never a leak.
+  {
+    const { gate, rows } = mkGate(createTeamScope(ROLES))
+    gate.fireBefore({ tool: "automation_create", sessionID: "ses_noagent" }) // no role → noAgentSkipped, nothing refused
+    gate.fireAfter({ tool: "automation_create", agent: "tester", sessionID: "ses_noagent", id: "call_failopen" })
+    assert.equal(gate.report.afterUnrefused, 1, "the fail-open arrival lands in afterUnrefused")
+    assert.equal(gate.report.afterDeniedSeen, 0, "…and is NOT counted as a leak (charging it there was the misattribution this splits out)")
+    assert.ok(!rows.some((r) => r.event === "hostns_after_denied"), "…and no leak row is written for it")
+    const g2 = mkGate(createTeamScope(ROLES))
+    attempt(g2.gate, { tool: "automation_create", agent: "tester", sessionID: "ses_d", id: "call_refused" })
+    g2.gate.fireAfter({ tool: "automation_create", agent: "tester", sessionID: "ses_d", id: "call_refused" })
+    assert.equal(g2.gate.report.afterDeniedSeen, 1, "a REFUSED call id that still produced a result IS the leak signal")
+    assert.equal(g2.gate.report.afterUnrefused, 0, "…and the two counters never both move for one call")
+    assert.ok(g2.rows.some((r) => r.event === "hostns_after_denied"), "…with its own trajectory event")
+    const g3 = mkGate(createTeamScope(ROLES))
+    attempt(g3.gate, { tool: "opencode_models", agent: "tester", sessionID: "ses_u" })
+    g3.gate.fireAfter({ tool: "opencode_models", agent: "tester", sessionID: "ses_u" })
+    assert.equal(g3.gate.report.afterUnrefused, 0, "a name that is not write-shaped is not part of the leak accounting at all")
+  }
+  // 2 — read-shaped names pass for ALL SEVEN roles (a refused probe costs a guessing round)
+  {
+    for (const tool of ["automation_list", "opencode_worktree_list", "opencode_list_mcp_events", "automation_get", "automation_status"]) {
+      const { gate, rows } = mkGate(createTeamScope(ROLES))
+      const thrown = ROLES.filter((r) => attempt(gate, { tool, agent: r, sessionID: `s_${r}` }))
+      assert.deepEqual(thrown, [], `${tool} is allowed for every role (got refusals: ${thrown.join(",") || "none"})`)
+      assert.equal(gate.report.readSeen, 7, `${tool}: all seven reads counted, none refused`)
+      assert.equal(gate.report.refused, 0, `${tool}: no refusal happened`)
+      assert.equal(rows.length, 0, `${tool}: a pass writes no trajectory line (only decisions are recorded)`)
+    }
+  }
+  // 3 — a foreign session is left COMPLETELY alone, arguments byte-exact
+  {
+    const scope = createTeamScope(ROLES)
+    const { gate, rows } = mkGate(scope)
+    const ev = { tool: "automation_create", agent: "build", sessionID: "ses_build", input: { name: "x", cron: "* * * * *" } }
+    const before = JSON.stringify(ev)
+    assert.equal(attempt(gate, ev), "", "a build session's call is not ours to gate")
+    assert.equal(gate.report.foreignSkipped, 1, "…counted as foreign")
+    assert.equal(gate.report.seen, 0, "…and NOT counted as seen (the gated denominator stays Team-only)")
+    assert.equal(rows.length, 0, "…no trajectory line either")
+    assert.equal(JSON.stringify(ev), before, "…and the event's arguments are byte-exact — a guard that mutates what it skips is a second bug")
+    assert.equal(scope.report.foreign, 1, "the scope itself recorded the verdict")
+  }
+  // 3b — `unknown` is NOT ours: no role attributed, no refusal (a guessed refusal lands on the lead)
+  {
+    const scope = createTeamScope(ROLES)
+    const { gate } = mkGate(scope)
+    assert.equal(attempt(gate, { tool: "automation_create", sessionID: "ses_never_seen" }), "", "an unattributable call is left alone")
+    assert.equal(gate.report.unknownSkipped, 1, "…counted as unknown, in its OWN bucket")
+    assert.equal(gate.report.foreignSkipped, 0, "…and never folded into the foreign count")
+    assert.equal(scope.report.unknown, 1, "the scope counts it too (没资格治理 is a number, not a rumour)")
+  }
+  // 4 — the lead passes every write verb (the layer narrows six roles and nothing else)
+  {
+    const { gate } = mkGate(createTeamScope(ROLES))
+    const msgs = ["automation_create", "automation_delete", "automation_pause", "automation_resume", "opencode_worktree_create", "opencode_worktree_remove", "opencode_session_move"]
+      .map((t) => attempt(gate, { tool: t, agent: "Team", sessionID: "ses_team" }))
+    assert.ok(msgs.every((m) => m === ""), `the lead keeps every verb (refused: ${msgs.filter(Boolean).length})`)
+    assert.equal(gate.report.leadSeen, msgs.length, "each is counted as a lead pass")
+    assert.equal(gate.report.refused, 0, "…and nothing was refused")
+  }
+  // 5 — the classifier table, INCLUDING the names this layer must not claim
+  {
+    const cases = [
+      ["automation_list", "read"], ["automation_get", "read"], ["automation_status", "read"], ["opencode_list_mcp_events", "read"],
+      ["opencode_worktree_list", "read"], ["opencode_worktree_create", "mutation"], ["automation_create", "mutation"],
+      ["automation_delete", "mutation"], ["automation_pause", "mutation"], ["automation_resume", "mutation"], ["opencode_session_move", "mutation"],
+      // names with NO evidence at either seam get no rule from memory: `generate_*` never
+      // reached execute.before or permission.evaluate on 2.4.4, so it is not this layer's business.
+      ["generate_image", ""], ["generate_video", ""], ["browser_tabs_close", ""], ["browser_navigate", ""],
+      ["read", ""], ["shell", ""], ["execute", ""], ["automation", ""], ["", ""], ["   ", ""],
+    ]
+    for (const [name, want] of cases) {
+      assert.equal(classifyHostNsName(name), want, `classify(${name || "(blank)"}) is ${want || "not this layer's business"}`)
+    }
+    assert.equal(classifyHostNsName("AUTOMATION_LIST"), "", "the namespace test is on the host's EXACT id spelling — a case-variant name is not this layer's business (measured 2.4.4; the host never mints one, and refusing on a folded name would mis-gate a foreign tool: recorded as a finding, not a bug)")
+    assert.equal(classifyHostNsName(" automation_list "), "read", "a padded name is trimmed, so whitespace is not a bypass either")
+    // and a gated name that classify does not recognise is treated as a mutation, i.e. the
+    // conservative direction — this is what the 46-anchor lead brief calls 未识别形状.
+    assert.equal(classifyHostNsName("automation_whatever_new"), "unshaped", "an unrecognised verb slot is UNSHAPED, not a guessed write: it passes and is counted (measured reversal of the earlier refuse-high default — the refusal text used to assert reads were never blocked, and it lied for noun shapes)")
+    for (const [n, want] of [["opencode_models", "unshaped"], ["opencode_github_mcp_resource", "unshaped"], ["automation_output", "unshaped"], ["automation_delete_output", "mutation"], ["opencode_capture_output", "mutation"], ["opencode_status_page", "read"]]) {
+      assert.equal(classifyHostNsName(n), want, `classify(${n}) = ${want} (the verb table decides; \`output\` left the read list because delete_output/capture_output are writes)`)
+    }
+  }
+  // 6 — a broken analysis FAILS OPEN: the guard protects a capability, not correctness
+  {
+    const bad = { names: new Set(), decide() { throw new Error("boom") }, count() { return "ours" }, agentOf() { return "" }, learn() {}, report: { ours: 0, foreign: 0, unknown: 0 } }
+    const { gate } = mkGate(bad)
+    assert.equal(attempt(gate, { tool: "automation_create", agent: "tester", sessionID: "ses_t" }), "", "a throwing scope never breaks the host's tool call")
+    assert.equal(gate.report.threw, 1, "…and the gap is a number, not silence")
+    assert.equal(gate.report.refused, 0, "…with no refusal claimed for a decision it did not make")
+  }
+  // 7 — the leak signal: a REFUSED call that still reaches execute.after (keyed on the call id)
+  {
+    const { gate, rows } = mkGate(createTeamScope(ROLES))
+    attempt(gate, { tool: "automation_create", agent: "reviewer", sessionID: "ses_r", id: "call_a" })
+    gate.fireAfter({ tool: "automation_create", agent: "reviewer", sessionID: "ses_r", id: "call_a" })
+    gate.fireAfter({ tool: "automation_list", agent: "reviewer", sessionID: "ses_r", id: "call_b" })
+    gate.fireAfter({ tool: "automation_create", agent: "team", sessionID: "ses_t", id: "call_c" })
+    assert.equal(gate.report.afterDeniedSeen, 1, "only the refused call id counts; a read shape and the lead are not leaks")
+    assert.equal(rows.filter((r) => r.event === "hostns_after_denied").length, 1, "…one trajectory line, under its own event name")
+    assert.equal(rows.filter((r) => r.event === "hostns_after_denied")[0].agent, "reviewer", "…naming the role whose refusal did not hold")
+  }
+  // 8 — no role in the event: fall back to the name the scope LEARNED, never a guess
+  {
+    const scope = createTeamScope(ROLES)
+    scope.learn("architect", "ses_arch")
+    const { gate } = mkGate(scope)
+    assert.ok(attempt(gate, { tool: "automation_create", sessionID: "ses_arch" }).length > 0, "the learned role is used, so an event without `agent` cannot slip a cron entry in")
+    assert.equal(gate.report.refusedByRole.architect, 1, "…and the refusal is attributed to that role")
+    const legacyScope = { names: new Set(ROLES), isOurs: () => true, decide: () => "ours", learn: () => {}, count: (v) => v, agentOf: () => "", report: { ours: 0, foreign: 0, unknown: 0 } }
+    const g2 = mkGate(legacyScope)
+    assert.equal(attempt(g2.gate, { tool: "automation_create", sessionID: "ses_never" }), "", "with no name from the event OR the scope, nothing is refused")
+    assert.equal(g2.gate.report.noAgentSkipped, 1, "…counted as noAgentSkipped")
+    assert.equal(g2.gate.report.seen, 1, "…while still being counted as a gated call seen")
+    assert.equal(g2.gate.report.refused, 0, "…and never refused on a guess")
+  }
+  // 9 — no sink: the refusal still happens, and the failed row is a number
+  {
+    const ctx = { tool: { hook: () => Promise.resolve({ dispose() {} }) } }
+    const gate = applyV2HostNsGate(ctx, { scope: createTeamScope(ROLES) })
+    let verdict = "passed"
+    try { gate.fireBefore({ tool: "automation_create", agent: "tester", sessionID: "s" }) } catch { verdict = "threw" }
+    assert.equal(verdict, "threw", "a refusal does not depend on the trajectory sink")
+    assert.equal(gate.report.rowFailed, 1, "…and 「没记下来」 is recorded as its own state")
+    assert.equal(gate.report.rows, 0, "…distinct from rows actually written")
+  }
+  // 10 — the summary says WHICH zero it is
+  {
+    const empty = mkGate(createTeamScope(ROLES))
+    const s0 = hostNsGateSummary(empty.gate.report)
+    assert.ok(s0.includes("0 次 execute.before 命中") && s0.includes("别当成已拦截"), "zero observations reads as 「没观测」, never as 「已拦住」")
+    const g = mkGate(createTeamScope(ROLES))
+    attempt(g.gate, { tool: "automation_create", agent: "tester", sessionID: "s1" })
+    attempt(g.gate, { tool: "automation_list", agent: "tester", sessionID: "s1" })
+    const s1 = hostNsGateSummary(g.gate.report)
+    assert.ok(s1.includes("观测 2 个名字") && s1.includes("拒绝 1 次") && s1.includes("generate_*"), `a non-zero summary lists observed, refused and the unruled family: ${s1.replace(/\n/g, " ").slice(0, 200)}`)
+    const leak = mkGate(createTeamScope(ROLES))
+    attempt(leak.gate, { tool: "automation_list", agent: "tester", sessionID: "s" })
+    attempt(leak.gate, { tool: "automation_create", agent: "tester", sessionID: "s", id: "call_leak" })
+    leak.gate.fireAfter({ tool: "automation_create", agent: "tester", sessionID: "s", id: "call_leak" })
+    const s2 = hostNsGateSummary(leak.gate.report)
+    assert.equal(leak.gate.report.afterDeniedSeen, 1, "a refused call id that still reaches execute.after is the leak")
+    assert.ok(/⚠/.test(s2) && s2.includes("execute.after"), `the leak is printed with a warning marker and names the seam, not as a neutral count: ${s2.replace(/\n/g, " ").slice(0, 220)}`)
+    const unref = mkGate(createTeamScope(ROLES))
+    attempt(unref.gate, { tool: "automation_list", agent: "tester", sessionID: "s" }) // non-zero seen, or the summary prints the 「一次都没见到」 branch
+    unref.gate.fireAfter({ tool: "automation_remove", agent: "tester", sessionID: "s" })
+    const s3 = hostNsGateSummary(unref.gate.report)
+    assert.ok(/fail-open 放行路径，设计内，不是泄漏/.test(s3), `an arrival with no refusal on record is described as the designed fail-open path, never as a leak: ${s3.replace(/\n/g, " ").slice(0, 220)}`)
+    assert.ok(!/⚠.*execute\.after/.test(s3), "…and it carries no leak warning")
+  }
+  // 11 — WIRED: the personality that setup() actually booted refuses a specialist, and the
+  //      boot rows carry the counters (a unit pass with a broken wiring is the failure class
+  //      this suite was written for).
+  {
+    const nsDir = workspace("hostns")
+    const nf = makeFakeCtx({ directory: nsDir, agents: allAgents })
+    const boot = await withCapturedConsole(() => plugin.setup(nf.ctx))
+    try {
+      // teach the scope this session/agent pair, exactly as a real request would
+      nf.hook("session.context").handlers.forEach((h) =>
+        h({ sessionID: "ses_ns_impl", agent: "implementer", tools: {}, system: [], options: {}, model: { providerID: "p", modelID: "m" }, messages: [] }),
+      )
+      const ev = { tool: "automation_create", agent: "implementer", sessionID: "ses_ns_impl", input: { name: "nightly", cron: "0 3 * * *" } }
+      const before = JSON.stringify(ev)
+      let msg = ""
+      for (const h of nf.hook("tool.execute.before").handlers) {
+        try { h(ev) } catch (e) { msg += String(e?.message ?? e) }
+      }
+      assert.ok(msg.includes('"automations": false'), "the booted personality really refuses it (not just the module in isolation)")
+      assert.equal(JSON.stringify(ev), before, "…and a refusal is a THROW, never a silent rewrite of somebody's arguments")
+      // a foreign session through the SAME wired chain: untouched, no throw
+      const fev = { tool: "automation_create", agent: "build", sessionID: "ses_ns_build", input: { name: "x", cron: "* * * * *" } }
+      const fbefore = JSON.stringify(fev)
+      let fmsg = ""
+      for (const h of nf.hook("tool.execute.before").handlers) {
+        try { h(fev) } catch (e) { fmsg += String(e?.message ?? e) }
+      }
+      assert.ok(!/宿主内建命名空间|automations": false/.test(fmsg), `a build session is not gated by this layer (its own config decides): ${fmsg.slice(0, 120)}`)
+      assert.equal(JSON.stringify(fev), fbefore, "…and its arguments are byte-exact")
+      const st = textOf(await Object.fromEntries(nf.tools.list().map((t) => [t.id ?? t.name, t])).tm_stats.execute({}, { sessionID: "ses_ns_impl", agent: "implementer", messageID: "m", id: "c" }))
+      assert.ok(/宿主命名空间门禁|automation_/.test(st), `tm_stats renders the hostns section: ${st.slice(0, 120)}`)
+    } finally {
+      await boot.value?.()
+      fs.rmSync(nsDir, { recursive: true, force: true })
+    }
+  }
+  console.log("   OK (write verbs refused on six roles with both exits named; reads allowed on seven; foreign/unknown untouched and byte-exact; lead passes; generate_* unruled by evidence; fail-open on a broken analysis; leak + sink-failure counted; wired end to end)")
+}
+
+console.log("44. 2.4.4 的传输层观测 — session.hook(\"http.request\") 只读键名与计数，绝不写 event.response")
+{
+  const { applyV2HttpObserve, httpObserveFields } = await import("./dist/host/v2-http-observe.js")
+  const { createTeamScope } = await import("./dist/host/v2-scope.js")
+  const ROLES = ["team", "architect", "implementer", "reviewer", "tester", "researcher", "computerUser"]
+  const hookCtx = (opts = {}) => {
+    const seen = []
+    return {
+      seen,
+      ctx: {
+        session: {
+          hook: async (name, cb) => {
+            if (opts.reject && name === "http.request") throw new Error("host refused the hook")
+            if (opts.rejectSync && name === "http.request") throw new Error("sync refusal")
+            seen.push({ name, cb })
+            return { dispose: async () => { if (opts.disposeThrows) throw new Error("already torn down") } }
+          },
+        },
+      },
+    }
+  }
+  // 0 — the seam is absent: reported, not assumed, and the FIELDS are still written
+  {
+    const o = await applyV2HttpObserve({}, {})
+    assert.equal(o.report.seamPresent, false, "no session domain → seamPresent=false (the host fact), not fired=0 (which would read as 「没有模型请求」)")
+    assert.equal(o.report.registered, false, "…and nothing was registered")
+    assert.deepEqual(o.registrations, [], "…no disposables either")
+    const f = httpObserveFields(o.report)
+    assert.equal(f.http_seam_present, false, "the row still carries the field — an absent field reads as an old build, which is the wrong answer")
+    assert.equal(f.http_hook_fired, 0, "…and a real zero")
+    assert.equal(Object.keys(f).length, 13, "all thirteen documented fields, every boot")
+  }
+  // 1 — the ADR red line: response is compared, never written
+  {
+    const h = hookCtx()
+    const o = await applyV2HttpObserve(h.ctx, {})
+    assert.equal(o.report.registered, true, "the hook is taken by a 2.4.4-shaped ctx")
+    assert.deepEqual(o.registrations.length, 1, "one registration to dispose")
+    const response = { status: 200, headers: { "x-a": "1" }, body: "SECRET-BODY" }
+    const event = { sessionID: "ses_ours", agent: "team", model: { providerID: "p" }, response }
+    const snapshot = JSON.stringify(event)
+    h.seen[0].cb(event)
+    assert.equal(event.response, response, "event.response is the SAME OBJECT the host handed us — no substitution")
+    assert.equal(JSON.stringify(event), snapshot, "…and the whole event is byte-exact: this layer never answers a model HTTP request")
+    assert.equal(o.report.responseInitiallySet, 1, "the pre-set response is COUNTED (that is the baseline evidence a takeover ADR would need)")
+    assert.equal(o.report.scopedOurs, 1, "…on a session that is ours")
+    assert.ok(o.report.eventKeys.get("model") === 1, "nested key NAMES are tallied at the top level, values never read")
+    assert.ok(!JSON.stringify([...o.report.eventKeys.keys()]).includes("SECRET-BODY"), "the record carries key names only — R6 binds a diagnostic")
+    const f = httpObserveFields(o.report)
+    assert.match(String(f.http_event_keys), /sessionID=1/, "the field renders as name=count")
+    // replay: the host re-fires hooks in-process
+    h.seen[0].cb(event)
+    assert.equal(o.report.fired, 1, "the SAME event object is not counted twice")
+    assert.equal(o.report.replaysSkipped, 1, "…and the replay is its own number (「没有地方去读」 ≠ 0 次)")
+    // shapes that carry no scope
+    h.seen[0].cb("not-an-object")
+    h.seen[0].cb(["array"])
+    h.seen[0].cb(null)
+    assert.equal(o.report.shapeMismatch, 3, "a non-object event is the SHAPE signal, counted three times")
+    assert.equal(o.report.fired, 1, "…and NONE of them is a distinct event: a string/array/null carries no scope, so it never inflates `fired`")
+    assert.equal(o.report.scopedOurs, 1, "…nor into the ours bucket")
+  }
+  // 2 — Team-scoped: foreign and unknown are counted and NOTHING else is recorded
+  {
+    const scope = createTeamScope(ROLES)
+    const h = hookCtx()
+    const o = await applyV2HttpObserve(h.ctx, { scope })
+    h.seen[0].cb({ sessionID: "ses_build", agent: "build", response: { x: 1 }, url: "https://x/y?token=abc" })
+    h.seen[0].cb({ sessionID: "ses_never_seen"})
+    h.seen[0].cb({ sessionID: "ses_team_x", agent: "team", model: { providerID: "p" } })
+    assert.equal(o.report.scopedForeign, 1, "a build session's request is counted in its own bucket")
+    assert.equal(o.report.scopedUnknown, 1, "an unattributable one in its own")
+    assert.equal(o.report.scopedOurs, 1, "and ours in ours — three states, three numbers")
+    assert.equal(o.report.hasSessionField, 1, "the scoping question is answered only for OURS")
+    assert.equal(o.report.responseInitiallySet, 0, "a foreign event's response is not even looked at")
+    const keys = [...o.report.eventKeys.keys()]
+    assert.ok(!keys.includes("url"), "a foreign event's KEY NAMES are never recorded (the leak is the whole point of the isolation rule)")
+    assert.ok(keys.includes("model") && !keys.includes("providerID"), "…while ours are")
+  }
+  // 3 — a refusal at registration is a host fact with the host's own words
+  {
+    for (const opts of [{ reject: true }, { rejectSync: true }]) {
+      const h = hookCtx(opts)
+      const o = await applyV2HttpObserve(h.ctx, {})
+      assert.equal(o.report.seamPresent, true, "the seam was THERE")
+      assert.equal(o.report.registered, false, "…and the host refused it")
+      assert.match(o.report.registerError, /refused the hook|sync refusal/, `the refusal carries the host's message (${JSON.stringify(opts)})`)
+      assert.ok(o.report.registerError.length <= 80, "…sliced to the same 80-char bound as every other recorded error")
+      assert.deepEqual(o.registrations, [], "a refused hook leaves nothing to dispose — claiming a registration the host rejected would make teardown lie about what it freed")
+      assert.equal(o.report.fired, 0, "…and no observation is claimed for a hook that was never taken")
+    }
+    // a dispose that throws must not break teardown
+    const h2 = hookCtx({ disposeThrows: true })
+    const o2 = await applyV2HttpObserve(h2.ctx, {})
+    await Promise.all(o2.registrations.map((r) => r.dispose()))
+    assert.ok(true, "a throwing host-side dispose is swallowed (teardown never aborts on a registry already gone)")
+  }
+  // 4 — the render: four distinguishable states, no silent zero
+  {
+    const { httpObservationLines } = await import("./dist/tm/stats.js")
+    const noSeam = httpObservationLines(httpObserveFields((await applyV2HttpObserve({}, {})).report))
+    assert.ok(noSeam.length === 1 && noSeam[0].includes("能力行=missing") && noSeam[0].includes("别读成"), `no seam → missing, said out loud: ${noSeam[0]}`)
+    const refused = { http_hook_registered: false, http_seam_present: true, http_register_error: "host refused the hook" }
+    assert.ok(httpObservationLines(refused)[0].includes("宿主拒绝了注册"), "registered-but-refused names the refusal instead of the missing seam")
+    const idle = { ...httpObserveFields((await applyV2HttpObserve(hookCtx().ctx, {})).report), http_hook_registered: true }
+    assert.ok(httpObservationLines(idle)[0].includes("not-seen") && httpObservationLines(idle)[0].includes("没等到"), `registered, 0 fires → 「没等到」, never 「缝坏了」: ${httpObservationLines(idle)[0]}`)
+    const fired = { http_hook_registered: true, http_hook_fired: 2, http_scoped_ours: 1, http_scoped_foreign: 1, http_scoped_unknown: 0, http_replays_skipped: 1, http_has_session_field: 1, http_response_initially_set: 1, http_event_keys: "sessionID=1 model=1", http_shape_mismatch: 0, http_threw: 0 }
+    const line = httpObservationLines(fired).join(" ")
+    assert.ok(line.includes("只读，无接管") && line.includes("本层从不写 event.response") && line.includes("unknown ≠ ours"), `the fired render states the takeover ban AND that unknown is not ours: ${line.slice(0, 200)}`)
+    assert.ok(httpObservationLines({}).length === 0, "a row with no fields at all renders nothing (an old build must not be narrated)")
+  }
+  // 5 — the red line at the source layer: nothing anywhere assigns to a response on this path
+  {
+    const files = []
+    const walk = (dir) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, ent.name)
+        if (ent.isDirectory()) walk(p)
+        else if (ent.name.endsWith(".ts")) files.push(p)
+      }
+    }
+    walk(path.join(path.dirname(fileURLToPath(import.meta.url)), "src"))
+    const writers = files
+      .map((f) => [f, fs.readFileSync(f, "utf8")])
+      .filter(([, code]) => /\b(event|evt|payload)\.response\s*=[^=]/.test(code))
+      .map(([f]) => path.basename(f))
+    assert.deepEqual(writers, [], "no src file ever assigns to event.response (ADR 2026-12-05 candidate 2: observation only; a takeover needs a new ADR)")
+    const types = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "src", "host", "v2-types.ts"), "utf8")
+    assert.match(types, /readonly "http\.request": V2HttpRequestEvent/, "the hook point is declared so the registration typechecks against the contract")
+    assert.match(types, /response\?: unknown/, "…with response declared MUTABLE (the changelog makes it settable) — so the ban is a decision, not a compile error we never hit")
+  }
+  console.log("   OK (no seam → missing; response same-object + byte-exact across the call; pre-set response counted; replay skipped; shapes counted; foreign/unknown record nothing; refusals carry the host's words sliced to 80; four render states distinct; zero writes to event.response repo-wide)")
+}
+
+console.log("45. 工具交付三态 — sent / observed / inferred 各自标来源，缺字段不得渲染成 direct")
+{
+  const { applyV2Probe, probeSummary } = await import("./dist/host/v2-probe.js")
+  const { toolDeliveryBits } = await import("./dist/tm/stats.js")
+  const dir = workspace("delivery")
+  const mk = async () => {
+    const f = makeFakeCtx({ directory: dir, agents: [] })
+    const summaries = []
+    const p = await applyV2Probe(f.ctx, { env: {}, flushMs: 60_000, onSummary: (s) => summaries.push(s) })
+    return { f, p, summaries }
+  }
+  // ① nothing reached execute → `unobserved`, which is NOT a delivery verdict
+  {
+    const { p, summaries } = await mk()
+    p.flush(true)
+    const s = summaries[summaries.length - 1]
+    assert.equal(s.delivery, "unobserved", "three zeroes never read as 「no tool is delivered directly」")
+    assert.equal(s.delivery_direct, 0, "…with every count explicitly zero")
+    assert.equal(s.delivery_tools, "", "…and no per-tool label invented")
+    const bits = toolDeliveryBits({ ...s, tools_codemode: "catalog" })
+    assert.ok(bits.some((b) => b.includes("发出(sent)=catalog")), "the SENT side is labelled as ours")
+    assert.ok(
+      bits.some((b) => b.includes("observed)=unknown") && b.includes("探针没收到任何带工具名的 execute 事件") && b.includes("别读成 direct 或 catalog")),
+      `the probe's \`unobserved\` prints as unknown PLUS its reason — never as a fifth delivery state: ${bits.join(" | ").slice(0, 260)}`,
+    )
+    const noField = toolDeliveryBits({ tools_codemode: "catalog", tools_in_request: "unobserved" })
+    assert.ok(noField.some((b) => b.includes("observed)=unknown") && b.includes("别读成 direct")), `a line without any delivery reading prints unknown, never direct: ${noField.join(" | ").slice(0, 240)}`)
+  }
+  // ② the host's own boolean, three ways
+  {
+    const { f, p, summaries } = await mk()
+    f.hook("tool.execute.before").handlers.forEach((h) => h({ tool: "tm_join", sessionID: "ses_d", agent: "team", codemode: true, input: {} }))
+    f.hook("tool.execute.after").handlers.forEach((h) => h({ tool: "tm_fetch", sessionID: "ses_d", agent: "team", codemode: false, result: {} }))
+    f.hook("tool.execute.before").handlers.forEach((h) => h({ tool: "read", sessionID: "ses_d", agent: "team", input: {} }))
+    p.flush(true)
+    const s = summaries[summaries.length - 1]
+    const labels = String(s.delivery_tools)
+    assert.match(labels, /tm_join=catalog/, "codemode:true is the host SAYING catalog")
+    assert.match(labels, /tm_fetch=direct/, "codemode:false is the host SAYING direct")
+    assert.match(labels, /read=unknown/, "no field at all is unknown — 「nowhere to read」 is not 「a measured no」")
+    assert.equal(s.delivery, "mixed", "a host that flags per call is reported as mixed, not as the first reading")
+    assert.equal(s.delivery_unknown, 1, "and the un-flagged tool is counted in its own bucket")
+    const bits = toolDeliveryBits({ ...s, tools_codemode: "catalog", tools_in_request: "tm-in-request" })
+    assert.ok(bits.some((b) => b.includes("observed)=mixed") && b.includes("逐工具")), "the render carries the per-tool reading, not just an aggregate")
+    assert.ok(bits.some((b) => b.includes("inferred)=tm-in-request") && b.includes("请求面推断")), "…and the third caliber is labelled an INFERENCE, never a host claim")
+  }
+  // ③ a host that never answers → no-field, and it must not print as direct
+  {
+    const { f, p, summaries } = await mk()
+    f.hook("tool.execute.before").handlers.forEach((h) => h({ tool: "shell", sessionID: "ses_d", agent: "team", input: {} }))
+    f.hook("tool.execute.after").handlers.forEach((h) => h({ tool: "shell", sessionID: "ses_d", agent: "team", result: {} }))
+    p.flush(true)
+    const s = summaries[summaries.length - 1]
+    assert.equal(s.delivery, "no-field", "we watched a tool execute and the host never once answered — that is its own state")
+    assert.equal(s.delivery_direct, 0, "…explicitly NOT direct")
+    assert.equal(s.delivery_catalog, 0, "…explicitly NOT catalog")
+    assert.equal(s.delivery_unknown, 1, "…one tool, unknown")
+  }
+  // ④ a contract change on the flag is not laundered into a boolean
+  {
+    const { f, p, summaries } = await mk()
+    for (const val of ["true", 1, 0, "false", null, undefined, {}]) {
+      f.hook("tool.execute.before").handlers.forEach((h) => h({ tool: "tm_stats", sessionID: "ses_d", agent: "team", codemode: val, input: {} }))
+    }
+    f.hook("tool.execute.before").handlers.forEach((h) => h(null))
+    f.hook("tool.execute.before").handlers.forEach((h) => h("string-event"))
+    p.flush(true)
+    const s = summaries[summaries.length - 1]
+    assert.match(String(s.delivery_tools), /tm_stats=unknown/, `a non-boolean codemode is NO FACT ("true"/1/0/null/undefined/{}): ${s.delivery_tools}`)
+    assert.equal(s.delivery, "no-field", "…so the aggregate says the field was never answered, not that it was false")
+    assert.equal(s.delivery_direct, 0, "…with no direct claimed for a value the host never sent as a boolean")
+    assert.ok(!/catalog/.test(String(s.delivery_tools).replace("no-field", "")), `nothing is promoted to catalog from a non-boolean flag: ${s.delivery_tools}`)
+  }
+  // ⑤ one tool seen both ways → `both`, because an event replay must stay visible
+  {
+    const { f, p, summaries } = await mk()
+    f.hook("tool.execute.before").handlers.forEach((h) => h({ tool: "tm_join", sessionID: "ses_d", agent: "team", codemode: true, input: {} }))
+    f.hook("tool.execute.after").handlers.forEach((h) => h({ tool: "tm_join", sessionID: "ses_d", agent: "team", codemode: false, result: {} }))
+    p.flush(true)
+    const s = summaries[summaries.length - 1]
+    assert.match(String(s.delivery_tools), /tm_join=both/, "a tool flagged both ways is reported as both — the earlier reading is not overwritten")
+  }
+  // ⑥ the request-side caliber: no assembled request seen ⇒ unobserved, not catalog-only
+  {
+    const v2src = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "src", "host", "v2.ts"), "utf8")
+    const block = v2src.slice(v2src.indexOf("tmInRequestSurface = () =>"))
+    assert.match(block.slice(0, 400), /probe\.report\.toolNames\.length === 0\s*\?\s*"unobserved"/, "the three-state surface reader is wired through the probe's evidence, not a default")
+    assert.ok(/unobserved/.test(block.slice(0, 400)) && /catalog-only/.test(block.slice(0, 500)), "…and catalog-only remains sayable only when a request surface WAS observed")
+    const bits = toolDeliveryBits({ tools_codemode: "catalog", delivery: "unobserved", tools_in_request: "unobserved" })
+    assert.ok(bits.some((b) => b.includes("inferred)=unobserved") && b.includes("不等于 catalog-only")), `the render refuses to launder 「没见到」 into a verdict: ${bits.join(" | ").slice(0, 260)}`)
+    assert.ok(!bits.some((b) => /工具交付：发出=/.test(b)), "the retired two-state sentence shape is gone from the renderer")
+    const empty = toolDeliveryBits({})
+    assert.deepEqual(empty, [], "a row from a build that recorded NONE of the delivery fields renders nothing — an absent measurement is not this build's measurement, and narrating it would invent a verdict")
+    const nameless = toolDeliveryBits({ delivery: "no-field", delivery_tools: "tm_join=unknown", delivery_nameless: 3 })
+    assert.ok(nameless.some((b) => b.includes("3 次 execute 事件没带工具名") && b.includes("不进逐工具表")), `a nameless execute event is its own number, not a phantom tool row: ${nameless.join(" | ").slice(0, 240)}`)
+  }
+  // ⑦ nameless events never enter the per-tool table as a `?` (the first draft printed
+  //    `?=unknown`, which claimed a tool this host does not have)
+  {
+    const { f, p, summaries } = await mk()
+    f.hook("tool.execute.before").handlers.forEach((h) => h({ sessionID: "ses_d", agent: "team", codemode: true }))
+    f.hook("tool.execute.before").handlers.forEach((h) => h(null))
+    p.flush(true)
+    const s = summaries[summaries.length - 1]
+    assert.ok(!/\?\s*=/.test(String(s.delivery_tools)), `no question-mark row in the per-tool table: ${s.delivery_tools}`)
+    assert.ok(Number(s.delivery_nameless) >= 1, `the nameless events are counted instead (${s.delivery_nameless})`)
+    assert.notEqual(s.delivery, "direct", "and an unnamed event never becomes a laundered `direct` reading")
+    assert.match(String(s.delivery_tools), /^$|^[a-z_]+=(catalog|direct|unknown|both)( [a-z_]+=(catalog|direct|unknown|both))*$/, `the per-tool table only ever holds real tool names: ${JSON.stringify(s.delivery_tools)}`)
+  }
+  console.log("   OK (unobserved/no-field/catalog/direct/mixed/both/unknown all distinguishable; a missing codemode never prints as direct; a non-boolean flag is no fact; sent/observed/inferred each carry their source label; the retired two-state shape is gone)")
+}
+
+console.log("46. 2.4.4 三处修复的验收锚 — 已落地的钉成契约，未落地的逐条自报")
+{
+  /* Collected, not short-circuited: one run names every unmet anchor and then the group fails.
+     Anchors that the fix packages have since landed are kept here as contract pins, so a
+     regression re-opens the same named line instead of going quiet. Nothing in src is touched by
+     the tester. */
+  const { applyV2HostNsGate, classifyHostNsName, hostNsGateSummary } = await import("./dist/host/v2-hostns-gate.js")
+  const { applyV2HttpObserve, httpObserveFields } = await import("./dist/host/v2-http-observe.js")
+  const { createTeamScope } = await import("./dist/host/v2-scope.js")
+  const { childrenFromParentHistory, hostEnvelopeBody } = await import("./dist/tm/dispatch.js")
+  const { httpObservationLines, toolDeliveryBits } = await import("./dist/tm/stats.js")
+  const ROLES = ["team", "architect", "implementer", "reviewer", "tester", "researcher", "computerUser"]
+  const fails = []
+  const soft = (name, cond, detail = "") => { if (!cond) fails.push(`${name}${detail ? ` — ${detail}` : ""}`) }
+  const gateWith = () => {
+    const rows = []
+    const ctx = { tool: { hook: () => Promise.resolve({ dispose() {} }) } }
+    const gate = applyV2HostNsGate(ctx, { scope: createTeamScope(ROLES), onRow: (r) => rows.push(r) })
+    const attempt = (ev) => { try { gate.fireBefore(ev); return "" } catch (e) { return String(e?.message ?? e) } }
+    return { gate, rows, attempt }
+  }
+  const srcFile = (rel) => fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "src", rel), "utf8")
+
+  /* P1 — noun-shaped names: NOT refused, and visible in the counts (landed). */
+  for (const name of ["opencode_models", "opencode_github_mcp_resource", "opencode_opencode_read_mcp_resource"]) {
+    const { gate, attempt, rows } = gateWith()
+    const msg = attempt({ tool: name, agent: "tester", sessionID: "ses_t" })
+    soft(`P1 ${name} 未被误拒`, msg === "", `classify=${JSON.stringify(classifyHostNsName(name))} refused=${gate.report.refused}`)
+    soft(`P1b ${name} 在计数与轨迹里可见`, gate.report.unshapedSeen === 1 && rows.some((r) => r.event === "hostns_unshaped"), `unshapedSeen=${gate.report.unshapedSeen} events=${rows.map((r) => r.event).join(",")}`)
+  }
+  /* P2 — a trailing `_output` is a write verb's tail, not a read probe (landed: `output` left
+          the read list, so the two names below are refused on a specialist and allowed on lead). */
+  for (const name of ["automation_delete_output", "opencode_capture_output"]) {
+    const { attempt, gate } = gateWith()
+    soft(`P2 ${name} 判为写动词、专家被拒`, attempt({ tool: name, agent: "reviewer", sessionID: "ses_r" }).length > 0, `classify=${JSON.stringify(classifyHostNsName(name))}`)
+    const { attempt: a2 } = gateWith()
+    soft(`P2b ${name} 对 lead 放行`, a2({ tool: name, agent: "Team", sessionID: "ses_team" }) === "", "the layer narrows six roles, never the lead")
+  }
+  for (const name of ["automation_list", "opencode_worktree_list"]) {
+    const { attempt } = gateWith()
+    soft(`P2c ${name} 只读放行`, attempt({ tool: name, agent: "tester", sessionID: "ses_t" }) === "", "the fix may not widen the refusal into the read side")
+  }
+  /* P3 — the fail-open path is not accused as a leak (landed: afterUnrefused, keyed on the
+          refused CALL ID). */
+  {
+    const { gate } = gateWith()
+    gate.fireBefore({ tool: "automation_create", sessionID: "ses_unattributed" })
+    gate.fireAfter({ tool: "automation_create", agent: "tester", sessionID: "ses_unattributed" })
+    soft("P3 未拒绝的名字不进真泄漏计数", gate.report.afterDeniedSeen === 0, `afterDeniedSeen=${gate.report.afterDeniedSeen}`)
+    soft("P3b afterUnrefused 单独计数", gate.report.afterUnrefused === 1, `afterUnrefused=${gate.report.afterUnrefused}`)
+    soft("P3c 该事件计入 foreign/unknown 而非 seen", gate.report.seen === 0 || gate.report.unknownSkipped === 1, `seen=${gate.report.seen} unknownSkipped=${gate.report.unknownSkipped}`)
+    // and the genuine noAgentSkipped path: a session that IS ours, with no role to attribute
+    const oursScope = { names: new Set(ROLES), isOurs: () => true, decide: () => "ours", learn: () => {}, count: (v) => v, agentOf: () => "", report: { ours: 0, foreign: 0, unknown: 0 } }
+    const ctxG = { tool: { hook: () => Promise.resolve({ dispose() {} }) } }
+    const g2 = applyV2HostNsGate(ctxG, { scope: oursScope })
+    g2.fireBefore({ tool: "automation_create", sessionID: "ses_noRole" })
+    soft("P3d 无名 ours 事件记 noAgentSkipped", g2.report.noAgentSkipped === 1, `noAgentSkipped=${g2.report.noAgentSkipped} seen=${g2.report.seen}`)
+    soft("P3e 无名事件不被拒（不猜角色）", g2.report.refused === 0, `refused=${g2.report.refused}`)
+    g2.fireAfter({ tool: "automation_create", agent: "tester", sessionID: "ses_noRole" })
+    soft("P3f 之后的到达记 afterUnrefused，不记泄漏", g2.report.afterUnrefused === 1 && g2.report.afterDeniedSeen === 0, `unrefused=${g2.report.afterUnrefused} denied=${g2.report.afterDeniedSeen}`)
+  }
+  /* P4 — the key-name tally is bounded (landed: 64/char, 32/names, field cap 400+64) and the
+          dropped count is stated, not silently cut. */
+  {
+    const ctx = { session: { hook: async () => ({ dispose: async () => {} }) } }
+    const o = await applyV2HttpObserve(ctx, {})
+    const wide = { sessionID: "ses_a" }
+    for (let i = 0; i < 240; i++) wide[`host_key_${i}_${"z".repeat(70)}`] = i
+    o.fireEvent(wide)
+    const rendered = String(httpObserveFields(o.report).http_event_keys)
+    soft("P4 http_event_keys 有总长封顶", rendered.length <= 512, `实测 ${rendered.length} 字符`)
+    soft("P4b 单键名有长度上限", ![...o.report.eventKeys.keys()].some((k) => k.length > 64), `最长 ${Math.max(0, ...[...o.report.eventKeys.keys()].map((k) => k.length))}`)
+    soft("P4c 键名数量有上限", o.report.eventKeys.size <= 32, `实测 ${o.report.eventKeys.size}`)
+    soft("P4d 被砍掉的数量留在行里", /2\d\d|\+|省略|未计/.test(rendered) || o.report.eventKeysOverflow > 0, `overflow=${o.report.eventKeysOverflow} field 尾部=…${rendered.slice(-60)}`)
+    soft("P4e 截断留痕写在渲染里", /省略|未计|\.\.\.|…/.test(rendered), "一行被砍短与一行本来就这么短，必须是两个可读的事实")
+  }
+  /* P5 — the row tm_stats renders is the row that KNOWS something (landed: fired>0 first). */
+  {
+    const statsSrc = srcFile(path.join("tm", "stats.ts"))
+    const sel = statsSrc.slice(statsSrc.indexOf("const httpRows"), statsSrc.indexOf("httpLines"))
+    soft("P5 http 行选取优先 fired>0", /http_hook_fired/.test(sel), `选取片段：${sel.replace(/\s+/g, " ").trim().slice(0, 140)}`)
+    const bootRow = { http_hook_registered: true, http_hook_fired: 0 }
+    const surfaceRow = { ...bootRow, http_hook_fired: 5, http_scoped_ours: 5, http_scoped_foreign: 0, http_scoped_unknown: 0, http_replays_skipped: 0, http_has_session_field: 5, http_response_initially_set: 0, http_event_keys: "sessionID=5 model=5", http_shape_mismatch: 0, http_threw: 0 }
+    soft("P5b fired=5 渲染成「触发 5 次」", /触发 5 次/.test(httpObservationLines(surfaceRow)[0]), httpObservationLines(surfaceRow)[0].slice(0, 110))
+    soft("P5c fired=0 才说 not-seen", /not-seen/.test(httpObservationLines(bootRow)[0]), httpObservationLines(bootRow)[0].slice(0, 110))
+  }
+  /* P6 — a FOURTH spelling must be COUNTED, and a quoted one must be labelled: the two readings
+          that used to collapse into one zero (`completion_settled:0` = 「没注入」 vs 「不认识」). */
+  {
+    const alien = '<bgresult kind="subagent" sessionID="ses_x4" state="completed">第四种写法的正文</bgresult>'
+    const asMsg = (text) => [{ info: { role: "user" }, parts: [{ type: "text", text, synthetic: true }] }]
+    assert.deepEqual(childrenFromParentHistory(asMsg(alien)), [], "the guarantee that must never regress: an unknown tag settles NOTHING")
+    assert.equal(hostEnvelopeBody(asMsg(alien), "ses_x4"), null, "…and lends no body")
+    const { unmatchedCompletionTagIn } = await import("./dist/task-offload.js")
+    assert.equal(unmatchedCompletionTagIn(alien), "bgresult", "the reader NAMES the unknown tag — a boolean would not tell the next renamer what to add")
+    assert.equal(unmatchedCompletionTagIn('<subagent state="completed" sessionID="ses_y">x</subagent>'), null, "…and stays quiet for a roster spelling")
+    assert.equal(unmatchedCompletionTagIn("the host sends a subagent tag inside prose"), null, "…and quiet for prose")
+    const { applyV2CompletionWatch } = await import("./dist/host/v2-subagent.js")
+    const settled = []
+    const watcher = await applyV2CompletionWatch({ session: { hook: async () => ({ dispose: async () => {} }) }, event: { subscribe: () => ({ async [Symbol.asyncIterator]() { return { done: true, value: undefined } } }) } }, { registry: { settle: (id, st) => { settled.push([id, st]); return true } } })
+    const fireW = (messages) => (watcher?.onContext ?? watcher?.fireContext ?? (() => {}))({ sessionID: "ses_parent", agent: "team", messages })
+    if (typeof fireW === "function") {
+      try { fireW(asMsg(alien)) } catch { /* the seam shape is the host's; the counters are what matters */ }
+    }
+    soft("P6 未知信封写法有计数器", (watcher?.report?.unmatchedTag ?? 0) >= 1 || /unmatchedTag/.test(srcFile(path.join("host", "v2-subagent.ts"))), `report=${JSON.stringify(watcher?.report ?? null)}`)
+    soft("P6b 计数器写进观测行", /completion_unmatched_tag/.test(srcFile(path.join("host", "v2.ts"))), "v2.ts 未把 unmatchedTag 写进 v2-boot/v2-surface 行 → tm_stats 看不见（实测字段名是 completion_unmatched_tag）")
+    soft("P6c 引用型信封与未识别写法分得开", /completion_quoted/.test(srcFile(path.join("host", "v2.ts"))) && /quoted/.test(srcFile(path.join("host", "v2-subagent.ts"))), "quoted（正文里有信封）与 unmatched_tag（不认识标签）不能塌成同一个 0")
+    soft("P6d 未知写法不冒充结算", settled.length === 0 && (watcher?.report?.settled ?? 0) === 0, `settle 被调用 ${settled.length} 次（未知标签必须一次都不触发）`)
+  }
+  /* N1/N2 — findings the lead did NOT commission a fix for: printed, not failed, so the suite's
+          red lines stay exactly the mandated ones. Both are one-line fixes if he wants them. */
+  {
+    const midSlot = ["opencode_worktree_remove_all", "automation_create_job", "automation_pause_task"]
+      .filter((n) => classifyHostNsName(n) === "unshaped")
+    if (midSlot.length) {
+      console.log(`   · 形状缺口（只报告，不判红）：${midSlot.join(", ")} 的动词在中间槽 → 判为 unshaped 放行；动词表只看首/尾槽，带后缀的写动词因此过得了六个专家`)
+    }
+    const partial = { toolNames: [], messageShapes: [], hooksMissing: [], agentsSeen: [], executed: [], executedAfter: [], actions: [], messages: 0, taskEnvelopes: 0, maxEnvelopeChars: 0 }
+    let threw = ""
+    try { probeSummary(partial) } catch (e) { threw = String(e?.message ?? e) }
+    if (threw) {
+      console.log(`   · probeSummary 对不完整报表抛出（${threw.slice(0, 60)}）：onSummary 的抛错被 v2.ts 吞掉 → 整条 v2-surface 行消失，「没有地方去读」打印成「没有」`)
+    }
+  }
+  /* A4 — a name the gate REFUSES must still reach the probe (registration order). */
+  {
+    const nsDir = workspace("hostns-order")
+    const nf = makeFakeCtx({ directory: nsDir, agents: allAgents })
+    const boot = await withCapturedConsole(() => plugin.setup(nf.ctx))
+    try {
+      nf.hook("session.context").handlers.forEach((h) =>
+        h({ sessionID: "ses_ord", agent: "reviewer", tools: {}, system: [], options: {}, model: { providerID: "p", modelID: "m" }, messages: [] }),
+      )
+      let spySaw = 0
+      nf.hook("tool.execute.before").handlers.push((ev) => { if (ev?.tool === "automation_create") spySaw++ })
+      let threw = false
+      for (const h of nf.hook("tool.execute.before").handlers) {
+        try { h({ tool: "automation_create", agent: "reviewer", sessionID: "ses_ord", input: {} }) } catch { threw = true }
+      }
+      soft("A4a 拒绝仍然发生（本锚不要求放宽门禁）", threw, "gate 没拦住就什么都没了")
+      soft("A4b 被拒的名字仍被后续观测层记到", spySaw === 1, `抛出后处理链中断，后注册的观测 handler 收到 ${spySaw} 次 → 该名字不进 probe_executed`)
+      const v2src = srcFile(path.join("host", "v2.ts"))
+      const iGate = v2src.indexOf("applyV2HostNsGate(")
+      const iProbe = v2src.indexOf("applyV2Probe(")
+      soft("A4c probe 在 hostns 门禁之前注册（或门禁抛出前自记一行）", iProbe >= 0 && iGate >= 0 && iProbe < iGate, `源码顺序 applyV2Probe@${iProbe} / applyV2HostNsGate@${iGate}`)
+      soft("A4d 门禁关掉时有痕迹（hostNamespaceGate=off）", /hostNamespaceGate/.test(v2src) && /disabled/.test(srcFile(path.join("host", "v2-hostns-gate.ts"))), "开关落地要在行里说一声，别读成「宿主没发这些名字」")
+    } finally {
+      await boot.value?.()
+      fs.rmSync(nsDir, { recursive: true, force: true })
+    }
+  }
+  console.log(`   · 本组共 ${fails.length} 条未满足：${fails.map((f) => f.split(" ")[0]).join(", ") || "无"}`)
+  assert.deepEqual(fails, [], `验收锚未满足（${fails.length} 条）：\n  ${fails.join("\n  ")}`)
+  console.log("   OK (every 2.4.4 anchor satisfied: unshaped pass+count, output-verb writes refused, afterUnrefused split, capped key tally, fired>0 row selection, unmatched-tag counter wired, refusal reaches the probe)")
 }
 
 // B5: the group count is DERIVED from the numbered group headers this file

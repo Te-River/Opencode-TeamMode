@@ -202,9 +202,28 @@ export interface V2SessionContext {
   options: Record<string, unknown>
 }
 
+/**
+ * 2.4.4's `http.request` session-hook event (changelog 2026-12-03, #67635). There is
+ * NO shape document — docs/plugins does not list the hook — so every member is
+ * optional and the object stays open. The only consumer is the observation layer,
+ * and a guessed concrete shape would turn a host field-rename into a build error
+ * instead of an observed key-name count. `response` is declared mutable because the
+ * changelog makes it settable BY a plugin; this package never assigns it
+ * (ADR 2026-12-05 candidate 2: observation only, a takeover needs a new ADR).
+ */
+export interface V2HttpRequestEvent {
+  readonly agent?: string
+  readonly sessionID?: string
+  response?: unknown
+  readonly [key: string]: unknown
+}
+
 export interface V2SessionHooks {
   readonly context: V2SessionContext
   readonly compaction: V2SessionContext & { result?: unknown }
+  /** New on 2.4.4. Declared so `session.hook("http.request", …)` typechecks; the
+   *  registrant is `v2-http-observe.ts` and it only reads key names and counts. */
+  readonly "http.request": V2HttpRequestEvent
   /*
    * There is deliberately NO `prompt` point here.  An earlier revision declared
    * one, and reading it as callable would have built the v2 sub-agent offload on a

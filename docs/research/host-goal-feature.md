@@ -315,3 +315,18 @@ against a live `Object.keys(ctx)` dump — the two agree exactly):
 - Docs: `/docs/build/plugins/server` is 65 599 chars with **zero** `goal` hits; `openapi.json` is
   31 468 lines / `paths[142]` / 32 tags and carries no goal route.
 
+## 2026-12-05 — re-verification on host 2.4.5 (zero-token read + read-only binary scan)
+
+- **Still supported, still read-only.** `tm_goal {action:"status"}` on 2.4.5 answers
+  `当前会话没有宿主目标（opencode.goal 返回 null）` — that is the *real null* branch (the seam resolved), not the
+  `phase=client` / `phase=execute` absences, so the built-in `opencode.goal` plugin is still registered.
+- **Read-only windowed scan of the 2.4.5 CLI** (261.8 MB, 33 × 8 MiB windows, `indexOf` only):
+  `A goal is now active for this session` ×1 (the sentence `/goal` emits), `opencode.goal` ×3,
+  `maxRounds` ×27, and `session.goal` ×**0** → there is still **no write RPC**; the user-facing command
+  remains the only way to set/pause/resume/clear.
+- **Changelog**: 2.4.3 / 2.4.4 / 2.4.5 carry no goal entry (2.4.1 fixed a cache-cost regression in long
+  goal sessions), which is consistent with "the interface did not move".
+- **Not re-verified**: an actual `set` — that starts the host's own goal reviewer and its continuation
+  turns, so it needs the user's explicit approval; `tm_goal` still reports 已提交, never 已生效, and only
+  the next turn's `get` (host `status:"active"`) counts as proof.
+

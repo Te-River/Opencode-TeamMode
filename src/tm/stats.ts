@@ -31,6 +31,7 @@ import * as fs from "node:fs"
 import * as path from "node:path"
 import type { ToolDefinition, ToolResult } from "../types.js"
 import { renderCapabilityMatrix, type CapabilityRow } from "../capabilities.js"
+import { HOST_COMPLETION_TAGS } from "../task-offload.js"
 import { tmError, toToolResult } from "./result.js"
 import type { RunStore } from "./store.js"
 
@@ -462,6 +463,177 @@ export function computerUseLines(line: Record<string, unknown>): string[] {
   return out
 }
 
+/**
+ * The host's own namespaced built-in tools (`automation_*` / `opencode_*` on 2.4.x),
+ * as OBSERVED / REFUSED / UNOBSERVED rather than adjectives.
+ *
+ * This section exists because the honest answer to "is the lead the only one who can
+ * schedule a cron job?" is a measurement, not a rule we wrote: the roster lives in
+ * `src/host/v2-hostns-gate.ts`, and what happened to it lives on these rows.  A
+ * `hostns_seen: 0` is NOT "nothing to refuse" — it is either "nobody called one" or
+ * "this host stopped raising the inner event", and only `probe_executed` tells them
+ * apart, so the line says which of the two it can prove.
+ */
+export function hostNamespaceLines(line: Record<string, unknown>): string[] {
+  if (line.hostns_seen === undefined) return []
+  const seen = Number(line.hostns_seen ?? 0)
+  const read = Number(line.hostns_read ?? 0)
+  const lead = Number(line.hostns_lead ?? 0)
+  const refused = Number(line.hostns_refused ?? 0)
+  const afterDenied = Number(line.hostns_after_denied ?? 0)
+  const afterUnrefused = Number(line.hostns_after_unrefused ?? 0)
+  const foreign = Number(line.hostns_foreign_skipped ?? 0)
+  const unknownScope = Number(line.hostns_unknown_skipped ?? 0)
+  const noAgent = Number(line.hostns_no_agent_skipped ?? 0)
+  const threw = Number(line.hostns_threw ?? 0)
+  const threwBefore = Number(line.hostns_threw_before ?? 0)
+  const threwAfter = Number(line.hostns_threw_after ?? 0)
+  const observed = String(line.hostns_observed ?? "").trim()
+  const out: string[] = []
+  if (line.hostns_disabled === true) {
+    // The user's exit, said FIRST: `hostns_seen` can only be 0 when the gate never
+    // registered, and the sentence below would then report "nobody called one" from a
+    // counter that cannot move.  Not a seam failure, not a block, not an absence of calls.
+    out.push(
+      "宿主命名空间门禁（`automation_*` / `opencode_*`）本进程未注册：`hostNamespaceGate: \"off\"`（用户配置的出口，不是缝故障，也不是「没调用」或「已拦住」；R6 与网络地址红线不受影响）。",
+    )
+    return out
+  }
+  if (!seen) {
+    out.push(
+      `宿主命名空间门禁（\`automation_*\` / \`opencode_*\`）本进程 0 次命中：这一格是「没观测到调用」，不是「已拦住」。` +
+        `同一行的 \`probe_executed\` 里有没有这些名字才是判据——有名字而这里为 0，说明宿主不再为它们发内层事件，规则就落空了。` +
+        `（本层注册在探针之后，被拦下的名字同样会进 \`probe_executed\`，所以「被我们拦了」与「没人看见」是两个分得开的状态。）`,
+    )
+  } else {
+    out.push(
+      `观测到的名字：${observed.split(" ").filter(Boolean).map((n) => `\`${n}\``).join(" ")}` +
+        ` · 只读放行 ${read} · lead 放行 ${lead} · 拒绝 ${refused}` +
+        (String(line.hostns_refused_roles ?? "").trim() ? `（角色 ${line.hostns_refused_roles}）` : "") +
+        (String(line.hostns_refused_tools ?? "").trim() ? `（工具 ${line.hostns_refused_tools}）` : ""),
+    )
+  }
+  if (afterDenied) {
+    // THE one leak signal in this family, and it hangs on this number alone:
+    // `hostns_after_unrefused` counts the arrivals whose `execute.before` carries NO
+    // matching refusal, i.e. the gate's fail-open paths working as designed. Charging
+    // those to this sentence would read a design as a defect.
+    out.push(
+      `⚠ ${afterDenied} 次拒绝有同 id 的 \`execute.after\` 到达：execute.before 的抛出没拦住它（或宿主对被拒调用照旧回报结果）。` +
+        `这是插件缺陷线索，不是用户操作问题——把 \`hostns_after_denied\` 行连同工具名一起报上来。`,
+    )
+  }
+  if (afterUnrefused) {
+    out.push(
+      `\`execute.after\` 另有 ${afterUnrefused} 次到达而 before 没有同 id 的拒绝记录：放行路径，设计内，不是泄漏（判泄漏只看 \`hostns_after_denied\`）。`,
+    )
+  }
+  const note = String(line.hostns_gate_note ?? "").trim()
+  if (note) out.push(note)
+  const blind = [
+    foreign ? `非 Team 会话跳过 ${foreign}（不碰、只计数）` : "",
+    unknownScope ? `角色无法归因（scope=unknown）跳过 ${unknownScope}（unknown ≠ ours，所以也没碰）` : "",
+    noAgent ? `角色无法确定 ${noAgent}（不猜，故不拦）` : "",
+    // Which half threw is a different fact: a `before` throw left that call UNJUDGED, an
+    // `after` throw only cost an observation of a call that already happened.  `hostns_threw`
+    // stays the sum and is printed only when the row predates the split.
+    threwBefore ? `before 分析抛异常放行 ${threwBefore}（该次判定没做成）` : "",
+    threwAfter ? `after 抛异常 ${threwAfter}（调用已发生，只少一次观测）` : "",
+    threw && !threwBefore && !threwAfter ? `分析抛异常放行 ${threw}（这一行没有 before/after 拆分字段）` : "",
+  ].filter(Boolean)
+  if (blind.length) out.push(`未拦下的原因，逐个计数：${blind.join(" · ")}`)
+  out.push(
+    "为什么没有具名权限三元组：实测 `automation_*` 从不进 `permission.evaluate`，" +
+      "`opencode_*` 两个观测名里只有一个进了（`opencode_list_mcp_events` 进了、`opencode_worktree_list` 没进）——" +
+      "对一个宿主不 evaluate 的动作名写 allow/deny 就是声称一个不存在的能力，所以名单只在 execute 层定义一次。" +
+      "`generate_image` / `generate_video` / `opencode_session_move` 两个 seam 都没出现过，本层不为未观测的名字设规则。",
+  )
+  return out
+}
+
+/** The host's completion-injection spellings, rendered from the ONE list
+ *  (`HOST_COMPLETION_TAGS` in `../task-offload.js`).  This section used to say `<task>`,
+ *  a generation this host stopped using, and 2.4.4's `<background-result …>` then read as
+ *  "the probe found nothing" — a stale label wearing a measurement's clothes.  The names
+ *  are NOT re-listed here. */
+const ENVELOPE_TAG_HINT = HOST_COMPLETION_TAGS.map((tag) => `<${tag} …>`).join(" / ")
+
+/** 工具交付 — THREE calibers, THREE source labels (2.4.4 wiring).
+ *  `sent` is our own config flag (发出), `observed` is the HOST's `codemode` field on
+ *  its execute events (实测, collected by v2-probe, rendered per tool as
+ *  direct/catalog/unknown), and `inferred` is the assembled-request surface reading
+ *  (推断). An unreadable observed value prints `unknown` — never `direct`, because
+ *  "nowhere to read" is not "a measured no" (the same red line as `counters_note`). */
+export function toolDeliveryBits(line: Record<string, unknown>): string[] {
+  const bits: string[] = []
+  // A row from a build that recorded none of these fields renders NOTHING: an absent
+  // measurement is not this build's measurement, and narrating it would invent a verdict.
+  if (
+    line.tools_codemode === undefined &&
+    line.delivery === undefined &&
+    line.delivery_tools === undefined &&
+    line.tools_in_request === undefined
+  ) {
+    return bits
+  }
+  const sent = String(line.tools_codemode ?? "").trim()
+  if (sent) bits.push(`工具交付·发出(sent)=${sent}（我们发的 options.codemode 标记，不是宿主结果）`)
+  const observed = String(line.delivery ?? "").trim()
+  const tools = String(line.delivery_tools ?? "").trim()
+  const nameless = num(line.delivery_nameless)
+  // Nameless execute events are a number of their own (`delivery_nameless`), never a `?`
+  // row in the per-tool table — a phantom name would claim a tool that does not exist.
+  const namelessClause = nameless ? ` · ${nameless} 次 execute 事件没带工具名（单独计数，不进逐工具表；这也不是「宿主没发事件」）` : ""
+  if (observed && observed !== "unobserved") {
+    bits.push(`工具交付·宿主投递(observed)=${observed}${tools ? `（逐工具：${tools}；unknown=宿主事件没带 codemode 字段）` : ""}${namelessClause}`)
+  } else if (observed === "unobserved") {
+    // `unobserved` is the probe's word for 「两个 execute 钩子都没落到东西」 — not a fifth
+    // delivery state, so it prints as unknown plus its reason.
+    bits.push(`工具交付·宿主投递(observed)=unknown（探针没收到任何带工具名的 execute 事件——是「没有地方去读」，别读成 direct 或 catalog）${namelessClause}`)
+  } else {
+    bits.push(`工具交付·宿主投递(observed)=unknown（这一行没有宿主 codemode 实测读数——启动行写于任何 execute 事件之前，别读成 direct 或 catalog）${namelessClause}`)
+  }
+  const inferred = String(line.tools_in_request ?? "").trim()
+  if (inferred === "unobserved") bits.push("工具交付·请求内可见(inferred)=unobserved（本进程没见到任何组装请求；三态里这不等于 catalog-only）")
+  else if (inferred === "tm-in-request") bits.push("工具交付·请求内可见(inferred)=tm-in-request（组装请求的工具面出现过 tm_* 名——请求面推断，不是宿主声明）")
+  else if (inferred) bits.push(`工具交付·请求内可见(inferred)=${inferred}（请求面推断，不是宿主声明）`)
+  return bits
+}
+
+/** The 2.4.4 transport-seam section, read off the newest row that carries the fields
+ *  — same one-section-from-one-row rule as the computer-use and hostns sections (the
+ *  same fact repeated on every boot row is noise; the newest row describes now). */
+export function httpObservationLines(line: Record<string, unknown>): string[] {
+  if (line.http_hook_registered === undefined) return []
+  if (!line.http_hook_registered) {
+    const reason = String(line.http_register_error ?? "").trim()
+    return [
+      reason
+        ? `没接上：宿主拒绝了注册或注册直接抛出（宿主给出的读数：${reason}）——传输层证据缺席记在能力行 missing，不影响其余治理层`
+        : line.http_seam_present
+          ? "没接上：session 域有 hook() 但注册未落定或被拒——判据是能力行与 http_register_error"
+          : "没接上：这个宿主的 session 域没有 hook()（2.4.4 之前的宿主停在这里）——能力行=missing，别读成「没有模型请求」",
+    ]
+  }
+  const fired = Number(line.http_hook_fired ?? 0)
+  if (!fired) {
+    // 「本窗口」, not 「本进程」: this row is a reading off the trajectory window tm_stats can
+    // see, and a 0 here only says no row in it recorded a firing.
+    return ["已注册，本窗口内 0 次触发：宿主还没把一次模型 HTTP 请求经过插件。0 是「没等到」，不是「缝坏了」，也不是「没有请求」——能力行给的是 not-seen"]
+  }
+  const keys = String(line.http_event_keys ?? "").trim()
+  const bits = [
+    `触发 ${fired} 次（去重；同事件重放跳过 ${line.http_replays_skipped ?? 0}）`,
+    `作用域 ours=${line.http_scoped_ours ?? 0} · foreign=${line.http_scoped_foreign ?? 0}（只计数，一次副作用都不产生）· unknown=${line.http_scoped_unknown ?? 0}（unknown ≠ ours）`,
+    `带 sessionID ${line.http_has_session_field ?? 0}/${line.http_scoped_ours ?? 0} 次`,
+    `宿主先写 response ${line.http_response_initially_set ?? 0} 次（本层从不写 event.response，这条是基线证据）`,
+  ]
+  if (Number(line.http_shape_mismatch)) bits.push(`非对象事件 ${line.http_shape_mismatch} 次（形状信号）`)
+  if (Number(line.http_threw)) bits.push(`⚠ 观测内异常放行 ${line.http_threw} 次`)
+  if (keys) bits.push(`键名计数（只名字，无值）：${keys}`)
+  return [`传输层观测（只读，无接管）：${bits.join(" · ")}`]
+}
+
 /** The sub-agent cap's EXCLUDED running rows, appended to its own line.
  *
  *  Why this exists: the running side of the cap used to count forever, so a row the
@@ -490,6 +662,18 @@ export function renderStats(
   head.push(
     `**口径**：统计自本插件保留的 trajectory（每次插件进程一个 run 目录，TTL 到期即清），` +
       `token 为 CJK 感知估算值，时间来自事件时间戳——是量级，不是账单。`,
+  )
+  // The observability layer reports on ITSELF here, because the two failure faces are
+  // otherwise indistinguishable from a quiet host: `probe_summary_failed` (the probe could not
+  // turn its report into a summary — the row was still written, with `unobserved` in the
+  // affected fields, see `probe_partial_fields`) and `surface_row_failed` (the whole surface
+  // row could only be written in a degraded shape). A NON-zero number means the rows in this
+  // window are thinner than they look; it does NOT mean the host stopped calling us, and an
+  // absent row is still a different fact from a failed one.
+  head.push(
+    `观测自身：` +
+      `${stats.boot.some((l) => Number(l.probe_summary_failed ?? 0) > 0) ? "⚠ " : ""}` +
+      `probe_summary_failed = 汇总构建抛出（该行的相关字段是 unobserved，不是 0 次） · surface_row_failed = 快照行降级写入（只带兜底字段）。两者为 0 才是「本窗口没有降级行」；别把降级行读成「宿主没调用」。`,
   )
   head.push(
     `窗口：${stats.window.runs} 个 run（本次读取 ${opts.runDirs} 个）· ${stats.window.events} 条事件 · ` +
@@ -581,15 +765,49 @@ export function renderStats(
         // Recognised is not the same as rewritten: this is the number that says
         // "we can read this host's envelope format", and its being 0 while
         // sub-agents clearly ran says the opposite.
+        // FIX-3 boundary, stated because it is invisible from the counter alone:
+        // `parseHostEnvelope` now requires the WHOLE text to be one envelope, so an envelope
+        // wrapped in prose is NOT rewritten by `v2-offload` (it prints under
+        // `completion_quoted` above). 未重写 = 方向保守：多花 token，不删内容。
         line.native_envelopes !== undefined ? `认出的子代理信封 ${line.native_envelopes} 个` : "",
         line.native_tokens_saved !== undefined && Number(line.native_tokens_saved) > 0 ? `省 ${line.native_tokens_saved} token` : "",
         // Which session seam actually fired, and did the host's completion envelope
         // settle anything. Both counters print even when zero: "the host never fired it"
         // and "we never looked" have to stay distinguishable.
+        // FOUR settle readings, four sentences, never merged into one 「没结算」:
+        // ① nothing reached us at all (the seam is armed, wait); ② an envelope on the list
+        // was recognised (settled, or not yet — look at `state`); ③ a tag carrying `state=`
+        // and a `ses_…` id that is NOT on the list (the host renamed again — the silence
+        // that shipped the 2.4.4 defect); ④ text that DID arrive and we declined to treat
+        // as a delivery, in one of ITS three own buckets, each named separately so a reader
+        // knows which next move applies: a roster tag whose attribute quoting the grammar does
+        // not accept (`completion_malformed`), an envelope merely QUOTED inside prose
+        // (`completion_quoted`), or a part explicitly marked `synthetic:false` whose whole text
+        // is an envelope (`completion_typed_refused` — a typed message, never an injection).
+        // ① and ④ must never print alike: the first next move is to wait, the second is to
+        // check the name list / quoting rules / who wrote the part.
         line.completion_context_fired !== undefined
           ? `完成注入监听：session.context 触发 ${line.completion_context_fired} 次（${line.completion_skipped ?? 0} 次因无待结算子代理而跳过）· 认出信封 ${line.completion_envelopes ?? 0} 个 → 结算 ${line.completion_settled ?? 0} 个` +
             (!Number(line.completion_context_fired)
               ? "（这条缝一次都没响：宿主没把请求历史经过插件，别把 0 当成没有子代理）"
+              : Number(line.completion_envelopes ?? 0) > 0
+                ? Number(line.completion_settled ?? 0) > 0
+                  ? "（名单内的写法认到了，且已结算）"
+                  : "（认得信封但一个都没结算——state 还没走到 completed，或正文属于已知的子会话之外；不是「没交付」）"
+                : Number(line.completion_unmatched_tag ?? 0) || Number(line.completion_malformed ?? 0) || Number(line.completion_quoted ?? 0) || Number(line.completion_typed_refused ?? 0)
+                  ? ""
+                  : "（宿主这一轮没有注入完成信封——0 是「没注入」，不是「子代理没交付」）") +
+            (Number(line.completion_unmatched_tag ?? 0)
+              ? ` · ⚠ 读到 ${line.completion_unmatched_tag} 个带 \`state=\` 与 \`ses_…\` 而不在名单里的标签：宿主可能又改信封名了（名单只在 \`HOST_COMPLETION_TAGS\` 定义一次，本层不改它）——认不出 ≠ 没交付`
+              : "") +
+            (Number(line.completion_malformed ?? 0)
+              ? ` · ⚠ ${line.completion_malformed} 段落在 \`completion_malformed\`：标签名在名单内而属性引号不合本层语法。这是「注入了但我们没认它的语法」，不是「宿主没注入」——下一步查语法规则，等下一次触发不会自己变好`
+              : "") +
+            (Number(line.completion_quoted ?? 0)
+              ? ` · ${line.completion_quoted} 段落在 \`completion_quoted\`：信封被前后说明包着（引用式文本），按引用计数、没当交付，也**没有重写**（方向保守：宁可多花 token，不删用户内容）`
+              : "") +
+            (Number(line.completion_typed_refused ?? 0)
+              ? ` · ${line.completion_typed_refused} 段落在 \`completion_typed_refused\`：part 明确标了 \`synthetic:false\`（打字/非注入来源）而整段就是信封——看到了但故意不当交付，这类文本属于会话本身，重写它会动用户写下的东西。要查的是「谁写了这个 part」，不是「宿主又改了注入格式」`
               : "")
           : "",
       ].filter(Boolean)
@@ -646,16 +864,11 @@ export function renderStats(
           ? `作用域：我们 ${line.scope_ours} · 他人 ${line.scope_foreign} · 未判定 ${line.scope_unknown}`
           : "",
         line.guard_foreign_skipped ? `门禁为非 Team 会话让路 ${line.guard_foreign_skipped} 次` : "",
-        // The honest half of the delivery question: what we SENT (tools_codemode) and
-        // what the assembled request actually CARRIED (tools_in_request). On 2.0.16 the
-        // two disagree, and printing only the first would let a boot line claim a
-        // delivery mode the host never gave.
-        line.tools_codemode ? `工具交付：发出=${line.tools_codemode} · 请求内实际可见=同 run 的 surface/shutdown 行（来源标在行首）` : "",
-        // The boot row cannot carry this observation — the first request has not happened
-        // when it is written. Since A3 both the throttled surface row and the shutdown
-        // row do, so a sent flag can never be read as an outcome, and a run that never
-        // reaches dispose still shows what the host actually delivered.
-        line.tools_in_request ? `工具交付：请求内实际可见=${line.tools_in_request}（direct 是否被宿主采纳只看这一项）` : "",
+        // 工具交付, three labelled calibers (sent / observed / inferred) in ONE place —
+        // a boot line that printed only the sent flag would claim a delivery mode the
+        // host never gave, and a row without the host's `codemode` reading must print
+        // unknown, not a default (see `toolDeliveryBits`).
+        ...toolDeliveryBits(line),
         line.native_capped !== undefined ? `快照按寻址预算截断 ${line.native_capped} 次（不是卸载：ref 留在上下文里）` : "",
         line.native_report_capped !== undefined ? `报告型输出保留表格截断散文 ${line.native_report_capped} 次（表格整份留下，句柄装全文）` : "",
         // The collect side's own coverage. `seen > 0` with `registered = 0` is the tm_join
@@ -729,7 +942,9 @@ export function renderStats(
         line.probe_evaluations !== undefined ? `permission.evaluate ${line.probe_evaluations} 次（动作：${line.probe_actions || "无"}）` : "",
         line.probe_url_resources !== undefined ? `其中资源里带 URL 的 ${line.probe_url_resources} 次` : "",
         line.probe_ctx_domains ? `ctx 给了：${line.probe_ctx_domains}` : "",
-        line.probe_messages !== undefined ? `请求里消息数 ${line.probe_messages} · 注入的 <task> 信封 ${line.probe_task_envelopes} 个（最长 ${line.probe_max_envelope_chars} 字符）` : "",
+        line.probe_messages !== undefined
+          ? `请求里消息数 ${line.probe_messages} · 注入的完成信封 ${line.probe_task_envelopes ?? 0} 个（匹配器认的写法：${ENVELOPE_TAG_HINT}${line.probe_envelope_tags ? ` · 实测 tag：${line.probe_envelope_tags}` : ""}${line.probe_envelope_forms ? ` · 实测 form：${line.probe_envelope_forms}` : ""} · 最长 ${line.probe_max_envelope_chars ?? 0} 字符）`
+          : "",
         line.probe_hooks_missing ? `挂不上的钩子：${line.probe_hooks_missing}` : "",
       ].filter(Boolean)
       const allBits = [...offBits, ...probe]
@@ -745,6 +960,33 @@ export function renderStats(
     )
     const cuLines = cuRow ? computerUseLines(cuRow) : []
     if (cuLines.length) out.push("", "### 计算机使用（可选 MCP · server 名 computeruse）", "", ...cuLines.map((t) => `- ${t}`))
+    // The host's own namespaced built-in tools get their own section for the same
+    // reason computer-use does: the deny is NOT in the permission table, so nothing
+    // else on the page would say whether the rule ever fired.
+    const hnRow = bootSnapshots(b).find((l) => l && l.hostns_seen !== undefined)
+    const hnLines = hnRow ? hostNamespaceLines(hnRow) : []
+    if (hnLines.length) out.push("", "### 宿主命名空间工具（automation_* / opencode_*）", "", ...hnLines.map((t) => `- ${t}`))
+    // The 2.4.4 transport observation gets its own section for the same reason: it is
+    // the only place that answers "does this host route model HTTP requests past
+    // plugins at all", and the answer must distinguish missing / not-seen / fired.
+    // WHICH row it reads is load-bearing (Major 4): `bootSnapshots` ranks `v2-boot` first,
+    // and the boot row spreads `httpObserveFields` at a moment when `http_hook_fired` is
+    // structurally 0 — a plain `find` therefore could only ever print the not-seen
+    // sentence, making the one state it exists to distinguish (「触发了 N 次」) unreachable.
+    // Chosen fix: the ROW PICK, not the field split — the boot row has to stay a complete
+    // registration verdict, because that is the row that proves a refusal on a host that
+    // never fires. Among rows carrying the fields: the NEWEST one that records a firing,
+    // else the newest one. Newest-first by `ts` rather than `bootSnapshots`' prio order,
+    // so a previous process's count is never printed beside this window's reading.
+    const httpRows = bootSnapshots(b).filter((l) => l && l.http_hook_registered !== undefined)
+    const httpTs = (l: Record<string, unknown>): number => {
+      const t = Date.parse(String(l.ts ?? ""))
+      return Number.isFinite(t) ? t : -1
+    }
+    const httpOrdered = [...httpRows].sort((x, y) => httpTs(y) - httpTs(x))
+    const httpRow = httpOrdered.find((l) => Number(l.http_hook_fired) > 0) ?? httpOrdered[0]
+    const httpLines = httpRow ? httpObservationLines(httpRow) : []
+    if (httpLines.length) out.push("", "### 传输层观测（2.4.4 的模型 HTTP 请求钩子 · 只读，不应答）", "", ...httpLines.map((t) => `- ${t}`))
   }
 
   const g = stats.governance

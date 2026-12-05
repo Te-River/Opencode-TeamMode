@@ -205,6 +205,7 @@ export const CONFIG_KEYS: readonly ConfigKeySpec[] = [
   { key: "dynamicTail", type: "string", default: "off", enum: ["on", "off"], doc: "易变上下文尾部注入；宿主 2.1.x 会把它当作真实用户消息持久化并回放（实测 2026-10-22），故默认关闭，仅在确认宿主行为安全后手动开启。on = 易变上下文（状态卡/窗口/重试指令/拆分建议）合并为请求末尾的一条消息，system 保持稳定以命中前缀缓存；off = 1.9.x 前的 system 注入行为（字节级一致）。" },
   { key: "sessionInstructions", type: "string", default: "on", enum: ["on", "off"], doc: "把易变上下文（状态卡/窗口/重试指令/拆分建议）写成宿主的 keyed session instructions（2.2.0+：不破缓存、跨压缩存活、不额外起一轮）；宿主没有该缝时自动回退到 system 注入。off = 不注册该层，走 system。" },
   { key: "subagentConcurrency", type: "number", default: 8, min: -1, max: 100, doc: "子代理并发上限（running + 在飞派发）；0 = 不限；负值无效，回落默认 8（不夹到 0——0 是“不限”，一个笔误不该把上限关掉）。" },
+  { key: "hostNamespaceGate", type: "string", default: "on", enum: ["on", "off"], doc: "宿主内建命名空间工具（automation_* / opencode_*）的角色门禁：on = 按工具名的动词形状判定，六个专家的状态变更调用被拒（读动词与形状未知名七个角色都放行）；off = 完全不注册该门禁钩子。只管这一层角色收窄，不影响也不放宽 R6 环境防护与网络地址红线。" },
   // ---- RED-LINE knobs: honored ONLY in the global file (D1) ----
   {
     key: "envProtect",

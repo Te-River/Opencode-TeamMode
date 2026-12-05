@@ -3170,7 +3170,11 @@ try {
         // C. the child context has no body → the host's PARENT envelope is the fallback
         {
           const parentMessages = [
-            { info: { role: "user" }, parts: [{ type: "text", text: "brief" }] },
+            // `synthetic: true` is the host's own marker for an injection (src/task-offload.ts
+            // applies three locks, one of them synthetic). The fixtures carry it so a scanner
+            // that starts honouring the flag keeps passing — and a user's pasted transcript,
+            // which never does, is pinned as a non-source by test-v2-adapter group 46.
+            { info: { role: "user" }, parts: [{ type: "text", text: "brief", synthetic: true }] },
             { info: { role: "assistant" }, parts: [{ type: "text", text: "已派发" }] },
             {
               // two envelopes in ONE message for the same child: the LAST one wins
@@ -3178,13 +3182,14 @@ try {
               parts: [
                 {
                   type: "text",
+                  synthetic: true,
                   text:
                     envelope("ses_kidC", "STATUS: done\nEVIDENCE: 旧正文，不该被取") + "\n" +
                     envelope("ses_kidC", "STATUS: done\nEVIDENCE: 信封里的正文"),
                 },
               ],
             },
-            { info: { role: "user" }, parts: [{ type: "text", text: envelope("ses_other", "STATUS: done\nEVIDENCE: 别人的正文") }] },
+            { info: { role: "user" }, parts: [{ type: "text", text: envelope("ses_other", "STATUS: done\nEVIDENCE: 别人的正文"), synthetic: true }] },
           ]
           const { rt } = await v2Runtime("join-envelope", {
             parents: { ses_kidC: "ses_v2lead" },
@@ -3229,7 +3234,7 @@ try {
           const env = (sid, body, state = "completed") =>
             `<subagent sessionID="${sid}" state="${state}" description="修登录">${body}</subagent>`
           const shellTag = (id, state, command = "npm test") => `<shell id="${id}" state="${state}" command="${command}">…</shell>`
-          const parentText = (...texts) => texts.map((text) => ({ info: { role: "user" }, parts: [{ type: "text", text }] }))
+          const parentText = (...texts) => texts.map((text) => ({ info: { role: "user" }, parts: [{ type: "text", text, synthetic: true }] }))
 
           // ① the pure scanners — a matcher that never fires would look exactly like "no
           //    candidates", which is the shape of the dead task-offload matcher.
@@ -3485,6 +3490,132 @@ try {
       assert.equal(dmod.parseDispatchTitle("随便一个会话", ["tester"]), null, "an ordinary session is not ours")
     }
     console.log("10. tm_dispatch removed (not registered, lead denied) + tm_join as the collect side: adoption of leftovers (both title shapes) with a host task child never claimed on speculation, named-id claims verified against host parentage, status/event settle, cancel, offloaded fat replies, the wait budget and its chained-wait cut, the presumed-settle body-completeness warning (complete / half / missing), the goal tripwire with the todowrite escape, the wake-gated steer + explicit-id cancel (host always asked) + parent-envelope body fallback, restart recovery from the PARENT TRANSCRIPT (ACK / completion envelope, parentage verified, adopt_history counters incl. settled/running, idempotent, and the SPLIT: only children that can still be running stay in the table while finished leftovers are one `另有 N 条` count yet still readable by `ids`; the host's session.get outranks the envelope — a history `state=error` envelope may not turn a live child into 失败 — and the envelope decides only when that read fails, labelled 按历史信封推断; no `0s` from an unmeasured start), the background-shell section (running forbids re-dispatch, completed is reported), and the pure helpers")
+  }
+
+  // ---------- 10b. host 2.4.4 `<background-result>` end to end + settle semantics ----------
+  // The 2.4.4 rename made tm_join report a FINISHED child as 运行中 forever: the collect side
+  // knew only `<task …>` / `<subagent …>`. §7d4 of test-v2-adapter pins the parser; this group
+  // pins the tool's own two outputs — the row's state and the body it prints — because the
+  // symptom the user saw lives here, not in the regex.
+  {
+    const env244 = (sid, body, state = "completed", desc = "Host 2.4.x tool/changelog research") =>
+      `<background-result kind="subagent" sessionID="${sid}" state="${state}" description="${desc}">${body}</background-result>`
+    const env244ok = (sid, body, state = "completed", desc = "Host 2.4.x 研究") =>
+      `<background-result kind="subagent" sessionID="${sid}" state="${state}" description="${desc}">${body}</background-result>`
+    const parentMsg = (text, synthetic = true) => [
+      { info: { role: "user" }, parts: [{ type: "text", text, synthetic }] },
+    ]
+    const joinRt = async (label, over) =>
+      mkRuntime({
+        directory: mktmp(label),
+        client: {
+          session: {
+            __sdkNamespace: "session",
+            messages: async function () { return { ok: true, data: over.messages ?? [] } },
+            get: async function (o) {
+              const id = String(o?.sessionID ?? o?.path?.id ?? "")
+              const rec = (over.sessionRecord ?? {})[id]
+              return {
+                ok: true,
+                data: {
+                  id,
+                  parentID: (over.parents ?? {})[id],
+                  agent: "tester",
+                  ...(rec ? { outcome: rec.outcome, time: { created: 1000, updated: rec.idle ?? 0, idle: rec.idle ?? 0 } } : {}),
+                },
+              }
+            },
+            status: async function () { return { ok: true, data: over.statusMap ?? {} } },
+          },
+        },
+        $: async () => ({ stdout: "", code: 0 }),
+      }, {})
+    const LEAD = { agent: "team", sessionID: "ses_244lead", directory: "." }
+
+    // ① the regression itself: a 2.4.4 envelope in the parent transcript DELIVERS the body,
+    //    and the block says where the text came from.
+    {
+      const rt = await joinRt("join-bg244", {
+        messages: parentMsg(env244ok("ses_k244", "STATUS: done\nEVIDENCE: 244 正文")),
+      })
+      assert.equal(rt.registerHostChild({ sessionID: "ses_k244", parentSessionID: "ses_244lead", agent: "tester", label: "2.4.4 研究" }), true, "① the host child is registered")
+      assert.equal(rt.settleHostChild("ses_k244", "completed"), true, "① and the completion envelope settles it (this call is what the watch makes on 2.4.4's tag)")
+      const got = await rt.tools.tm_join.execute({ ids: ["ses_k244"] }, LEAD)
+      assert.ok(got.output.includes("244 正文"), `① the 2.4.4 body is delivered: ${got.output.replace(/\n/g, " | ").slice(0, 220)}`)
+      assert.ok(got.output.includes("正文来源=宿主注入信封"), "① and the block names where the body came from")
+      assert.ok(got.output.includes("正文：完整"), "② a closed, completed envelope is a finished body")
+      assert.ok(!/ses_k244[^\n]*运行中/.test(got.output), "③ and the row is NOT 运行中 — the exact 2.4.4 symptom")
+      const rows = fs.existsSync(rt.store.trajectoryFile())
+        ? fs.readFileSync(rt.store.trajectoryFile(), "utf8").split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l))
+        : []
+      const bodyRow = rows.filter((e) => e.event === "child_body" && e.child === "ses_k244").pop()
+      assert.equal(bodyRow?.via, "host-envelope", "④ the trajectory records the seam that answered, not a guess")
+      await rt.dispose()
+    }
+    // ② the grammar boundary at the TOOL layer: single-quoted attributes yield NOTHING on
+    //    either side — no settle, no body (the deliberate rule, not an oversight).
+    {
+      const d = await import("./dist/tm/dispatch.js")
+      const single = `<background-result kind="subagent" sessionID='ses_q' state="completed">不该被取的正文</background-result>`
+      assert.deepEqual(d.childrenFromParentHistory(parentMsg(single)), [], "⑤ a single-quoted envelope names no candidate at all")
+      assert.equal(d.hostEnvelopeBody(parentMsg(single), "ses_q"), null, "⑥ …and lends no body: 状态认得、正文不认得 cannot happen")
+      const rt = await joinRt("join-bg-quote", { messages: parentMsg(single) })
+      rt.registerHostChild({ sessionID: "ses_q", parentSessionID: "ses_244lead", agent: "tester", label: "单引号" })
+      const none = await rt.tools.tm_join.execute({ ids: ["ses_q"], waitMs: 0 }, LEAD)
+      assert.ok(!none.output.includes("不该被取的正文"), "⑦ the tool never prints a single-quoted envelope as the child's report")
+      assert.match(none.output, /ses_q[^\n]*运行中/, `⑧ …and it did NOT settle the row either: 单引号在结算与正文两路都不认（同一判据）`)
+      await rt.dispose()
+    }
+    // ③ an error/running 2.4.4 envelope gives a STATE, never a report: three of these were
+    //    once read as failures the lead reported to the user (1.8.7).
+    {
+      for (const state of ["error", "running", "interrupted"]) {
+        const rt = await joinRt(`join-bg-${state}`, {
+          messages: parentMsg(env244("ses_st", "半成品正文", state)),
+        })
+        rt.registerHostChild({ sessionID: "ses_st", parentSessionID: "ses_244lead", agent: "tester", label: state })
+        const out = await rt.tools.tm_join.execute({ ids: ["ses_st"] }, LEAD)
+        assert.ok(!out.output.includes("半成品正文"), `⑨ state="${state}" contributes NO body to the lead's report (1.8.7: three of these were read as deliveries)`)
+        await rt.dispose()
+      }
+    }
+    // ④ THE FIX-PACKAGE ANCHORS (lead decision 2026-12-05). Collected, so one run names every
+    //    unmet one; they fail against the current src, which is the point — a green suite here
+    //    would be the overstated claim this product exists to refuse.
+    const anchors = []
+    {
+      const rt = await joinRt("join-settle-semantics", { messages: [] })
+      rt.registerHostChild({ sessionID: "ses_i", parentSessionID: "ses_244lead", agent: "tester", label: "中断" })
+      rt.settleHostChild("ses_i", "interrupted")
+      const rowI = rt.hostChildren().find((c) => c.sessionID === "ses_i")
+      if (rowI?.state === "idle") {
+        anchors.push(`B1 settle(sid,"interrupted") 把行置成 idle — 宿主说的是 interrupted，tm_join 却报「已结算」；期望 state=error 且保留原词（实测 ${rowI.state}）`)
+      }
+      const outI = await rt.tools.tm_join.execute({ ids: ["ses_i"] }, LEAD)
+      if (!/interrupted/.test(outI.output)) {
+        anchors.push(`B2 终态非 completed 时宿主的原词没留在回复里（实测回复文本不含 "interrupted"）— 「已结算」是一次被抹掉的宿主事实`)
+      }
+      rt.registerHostChild({ sessionID: "ses_r", parentSessionID: "ses_244lead", agent: "tester", label: "运行中" })
+      const moved = rt.settleHostChild("ses_r", "running")
+      const rowR = rt.hostChildren().find((c) => c.sessionID === "ses_r")
+      if (moved !== false || rowR?.state !== "running") {
+        anchors.push(`B3 state="running" 动了行（settle 返回 ${moved}，行状态 ${rowR?.state}）— 一个还没跑完的信封不该结算任何行`)
+      }
+      await rt.dispose()
+    }
+    {
+      const d2 = await import("./dist/tm/dispatch.js")
+      // The host's injection is a SYNTHETIC part (three locks in src/task-offload.ts). The
+      // transcript scanner does not consult the flag today, so a pasted envelope is read as
+      // the child's report — a different verdict from the offload side for the same text.
+      const pasted = parentMsg(env244ok("ses_fake", "粘贴进来的完整信封"), false)
+      const body = d2.hostEnvelopeBody(pasted, "ses_fake")
+      if (body) anchors.push(`B4 非 synthetic 的 part 被当作正文来源（hostEnvelopeBody 返回 ${String(body).slice(0, 18)}…）— 与 parseHostEnvelope 的三锁不同判`)
+      const cands = d2.childrenFromParentHistory(pasted)
+      if (cands.some((c) => c.state === "completed")) anchors.push("B5 非 synthetic 的 part 结算了历史候选（synthetic 是宿主注入的判据，不该只在 offload 侧生效）")
+    }
+    assert.deepEqual(anchors, [], `待修复锚未满足：\n  ${anchors.join("\n  ")}`)
+    console.log("10b. tm_join on host 2.4.4's <background-result>: body delivered + labelled, single-quoted attributes yield nothing on either side, error/running/interrupted lend no body, and the settle-semantics anchors (interrupted≠idle, running不动行, non-synthetic 不作来源) named one by one")
   }
 
   // ---------- 11. bash timeout clamp — RETIRED with the v1 personality ----------

@@ -53,13 +53,18 @@
  * An explicitly named id is always asked of the host now.
  *
  * The body fallback has one more source: a settled host sub-agent's report also
- * lives in the PARENT transcript as `<subagent sessionID="…">…</subagent>`; when
- * the child session's context yields no assistant text, that envelope is read
- * (exact id match, last one wins) instead of reporting `child_body_missing`.
+ * lives in the PARENT transcript as the host's completion envelope — `<subagent
+ * sessionID="…">…</subagent>` on hosts 2.0.16–2.3.x, `<background-result …>` on 2.4.4,
+ * `<task id="…">` on the removed v1 personality; the one tag list is
+ * `HOST_COMPLETION_TAGS` in `../task-offload.js`, and so is the rule that says a part must
+ * BE the envelope rather than quote one (`hostEnvelopesOf`).  When the child session's context
+ * yields no assistant text, that envelope is read (exact id match, last one wins)
+ * instead of reporting `child_body_missing`.
  */
 
 import type { HostEvent, ToolDefinition, ToolResult } from "../types.js"
 import { sameAgent } from "../identity.js"
+import { HOST_COMPLETION_TAGS, partInjectionReading, SESSION_ID_SRC, unmatchedCompletionTagIn } from "../task-offload.js"
 import { tmError, toToolResult } from "./result.js"
 import { unwrapClientResult, type Unwrapped } from "./client-unwrap.js"
 import { detectContentType } from "./preview.js"
@@ -119,7 +124,8 @@ export interface ChildRecord {
    *  (`另有 N 条已结算的历史子代理`) and returned, body and all, only when the lead names it
    *  with `ids`. */
   historySettled?: boolean
-  /** The state came from the transcript's `<subagent … state=…>` envelope, NOT from the host's
+  /** The state came from the transcript's completion envelope (`<subagent … state=…>` on hosts
+   *  up to 2.3.x, `<background-result … state=…>` on 2.4.4), NOT from the host's
    *  `session.get` — the only evidence left on a host whose per-session read failed.  Printed
    *  as `按历史信封推断` so an inference never wears the host's verdict. */
   historyInferred?: boolean
@@ -307,11 +313,13 @@ export async function readHostSessionState(
 /** The host's OWN visible-and-non-blocking sub-agent path: its built-in `task`
  *  takes `background: true`, and because that card is rendered by the host's
  *  own `task` renderer it links to the live child session — which a plugin tool
- *  card structurally cannot do.  Gated behind a runtime flag (verified in the
- *  desktop binary): `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS`, falling back
- *  to the umbrella `OPENCODE_EXPERIMENTAL`.  We read the SAME env the host
- *  reads — our plugin runs inside that process — so this is a fact, not a
- *  guess. */
+ *  card structurally cannot do.  Host 2.3.0 made background the default for
+ *  every dispatch; on 1.18.x and 2.1/2.2 the host backgrounds a `task` only
+ *  when `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS` (falling back to the
+ *  umbrella `OPENCODE_EXPERIMENTAL`) was set before the host process started,
+ *  and the installer sets it for exactly those versions.  We read the SAME env
+ *  the host reads — our plugin runs inside that process — so this is a fact
+ *  about the environment, not a guess about the host version. */
 export function hostBackgroundSubagentsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const truthy = (v: unknown): boolean | null => {
     const s = typeof v === "string" ? v.trim().toLowerCase() : ""
@@ -439,54 +447,50 @@ export function lastAssistantText(messages: unknown): string {
   return lastAssistantMessage(messages).text
 }
 
-/** Every non-empty text body a transcript carries, in message order.
- *  Deliberately NOT filtered by role: the host's completion envelope arrives as an
- *  ordinary (user-role) message, and dropping it here would make the fallback below
- *  structurally dead. */
-function transcriptTexts(messages: unknown): string[] {
+/** The text CARRIERS of a transcript — the part objects themselves, one per carrier, in message
+ *  order.  Objects and not strings: the field that separates the host's injection from something a
+ *  person pasted (`synthetic`) sits NEXT TO the text, and flattening to strings threw it away —
+ *  which is how a pasted `<background-result … state="completed">` became a delivery.
+ *
+ *  Deliberately NOT joined per message either: the position rule (`hostEnvelopesOf` behind
+ *  `partInjectionReading` in `../task-offload.js`) asks whether a part IS the injection, and
+ *  stapling a message's parts together would attach the wrapper to whatever prose sat next to it —
+ *  the quotation case the previous round fixed.  Not filtered by role: the envelope arrives as an
+ *  ordinary user-role message, and dropping it here would make this fallback structurally dead. */
+function envelopeParts(messages: unknown): unknown[] {
   const list = Array.isArray(messages) ? messages : []
-  const out: string[] = []
+  const out: unknown[] = []
   for (const entry of list) {
-    const e = entry as { parts?: unknown; text?: unknown; type?: unknown } | null | undefined
-    if (Array.isArray(e?.parts)) {
-      const t = e.parts
-        .filter((p) => {
-          const pp = p as { type?: unknown; text?: unknown } | null | undefined
-          return pp && pp.type === "text" && typeof pp.text === "string"
-        })
-        .map((p) => String((p as { text: unknown }).text))
-        .join("\n")
-      if (t.trim()) out.push(t)
-      continue
+    const e = entry as { parts?: unknown; text?: unknown } | null | undefined
+    if (typeof e?.text === "string" && e.text.trim()) out.push(e)
+    if (!Array.isArray(e?.parts)) continue
+    for (const p of e.parts) {
+      const t = (p as { text?: unknown } | null | undefined)?.text
+      if (typeof t === "string" && t.trim()) out.push(p)
     }
-    if (e?.type === "text" && typeof e.text === "string" && e.text.trim()) out.push(e.text)
   }
   return out
 }
 
-/** The body of the LAST `<subagent sessionID="<sid>" …>…</subagent>` envelope in one
- *  text, or null.  The id must match EXACTLY — an envelope naming another child is
- *  never adopted, because the lead naming a session must not receive someone else's
- *  report (the same rule `parentageOf` applies to steering). */
-function lastEnvelopeFor(text: string, sessionID: string): string | null {
-  let from = 0
-  let found: string | null = null
-  for (;;) {
-    const open = text.indexOf("<subagent", from)
-    if (open < 0) break
-    const gt = text.indexOf(">", open)
-    if (gt < 0) break
-    const tag = text.slice(open, gt + 1)
-    const close = text.indexOf("</subagent>", gt + 1)
-    if (close < 0) break
-    const id = /\bsessionID\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(tag)
-    if (id && (id[1] ?? id[2] ?? "").trim() === sessionID) {
-      const body = text.slice(gt + 1, close).trim()
-      if (body) found = body
+/** The envelopes this transcript held that this package deliberately did NOT use, as two numbers.
+ *  They are two because they are two different next moves for the lead:
+ *    · `typed`        a complete envelope the record marks as typed by a person — we SAW it and
+ *                     refused it, so a wait for that report will never end by itself;
+ *    · `unmatchedTag` a wrapper name outside `HOST_COMPLETION_TAGS` — a report may exist behind an
+ *                     envelope format this build cannot read.
+ *  Both are counts only: neither settles a row nor lends a body. */
+function envelopeRefusals(messages: unknown): { typed: number; unmatchedTag: number } {
+  let typed = 0
+  let unmatchedTag = 0
+  for (const carrier of envelopeParts(messages)) {
+    const reading = partInjectionReading(carrier)
+    if (reading.mark === "typed") {
+      if (reading.shaped) typed++
+      continue
     }
-    from = close + "</subagent>".length
+    if (unmatchedCompletionTagIn(reading.text)) unmatchedTag++
   }
-  return found
+  return { typed, unmatchedTag }
 }
 
 /** The body the host injected into the PARENT transcript for this child, if any.
@@ -494,26 +498,91 @@ function lastEnvelopeFor(text: string, sessionID: string): string | null {
  *  arrives in the parent as a completion envelope — and on a host whose child context
  *  answers with no assistant text (the measured `child_body_missing`), that envelope
  *  is the only readable copy.  Null when nothing matches, so the caller keeps its
- *  exact `child_body_missing` wording rather than inventing a third outcome. */
+ *  exact `child_body_missing` wording rather than inventing a third outcome.
+ *
+ *  What counts is NOT decided here: every carrier goes through `partInjectionReading`
+ *  (`src/task-offload.ts`) — the one gate, marker then position — the SAME call the settle side
+ *  makes, so a state and a body can never come from two different readings.  Four refusals, each
+ *  with a reason: a part the record says a person typed (`synthetic: false`, even when the
+ *  envelope is textually perfect), a different child's envelope (the lead naming a session must not
+ *  receive somebody else's report — the rule `parentageOf` applies to steering), a non-completed
+ *  state (1.8.7 read three `state="error"` envelopes as deliveries), and an unclosed wrapper (its
+ *  text was cut off by a cap: 半截正文 is not a finished report).  Within one transcript the LATER
+ *  envelope wins — a child woken and re-run injected twice. */
 export function hostEnvelopeBody(messages: unknown, sessionID: string): string | null {
   const sid = String(sessionID ?? "").trim()
   if (!sid) return null
-  const texts = transcriptTexts(messages)
-  // newest-first: a child re-run after a wake may have been injected more than once
-  for (let i = texts.length - 1; i >= 0; i--) {
-    const hit = lastEnvelopeFor(texts[i], sid)
-    if (hit) return hit
+  let found: string | null = null
+  for (const carrier of envelopeParts(messages)) {
+    for (const hit of partInjectionReading(carrier).envelopes ?? []) {
+      if (hit.sessionID !== sid) continue
+      if (historyStateOf(hit.state) !== "completed") continue
+      if (!hit.closed || !hit.body) continue
+      found = hit.body
+    }
   }
-  return null
+  return found
+}
+
+/** The host's own tag spellings, rendered from `HOST_COMPLETION_TAGS` so a sentence about the
+ *  envelope cannot name a generation this host stopped using — the stale `<subagent …>` in the
+ *  lead's words is what made 2.4.4's `<background-result …>` look like a child that never
+ *  reported. */
+const ENVELOPE_TAG_HINT = HOST_COMPLETION_TAGS.map((tag) => `<${tag} …>`).join(" / ")
+
+/** Why the PARENT-envelope fallback came back the way it did.  The states stay apart because
+ *  they are different measurements: `found` (a completed envelope named this child),
+ *  `no-match` (the parent history was read and names no such envelope), `no-seam` /
+ *  `read-failed` (we could not read it — never reportable as "no body"), `not-looked`
+ *  (there was no parent to ask). */
+type EnvelopeRead = "found" | "no-match" | "no-seam" | "read-failed" | "not-looked"
+
+/** The one sentence that says WHY no body came back, phrased as the kind of failure it was —
+ *  no seam / the read did not answer / it answered and carried nothing readable.  "我们没读到"
+ *  may not be written as "没有正文": a lead shown the second one re-dispatches work that
+ *  already landed, which is the loss this whole fallback exists to prevent. */
+function bodyFailure(reply: {
+  miss?: "no-seam" | "call-failed" | "answered"
+  error?: string
+  shape?: string
+  envelope?: EnvelopeRead
+  envelopeUnmatched?: number
+  envelopeTyped?: number
+}): string {
+  if (reply.miss === "no-seam") return "这个宿主没给可读正文的缝"
+  if (reply.miss === "call-failed") return `读取子会话正文没有回答${reply.error ? `：${reply.error}` : ""}`
+  if (reply.envelope === "read-failed") {
+    return `子会话里没有可读的助手正文，父会话历史也没能读回来${reply.error ? `：${reply.error}` : ""}`
+  }
+  if (reply.envelope === "no-seam") return "子会话里没有可读的助手正文，父会话历史这一面没有读取的缝"
+  if (reply.envelope === "not-looked") return "子会话里没有可读的助手正文，父会话 id 不可用，历史这一面我没读"
+  if (reply.envelope === "no-match") {
+    // The rename clause goes LAST and only when the count says so: "no envelope" and "an envelope
+    // under a name this build does not know" are different next moves for the lead — the first
+    // means wait or re-dispatch, the second means a report is sitting there unread and the roster
+    // in `src/task-offload.ts` is what has to grow.
+    return (
+      `子会话里没有可读的助手正文，父会话历史里也没有一条完成信封点名这个子会话（信封写法：${ENVELOPE_TAG_HINT}）` +
+      (reply.envelopeTyped
+        ? `；父会话里另有 ${reply.envelopeTyped} 段整封信封被标为「用户输入」（synthetic:false），按三锁纪律我没有当成正文来源——那说明有人把它粘贴进了对话，不是子代理交付了它`
+        : "") +
+      (reply.envelopeUnmatched
+        ? `；另外读到 ${reply.envelopeUnmatched} 个带 state 与 ses_… 的注入标签不在这份名单里——宿主可能换了写法，我没有据此结算，只把它计数`
+        : "")
+    )
+  }
+  return `子会话里没有可读的助手正文${reply.shape ? `（shape=${reply.shape}）` : ""}`
 }
 
 /** One sub-agent candidate the PARENT transcript still names — the recovery source on a
  *  host that has no `session.children` (measured absent on 2.1.4 while `ctx.session.get`
- *  still answers).  Two spellings carry the evidence, and both are the host's own words:
+ *  still answers).  Two kinds of evidence carry it, and both are the host's own words:
  *   · the ACK of a background dispatch — `The subagent is working in the background
  *     (sessionID: ses_…)` — which proves the child EXISTS and was running;
- *   · the completion envelope `<subagent sessionID="…" state="completed" …>body</subagent>`,
- *     which additionally proves how it ended and carries the report itself.
+ *   · the completion envelope, which additionally proves how it ended and carries the report
+ *     itself: `<subagent sessionID="…" state="…" …>` on hosts up to 2.3.x, `<background-result
+ *     kind="subagent" sessionID="…" state="…" …>` on 2.4.4, `<task id="…" state="completed">`
+ *     on the removed v1 personality (the one list is `HOST_COMPLETION_TAGS`).
  *  A candidate is a CLAIM, never an adoption: `adoptFromParentHistory` still asks the host
  *  for the parentage before it opens a registry row (the same lock `claimNamedChild` uses). */
 export interface ParentHistoryChild {
@@ -533,20 +602,27 @@ export interface BackgroundShell {
   command?: string
 }
 
-const HISTORY_ACK_RE = /The subagent is working in the background \(sessionID: (ses_[A-Za-z0-9]+)\)/gi
-const SESSION_ID_RE = /^ses_[A-Za-z0-9]+$/
+/** The host's own background-ack sentence.  The id class is `SESSION_ID_SRC` — the ONE session-id
+ *  grammar, exported by `src/task-offload.ts` and used by the envelope head reader too, so a child
+ *  whose id carries an underscore can never be "recognised by the completion envelope and unknown
+ *  to the ack". */
+const HISTORY_ACK_RE = new RegExp(`The subagent is working in the background \\(sessionID: (${SESSION_ID_SRC})\\)`, "gi")
 const SHELL_ID_RE = /^sh_[A-Za-z0-9]+$/
 
 /**
- * The text bodies a transcript carries, for the HISTORY scanners only.
+ * The text bodies a transcript carries, JOINED PER MESSAGE, for the scanners that need a
+ * message's context — the background-ACK pass (its label is the neighbouring line) and the
+ * background-shell pass (the host writes several tags into one tool-result part).
  *
- * Deliberately wider than `transcriptTexts` above, which keeps the body-collection policy
- * (`type:"text"`): a background dispatch's ACK reaches the parent as a TOOL RESULT part, and
- * the v2 seam hands tool parts through untouched (`normaliseContextMessages` moves
- * `content[]` to `parts[]` and keeps their kind).  Reading only `type:"text"` would make
- * this whole recovery path structurally dead — the exact shape of the task-offload bug,
- * where a matcher that never fired was mistaken for "nothing to match".  `textsOf` in
- * `src/host/v2-subagent.ts` reads `{text}` off every part for the same reason.
+ * Deliberately wider than `partTexts` above, which keeps one PART per string: a background
+ * dispatch's ACK reaches the parent as a TOOL RESULT part, and the v2 seam hands tool parts
+ * through untouched (`normaliseContextMessages` moves `content[]` to `parts[]` and keeps their
+ * kind).  Reading only `type:"text"` would make this whole recovery path structurally dead — the
+ * exact shape of the task-offload bug, where a matcher that never fired was mistaken for "nothing
+ * to match".  `textsOf` in `src/host/v2-subagent.ts` reads `{text}` off every part for the same
+ * reason.  The ENVELOPE readers must not use this function: joining parts is what turns the
+ * host's injection into "some prose plus a wrapper", which is the reading that settled a live
+ * child on a quotation.
  */
 function historyTexts(messages: unknown): string[] {
   const list = Array.isArray(messages) ? messages : []
@@ -606,6 +682,13 @@ function historyLabelNear(text: string, index: number): string {
   return cand.replace(/^[-*·\s]+/, "").slice(0, 40) || "host child"
 }
 
+/** THE state vocabulary of this file — one word list, used by the transcript scan
+ *  (`childrenFromParentHistory`), by the body reader (`hostEnvelopeBody`) and by the injection
+ *  settle (`settle`).  Anything that reads the host's `state` attribute goes through here: a
+ *  second list is what made a 2.4.4 `state="interrupted"` read as settled.  Not-terminal and
+ *  terminal-but-not-completed are different facts and every caller must keep them apart; an
+ *  unrecognised word lands on `error` (the host said something we cannot read as success), never
+ *  on a silent idle. */
 function historyStateOf(raw: string): "running" | "completed" | "error" {
   const s = raw.toLowerCase()
   if (s === "running" || s === "started" || s === "busy") return "running"
@@ -618,40 +701,38 @@ function historyStateOf(raw: string): "running" | "completed" | "error" {
  *  means for a child that was woken and re-ran). */
 export function childrenFromParentHistory(messages: unknown): ParentHistoryChild[] {
   const found = new Map<string, ParentHistoryChild>()
-  for (const text of historyTexts(messages)) {
-    for (const m of text.matchAll(HISTORY_ACK_RE)) {
-      const sid = m[1]
-      const prior = found.get(sid)
-      // An envelope already read for this id carries a stronger state; an ACK after it is a
-      // re-dispatch, so it wins — both cases reduce to "the later evidence wins".
-      found.set(sid, { sessionID: sid, state: "running", label: prior?.label ?? historyLabelNear(text, m.index ?? 0) })
-    }
-    let from = 0
-    for (;;) {
-      const open = text.indexOf("<subagent", from)
-      if (open < 0) break
-      if (!/\s/.test(text[open + "<subagent".length] ?? "")) {
-        from = open + 9
-        continue
+  const list = Array.isArray(messages) ? messages : []
+  for (const entry of list) {
+    // The ACK pass reads the message's JOINED text: its label is the line nearest the ack, and
+    // that neighbour usually sits in another part of the same message.
+    for (const text of historyTexts([entry])) {
+      for (const m of text.matchAll(HISTORY_ACK_RE)) {
+        const sid = m[1]
+        const prior = found.get(sid)
+        // An envelope already read for this id carries a stronger state; an ACK after it is a
+        // re-dispatch, so it wins — both cases reduce to "the later evidence wins".
+        found.set(sid, { sessionID: sid, state: "running", label: prior?.label ?? historyLabelNear(text, m.index ?? 0) })
       }
-      const gt = historyTagEnd(text, open)
-      if (gt < 0) break
-      const tag = text.slice(open, gt + 1)
-      const sid = historyTagAttr(tag, "sessionID")
-      const stateRaw = historyTagAttr(tag, "state")
-      const close = text.indexOf("</subagent>", gt + 1)
-      if (SESSION_ID_RE.test(sid) && stateRaw) {
-        const state = historyStateOf(stateRaw)
-        const body = close >= 0 && state === "completed" ? text.slice(gt + 1, close).trim() : ""
-        const described = historyTagAttr(tag, "description").slice(0, 40)
-        found.set(sid, {
-          sessionID: sid,
+    }
+    // Completion envelopes, in every spelling this host has used — read per PART through
+    // `partInjectionReading` (`HOST_COMPLETION_TAGS`, the position rule and the `synthetic` marker
+    // all live behind it; no second literal here), which answers null for a part that only QUOTES
+    // one AND for a part the record says a person typed.  Those are the two ways a transcript
+    // carries a perfect envelope without a delivered report behind it, and each used to produce a
+    // candidate, a state, and a body nobody wrote.
+    for (const carrier of envelopeParts([entry])) {
+      for (const hit of partInjectionReading(carrier).envelopes ?? []) {
+        const state = historyStateOf(hit.state)
+        const described = hit.description.slice(0, 40)
+        found.set(hit.sessionID, {
+          sessionID: hit.sessionID,
           state,
-          ...(body ? { body } : {}),
-          label: described || found.get(sid)?.label || "host child",
+          // A body only from a CLOSED, completed envelope — `hostEnvelopeBody` applies the same
+          // two conditions, so the state and the report can never come from different readings.
+          ...(state === "completed" && hit.closed && hit.body ? { body: hit.body } : {}),
+          label: described || found.get(hit.sessionID)?.label || "host child",
         })
       }
-      from = close >= 0 ? close + "</subagent>".length : gt + 1
     }
   }
   return [...found.values()]
@@ -1299,22 +1380,36 @@ export function buildDispatchTools(deps: DispatchDeps): {
   }
 
   /** Read the completion envelope the host injected into the PARENT transcript for
-   *  this child.  Absent seam / failed call / no matching envelope all return null —
-   *  the fallback may not turn "I could not look" into a body. */
+   *  this child.  WHY nothing was found is part of the answer: absent seam / failed call /
+   *  no envelope naming this id are three different facts, and the fallback may not turn
+   *  "I could not look" into a body — nor into "there was no body". */
   async function envelopeFromParent(
     parent: string,
     sid: string,
     directory: string | undefined,
-  ): Promise<string | null> {
-    if (!parent || !sid || parent === sid) return null
-    if (typeof api?.messages !== "function") return null
+  ): Promise<{ body: string; via: EnvelopeRead; error?: string; unmatched: number; typed: number }> {
+    if (!parent || !sid || parent === sid) return { body: "", via: "not-looked", unmatched: 0, typed: 0 }
+    if (typeof api?.messages !== "function") return { body: "", via: "no-seam", unmatched: 0, typed: 0 }
     try {
       const raw = await api.messages({ path: { id: parent }, ...(directory ? { query: { directory } } : {}) })
       const un = unwrapClientResult(raw)
-      if (!un.ok) return null
-      return hostEnvelopeBody(un.data, sid)
-    } catch {
-      return null
+      if (!un.ok) return { body: "", via: "read-failed", error: un.message, unmatched: 0, typed: 0 }
+      const body = hostEnvelopeBody(un.data, sid)
+      // Counted on the way past, because "no envelope named this child" means something different
+      // when the transcript is full of envelopes this build will not use: one whose TAG it does not
+      // know, and one the record says a person TYPED.  Neither is "nothing was injected".
+      const { typed, unmatchedTag } = envelopeRefusals(un.data)
+      return body
+        ? { body, via: "found", unmatched: unmatchedTag, typed }
+        : { body: "", via: "no-match", unmatched: unmatchedTag, typed }
+    } catch (err) {
+      return {
+        body: "",
+        via: "read-failed",
+        error: describeHostError((err as { message?: unknown })?.message ?? err, 140),
+        unmatched: 0,
+        typed: 0,
+      }
     }
   }
 
@@ -1334,10 +1429,32 @@ export function buildDispatchTools(deps: DispatchDeps): {
      *  difference between a finished turn and text written before the last tool call. */
     bodyComplete: boolean
     bodyCompletedAt?: number
+    /** WHY no body came out of the child's own session — kept apart because the lead's next
+     *  move differs: `no-seam` (this host gives no read), `call-failed` (the read failed;
+     *  the host's own words ride `error`), `answered` (it answered and there was no assistant
+     *  text — `shape` says what the seam saw).  Absent = a body was read. */
+    miss?: "no-seam" | "call-failed" | "answered"
+    /** What the PARENT-envelope fallback did — see `EnvelopeRead`. Absent when it was never
+     *  consulted, because the child's own session already gave a body. */
+    envelope?: EnvelopeRead
+    /** How many parts of the parent transcript opened with a completion-shaped wrapper that is
+     *  NOT on `HOST_COMPLETION_TAGS`.  Absent = none were seen; its presence is the difference
+     *  between "the host injected nothing" and "the host renamed the envelope and we will not
+     *  guess at it" — a report may exist behind that number, and nothing here may settle on it. */
+    envelopeUnmatched?: number
+    /** How many parts of the parent transcript hold a COMPLETE envelope the record marks as typed
+     *  by a person (`synthetic: false`).  We saw them and refused them — that is a different fact
+     *  from "the host injected nothing", and the lead's next move is different too. */
+    envelopeTyped?: number
   }> {
     return (async () => {
       if (typeof api?.messages !== "function") {
-        return { text: "", error: "这个宿主客户端没有给出读取子会话正文的缝（v2 上它是 ctx.session.context 的兼容层）", bodyComplete: false }
+        return {
+          text: "",
+          error: "这个宿主客户端没有给出读取子会话正文的缝（v2 上它是 ctx.session.context 的兼容层）",
+          miss: "no-seam" as const,
+          bodyComplete: false,
+        }
       }
       try {
         const raw = await api.messages({ path: { id: sid }, ...(directory ? { query: { directory } } : {}) })
@@ -1368,14 +1485,29 @@ export function buildDispatchTools(deps: DispatchDeps): {
               // reporting `child_body_missing`, look for the host's completion envelope
               // in the parent — for a host sub-agent that IS the delivered report, and a
               // lead that cannot read it has to re-dispatch work that already landed.
-              const envelope = await envelopeFromParent(parentSessionID ?? "", sid, directory)
-              if (envelope) {
-                return { text: envelope, via: "host-envelope", shape: "parent-envelope", bodyComplete: true }
+              const looked = await envelopeFromParent(parentSessionID ?? "", sid, directory)
+              if (looked.body) {
+                return { text: looked.body, via: "host-envelope", shape: "parent-envelope", bodyComplete: true, envelope: looked.via }
               }
-              return { text: "", error: got.error, via, ...(shape ? { shape } : {}), ...completeness }
+              return {
+                text: "",
+                error: got.error ?? looked.error,
+                via,
+                ...(shape ? { shape } : {}),
+                ...completeness,
+                ...(un.ok ? { miss: "answered" as const } : { miss: "call-failed" as const }),
+                envelope: looked.via,
+                ...(looked.unmatched ? { envelopeUnmatched: looked.unmatched } : {}),
+                ...(looked.typed ? { envelopeTyped: looked.typed } : {}),
+              }
             })()
       } catch (err) {
-        return { text: "", error: describeHostError((err as { message?: unknown })?.message ?? err, 140), bodyComplete: false }
+        return {
+          text: "",
+          error: describeHostError((err as { message?: unknown })?.message ?? err, 140),
+          miss: "call-failed" as const,
+          bodyComplete: false,
+        }
       }
     })()
   }
@@ -1610,7 +1742,9 @@ export function buildDispatchTools(deps: DispatchDeps): {
       source: "parent-history",
     })
     const why = !candidates.length
-      ? "父会话历史里没有子代理派发记录（既没有后台 ack，也没有 <subagent> 信封；历史若被压缩过，这条也不算数）"
+      ? "父会话历史里没有子代理派发记录（既没有后台 ack，也没有以 sessionID 点名的完成信封 " +
+        ENVELOPE_TAG_HINT +
+        "；历史若被压缩过，这条也不算数）"
       : adopted
         ? ""
         : `父会话历史里 ${candidates.length} 个候选都没能认领（${skipped} 个已登记或宿主未确认归属）`
@@ -1711,9 +1845,9 @@ export function buildDispatchTools(deps: DispatchDeps): {
 - { waitMs: 30000 }: bounded wait (capped at ${waitLabel(maxWaitMs)}) until every child settles.  A wait BLOCKS YOU — your turn is parked in this tool call, so it is the synchronous \`task\` experience with none of its visibility.  Wait once, briefly, and only when the very next step needs the answer; a second consecutive wait after nothing settled is cut to 10s and answered with what to do instead.  Never wait for a child whose result you do not need — abort it instead ({ cancel: true }).
 - { ids: [...] }: restrict to those child sessions — a host \`task\` child is collectable when you NAME it (its parentage is verified against the host's own session tree, never assumed); { cancel: true }: abort still-running ones.  With explicit ids the host is ALWAYS asked, even for a row this process believes settled — a settled-looking row can have been woken and be running for real.
 - Steer a child while it runs — the same call, no separate tool: { steer: "先停手，验收改成 X", ids: ["<child>"] } admits the line into that child's inbox with delivery "steer" (or "queue") and the host wakes execution at the step boundary.  已受理 means the host took the line into that inbox — NOT that the child read or obeyed it.  After a successful steer the tool re-reads that inbox ONCE: an item gone from the pending list is reported 已送达, still pending is 已受理（未送达，宿主在步边界投递）, and an inbox it cannot read is 已受理（未验证送达）— delivery is never inferred from the write alone, and none of the three means the child followed it.  Steer REFUSES a child whose registered state is not running (idle / error / unknown), because the host's doc sentence "Steering wakes session execution" means the line starts a second run that overlaps new dispatches — pass { wake: true } to do that deliberately.  { unread: true, ids: ["<child>"] } lists that child's undelivered inbox items (ids + shape only, never the body); { unsend: {"sessionID":"ses_…","inboxID":"msg_…"} } withdraws one that has not been delivered — an already-delivered item is the documented no-op and is reported as one.  All three ask the host for parentage FIRST and refuse a session that is not yours; a host without the seam answers no-seam instead of pretending.
-- A plugin/host restart does NOT orphan a child: those the host still lists under your session are re-adopted automatically (their rows are marked 接管), and on a host with no \`session.children\` the children your own transcript still names — the background ACK \`(sessionID: ses_…)\` and the \`<subagent sessionID="…" state="…">\` envelope — are claimed after the host confirms their parentage.  Their STATE is the host's \`session.get\`: no \`time.idle\` means still RUNNING, whatever an old envelope in the transcript says.  One that answered while nobody was listening is not lost — it stops being a table row (only children that can still be running are listed) and is counted as \`另有 N 条已结算的历史子代理\`; name it with \`ids\` to get that row and its body back.
+- A plugin/host restart does NOT orphan a child: those the host still lists under your session are re-adopted automatically (their rows are marked 接管), and on a host with no \`session.children\` the children your own transcript still names — the background ACK \`(sessionID: ses_…)\` and the host's completion envelope (\`<subagent sessionID="…" state="…">\` on hosts up to 2.3.x, \`<background-result kind="subagent" sessionID="…" state="…">\` on 2.4.4) — are claimed after the host confirms their parentage.  Their STATE is the host's \`session.get\`: no \`time.idle\` means still RUNNING, whatever an old envelope in the transcript says.  One that answered while nobody was listening is not lost — it stops being a table row (only children that can still be running are listed) and is counted as \`另有 N 条已结算的历史子代理\`; name it with \`ids\` to get that row and its body back.
 - Background SHELLS the host announced in this session are reported at the end of every reply (\`后台 shell：N 个\`), with the running ones named as still running.  Nothing is killed by this tool: re-run a shell only if a completed one failed, and never dispatch the same work again while one is still running.
-- Replies come back through the offload pipeline: a long sub-agent report arrives as a handle + ≤120-token preview (page it with tm_fetch), so a batch of parallel work does not multiply your context.  STATUS: blocked/failed children are surfaced first, always.  When a child's own session yields no assistant text, the host's injected \`<subagent sessionID="…">…</subagent>\` envelope in THIS session is read as the body and labelled 正文来源=宿主注入信封 (an id must match exactly).`,
+- Replies come back through the offload pipeline: a long sub-agent report arrives as a handle + ≤120-token preview (page it with tm_fetch), so a batch of parallel work does not multiply your context.  STATUS: blocked/failed children are surfaced first, always.  When a child's own session yields no assistant text, the host's injected completion envelope in THIS session (\`<subagent sessionID="…">\` on hosts up to 2.3.x, \`<background-result sessionID="…">\` on 2.4.4) is read as the body and labelled 正文来源=宿主注入信封 (an id must match exactly, and only a run the host finished supplies a body).`,
     args: {
       ids: { descriptor: "ids: string[] (optional — only these child sessions)" },
       waitMs: { descriptor: `waitMs: number (optional 0..${maxWaitMs} — bounded wait; a SECOND consecutive wait is cut to 10s, because waiting is not parallel work)` },
@@ -2266,7 +2400,8 @@ export function buildDispatchTools(deps: DispatchDeps): {
               `别再等：① 先做 lead 工作（合并骨架、路由下一个独立任务、你自己的验收项），做完再 tm_join；` +
               `② 或就此收尾，把未收的派发逐条列成 open handoff 交给用户；` +
               `③ 或 { cancel: true } 收掉已经不需要的那些。` +
-              `（宿主若开了 OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true，内置 task {background:true} 的卡片可以直接点开看实时进度。）`,
+              `（后台派发是宿主的默认行为（2.3.0 起）；更老的宿主由安装器设置 OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true 后才生效。` +
+                `内置 task {background:true} 的卡片可以点开看实时进度，它不是同步等待。）`,
           )
         }
         // Goal tripwire, at the exact moment a lead tends to wrap up: every
@@ -2387,6 +2522,16 @@ export function buildDispatchTools(deps: DispatchDeps): {
               // personality is frozen — its rows stay byte-exact rather than gaining a field
               // nobody asked for. The v2 bridge reports a shape on every path.
               ...(text || !reply.shape ? {} : { shape: reply.shape }),
+              // And WHICH face of the parent-envelope fallback answered — the field that makes
+              // the sentence in `bodyFailure` checkable afterwards instead of a tone of voice.
+              ...(text || !reply.envelope ? {} : { envelope: reply.envelope }),
+              // And how many parent parts carried a completion-shaped wrapper this build does not
+              // name.  The COUNT only, never the tag: a wrapper name is model/host-authored text,
+              // and R6 binds our diagnostics as much as our guards.
+              ...(text || !reply.envelopeUnmatched ? {} : { envelope_unmatched_tag: reply.envelopeUnmatched }),
+              // And how many envelopes were refused because the record marked them as typed.
+              // Counts only — no part text, no marker value, R6 binds a diagnostic too.
+              ...(text || !reply.envelopeTyped ? {} : { envelope_typed_part: reply.envelopeTyped }),
             })
             // Said BEFORE the body and INSIDE this child's own block: the body is what
             // gets misread as a delivery, and a warning floating between two blocks would
@@ -2396,11 +2541,10 @@ export function buildDispatchTools(deps: DispatchDeps): {
               `--- ${r.agent} "${r.label}" (${r.sessionID})${src} ---\n${warn}${
                 text.trim() ||
                 (r.via === "host-injection"
-                  ? `（这个子会话由宿主的 subagent 工具派发，而这一次我没有读到它的正文${
-                      reply.error ? `：${reply.error}` : "：这个宿主没给可读正文的缝"
-                    }。完成时宿主仍会把 \`<subagent sessionID=\"${r.sessionID}\" …>\` 注入本会话，我已经把它登记在案、状态如上。` +
+                  ? `（这个子会话由宿主的 subagent 工具派发，而这一次我没有读到它的正文：${bodyFailure(reply)}。` +
+                    `完成时宿主会把一条完成信封注入本会话（这代宿主写 ${ENVELOPE_TAG_HINT}，属性里带 sessionID="${r.sessionID}"），我已经把它登记在案、状态如上。` +
                     `要全文就在那条注入到达后读它，或让子代理把交付写进黑板；不要为了拿正文反复 join。）`
-                  : `（该子会话没有可读的助手回复${r.error ? `；宿主错误：${r.error}` : reply.error ? `；宿主错误：${reply.error}` : ""}）` +
+                  : `（${bodyFailure(reply)}${r.error ? `；宿主错误：${r.error}` : ""}）` +
                     `——子会话不是文件，tm_read 读不到它：在宿主的会话面板里看这条子会话，或改用内置 task 工具重做这一步。`)
               }`,
             )
@@ -2578,20 +2722,48 @@ export function buildDispatchTools(deps: DispatchDeps): {
    *  settle source and the only one that works mid-turn on v2: the child's own
    *  `session.idle` is not forwarded to a plugin subscriber (measured 2026-09-26), and a
    *  parent-idle presumption cannot fire while the parent is still working — which left a
-   *  child whose report had already been injected showing 运行中. */
+   *  child whose report had already been injected showing 运行中.
+   *
+   *  WHAT ENDS A RUN is decided by ONE vocabulary — `historyStateOf`, the same function the
+   *  transcript scan and the body reader use.  This used to carry its own three-word list
+   *  (`error/failed/aborted`), and a host that wrote `state="interrupted"` (2.4.4's word after a
+   *  user cancel) or `state="running"` matched neither the list nor "completed", so the row fell
+   *  through to `idle`: an interrupted or still-running child reported as settled, while the body
+   *  reader — asking the other function — refused to hand over text.  State from one classifier
+   *  and body from another is the split this closes.  Three outcomes, no more and no fewer:
+   *    · `completed`  → idle, the host's own word for a finished run;
+   *    · terminal, not completed → error, carrying the HOST'S WORD verbatim (`interrupted` stays
+   *      `interrupted`).  The five cancel verdicts this product keeps distinct (`stopped / idle /
+   *      unknown / no-seam / threw`) may be summarised, never merged into one success word here;
+   *    · not terminal (`running / started / busy`) → the row is left exactly as it was and false
+   *      is returned, so `completion_settled` cannot count a child that is still working. */
   function settle(sessionID: string, state: string): boolean {
     const rec = children.get(String(sessionID ?? "").trim())
     if (!rec || rec.state !== "running") return false
+    const raw = String(state ?? "").trim()
+    const kind = historyStateOf(raw)
+    if (kind === "running") return false
     rec.finishedAt = now()
-    if (state === "error" || state === "failed" || state === "aborted") {
-      rec.state = "error"
-      rec.error = `宿主报告子会话 ${state}（其正文随注入消息送达）`
-    } else {
+    if (kind === "completed") {
       rec.state = "idle"
+    } else {
+      rec.state = "error"
+      // The host's own word, quoted and untranslated: what the user did to this child is their
+      // fact to read, not ours to rename into 失败.
+      rec.error = `宿主注入信封的 state="${raw}"（宿主原词，未翻译）`
     }
     rec.settleSource = "injection"
     const ms = elapsedOf(rec)
-    log({ step_id: "events", event: "idle_injection", child: rec.sessionID, agent: rec.agent, ...(ms === null ? {} : { ms }) })
+    log({
+      step_id: "events",
+      event: kind === "completed" ? "idle_injection" : "error_injection",
+      child: rec.sessionID,
+      agent: rec.agent,
+      // Names and counts only (R6 binds a diagnostic): the host's state word is one of a small
+      // fixed set of words, never a body, a path or a command line.
+      host_state: raw,
+      ...(ms === null ? {} : { ms }),
+    })
     return true
   }
 

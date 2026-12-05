@@ -21,7 +21,22 @@
  *                                    (sessionID: ses_…). You will be notified…"
  *   later, as a message the plugin never sees as a tool result:
  *                   metadata {source:"subagent", childID:"ses_…", agent, state}
- *                   text     <subagent sessionID="ses_…" state="completed" …>body</subagent>
+ *                   text     the host's completion envelope.  MEASURED spellings so far:
+ *                            `<task id=…>` (the v1 personality),
+ *                            `<subagent sessionID=… state=… description=…>` (2.0.16–2.3.x),
+ *                            `<background-result kind="subagent" sessionID=… state="completed" description=…>`
+ *                            (2.4.4, observed verbatim in a live parent session 2026-12-05, and
+ *                            the injection a user cancel answers with is `state="interrupted"` —
+ *                            a word this layer passes through UNFILTERED, because deciding which
+ *                            state settles a row is `tm_join`'s job and nobody else's).
+ *                            The list AND the two rules that decide whether a part IS an injection
+ *                            — position ("somebody quoting one") and the `synthetic` marker
+ *                            ("somebody pasted one") — live in ONE place: HOST_COMPLETION_TAGS /
+ *                            hostEnvelopesOf / injectionMarkOf, composed by
+ *                            `partInjectionReading` in `src/task-offload.ts`.  An envelope this
+ *                            roster does not name is counted (`report.unmatchedTag`), never
+ *                            settled; a perfect envelope the record marks `synthetic: false` is
+ *                            counted (`report.typedRefused`), never settled.
  *
  * So the before hook supplies who and what-for, the after hook supplies the child's id,
  * and the pairing is per CALLER session — a lead that fires three dispatches in one round
@@ -36,6 +51,7 @@
  * description or the prompt (R6 binds a diagnostic as much as a guard).
  */
 
+import { hostCompletionHeadOf, malformedCompletionHeadIn, partInjectionReading, SESSION_ID_SRC, unmatchedCompletionTagIn } from "../task-offload.js"
 import type { V2Registration } from "./v2-types.js"
 import type { TeamScope } from "./v2-scope.js"
 
@@ -80,6 +96,13 @@ export function pendingDispatchOf(raw: unknown, at: number = Date.now()): Pendin
   return { agent, label: (desc || "host subagent").slice(0, 40), at }
 }
 
+/** The ack sentence's child id, read through `SESSION_ID_SRC` — the ONE session-id grammar this
+ *  package has (exported by `src/task-offload.ts`, used by the envelope head reader and by the
+ *  background-ack scanner in `src/tm/dispatch.ts`).  A private `ses_[A-Za-z0-9]+` here was the
+ *  other half of the underscore-id fork: the envelope settled the child while this reader refused
+ *  to name it, so the row never existed to settle. */
+const ACK_ID_RE = new RegExp(`sessionID:\\s*(${SESSION_ID_SRC})`)
+
 /** The child's session id, from the two places the host puts it (measured).  A
  *  synchronous child DOES have a `metadata.sessionID` — the host always sets
  *  `{sessionID, status}` — but its `status` is already `completed` and its content IS the
@@ -96,10 +119,10 @@ export function hostChildIdOf(result: unknown): string | null {
   const parts = Array.isArray(r.content) ? (r.content as Array<Record<string, unknown>>) : []
   for (const p of parts) {
     if (typeof p?.text !== "string") continue
-    const m = /sessionID:\s*(ses_[A-Za-z0-9]+)/.exec(p.text)
+    const m = ACK_ID_RE.exec(p.text)
     if (m) return m[1]
   }
-  const flat = typeof r.output === "string" ? /sessionID:\s*(ses_[A-Za-z0-9]+)/.exec(r.output) : null
+  const flat = typeof r.output === "string" ? ACK_ID_RE.exec(r.output) : null
   return flat ? flat[1] : null
 }
 
@@ -141,37 +164,60 @@ export interface V2SubagentRegistry {
   active: boolean
 }
 
-/** The host's own completion envelope, in either generation's spelling. Returns the child
- *  id and the state the host asserted, or null when the text is not an injection.
- *  `[B]` 2.0.18 builds the wrapper as `<subagent sessionID="…" state="completed" …>`; v1
- *  used `<task id="…" state="completed">`. Both are matched because a plugin reload can
- *  serve a session whose history contains either. */
-export function completionFromText(text: string): { sessionID: string; state: string } | null {
-  const m = /<(?:subagent|task)\s[^>]*?(?:sessionID|id)="(ses_[A-Za-z0-9]+)"[^>]*?state="([a-zA-Z_]+)"/.exec(text)
-  return m ? { sessionID: m[1], state: m[2].toLowerCase() } : null
+/** The host's own completion envelope, in every spelling it has used. Returns the child
+ *  id and the state the host asserted, or null when the carrier is not an injection it may act on.
+ *  Accepts a PART OBJECT (`{text, synthetic}`) or a bare string; both go through
+ *  `partInjectionReading` (`src/task-offload.ts`) — the one gate — so the settle side and the body
+ *  side can never split their verdict the way two matchers once did.
+ *  The tag names are NOT listed here: they come from `HOST_COMPLETION_TAGS` through that gate,
+ *  because a second regex in this file is what let 2.4.4's `background-result` go unrecognised —
+ *  `completion_envelopes:0` / `completion_settled:0` beside a child that had already finished,
+ *  i.e. a settled sub-agent reported as 运行中.
+ *  Attribute order, `sessionID` vs `id`, and a present or absent closing tag are all tolerated;
+ *  a part that merely QUOTES or paraphrases an envelope is not, and so is a part the record marks
+ *  `synthetic: false` — a person pasting the protocol is exactly the case the plan-B third lock
+ *  was written against, and it is refused even when the envelope is textually perfect.
+ *  A missing marker is NOT a verdict: the position rule alone decides, which is what keeps real
+ *  injections settling on a history seam that dropped the field.  `state` is lower-cased here and
+ *  NOT filtered — which states settle a row is `tm_join`'s decision, and `settle()` implements
+ *  it through `historyStateOf`, the one vocabulary this package has.
+ *  A null is not a diagnosis: the scan separates FOUR reasons — `typedRefused` (marked as typed),
+ *  `quoted` (a valid head inside prose), `unmatchedTag` (a tag off the roster), `malformedHead`
+ *  (a roster tag whose attribute quoting the grammar does not read). */
+export function completionFromText(source: unknown): { sessionID: string; state: string } | null {
+  const all = partInjectionReading(source).envelopes
+  const last = all && all.length ? all[all.length - 1] : null
+  // The LAST envelope of a part wins: a child woken and re-injected leaves the older verdict
+  // behind it, and "later evidence wins" is the rule the transcript scan already applies.
+  return last ? { sessionID: last.sessionID, state: last.state.toLowerCase() } : null
 }
 
-/** Pull the candidate text out of whatever a hook payload carries. Names only are ever
- *  reported; the text itself is read to find an envelope and is not stored. */
-function textsOf(payload: unknown): string[] {
+/** The text carriers a hook payload holds, kept as the OBJECTS that carry them — the marker
+ *  lives next to the text, so flattening to strings would throw away the one field that tells
+ *  the host's injection from a user's paste.  Names only are ever reported; the text itself is
+ *  read to find an envelope and is not stored. */
+function carrierParts(payload: unknown): unknown[] {
   const p = payload as Record<string, unknown> | null | undefined
   if (!p || typeof p !== "object") return []
-  const out: string[] = []
-  const push = (v: unknown) => { if (typeof v === "string" && v) out.push(v) }
-  push(p.text)
+  const out: unknown[] = []
+  const push = (v: unknown) => {
+    const rec = v as { text?: unknown } | null | undefined
+    if (typeof rec?.text === "string" && rec.text) out.push(rec)
+  }
+  push(p)
   for (const key of ["parts", "messages"]) {
     const arr = p[key]
     if (!Array.isArray(arr)) continue
     for (const item of arr) {
       const rec = item as Record<string, unknown>
-      push(rec?.text)
+      push(rec)
       // A v2 message is `{info, parts[]}` and a provider message is `{role, content[]}`;
       // the envelope can ride either, and reading only one of them is how this watcher
       // fired on every hook and settled nothing (caught by the suite, not by the host).
       for (const listKey of ["parts", "content"]) {
         const list = rec?.[listKey]
         if (!Array.isArray(list)) continue
-        for (const c of list) push((c as { text?: unknown })?.text)
+        for (const c of list) push(c)
       }
     }
   }
@@ -188,6 +234,29 @@ export interface CompletionWatchReport {
   settled: number
   /** scans skipped because nothing was open (the cheap path) */
   skipped: number
+  /** parts that contain a roster-tagged envelope but are NOT one (prose quoting or
+   *  paraphrasing the wrapper — a lead's own brief carries verbatim samples).  Counted because
+   *  refusing to settle on a quotation must not read as "the host never injected": the first
+   *  means a report is on its way, the second means nobody is coming. */
+  quoted: number
+  /** parts that OPEN with a completion-shaped wrapper whose tag is outside
+   *  `HOST_COMPLETION_TAGS` (it carries `state=` and a `ses_…` id).  Counted, NEVER settled:
+   *  an unknown tag is the fourth rename, and without this field the next one is again a quiet
+   *  `seen:0 / settled:0` beside a child the user can see finishing. */
+  unmatchedTag: number
+  /** parts that open with a tag ON the roster whose attribute syntax this package does not read
+   *  (`sessionID='ses_x'`, `state=completed`).  The third refusal, and the one that used to be
+   *  invisible: the strict head reader answers null, so it fell outside `quoted` AND outside
+   *  `unmatchedTag` and printed as the same zero as "the host injected nothing".  Counted only —
+   *  a quoting change tells us the wrapper is unparseable, not how the child ended. */
+  malformedHead: number
+  /** parts the record marks `synthetic: false` whose text IS a complete envelope — i.e. a person
+   *  pasted the protocol into the conversation.  Refused on purpose (the plan-B third lock, pointed
+   *  at the settle direction this time), and counted SEPARATELY from `quoted`: "we saw an envelope
+   *  and deliberately did not use it" is not the same fact as "the host injected nothing", and the
+   *  lead's next move differs — the paste means somebody is testing or quoting the format, while a
+   *  zero means a report may still be coming. */
+  typedRefused: number
 }
 
 /**
@@ -224,7 +293,17 @@ export function applyV2CompletionWatch(
     scope?: TeamScope
   },
 ): { registrations: Promise<V2Registration>[]; report: CompletionWatchReport; active: boolean } {
-  const report: CompletionWatchReport = { contextFired: 0, promptFired: 0, seen: 0, settled: 0, skipped: 0 }
+  const report: CompletionWatchReport = {
+    contextFired: 0,
+    promptFired: 0,
+    seen: 0,
+    settled: 0,
+    skipped: 0,
+    quoted: 0,
+    unmatchedTag: 0,
+    malformedHead: 0,
+    typedRefused: 0,
+  }
   const session = (ctx as { session?: { hook?: unknown } } | null | undefined)?.session
   const hook = session?.hook
   if (typeof hook !== "function") return { registrations: [], report, active: false }
@@ -240,11 +319,33 @@ export function applyV2CompletionWatch(
         report.skipped++
         return
       }
-      for (const text of textsOf(raw)) {
-        const c = completionFromText(text)
-        if (!c) continue
-        report.seen++
-        if (deps.settle(c.sessionID, c.state)) report.settled++
+      for (const carrier of carrierParts(raw)) {
+        // The reading IS the one gate (`partInjectionReading`: marker, then position — see
+        // `src/task-offload.ts`), taken first so a typed paste never reaches the settle call at all.
+        const reading = partInjectionReading(carrier)
+        if (reading.mark === "typed") {
+          // The record says a person typed this.  Whether it LOOKS like an envelope is the separate
+          // fact worth keeping: a perfect pasted envelope is exactly what the guard exists for,
+          // while a typed part with no envelope in it is nobody's business and is not counted.
+          if (reading.shaped) report.typedRefused++
+          continue
+        }
+        const c = completionFromText(carrier)
+        if (c) {
+          report.seen++
+          if (deps.settle(c.sessionID, c.state)) report.settled++
+          continue
+        }
+        // Nothing settled.  Which refusal was it?  THREE different facts about the host that used
+        // to collapse into one zero: a known tag sitting inside prose is the lead quoting the
+        // protocol back (rightly refused); a tag outside the roster is the host having RENAMED its
+        // wrapper (a report exists and we cannot read it); a roster tag whose attributes are not
+        // double-quoted is the host having changed its QUOTING (the same words may now mean
+        // nothing).  All three are counts only — `settle()` is the sole place a state moves a row,
+        // and it decides through `historyStateOf`, the one vocabulary.
+        if (hostCompletionHeadOf(reading.text)) report.quoted++
+        else if (unmatchedCompletionTagIn(reading.text)) report.unmatchedTag++
+        else if (malformedCompletionHeadIn(reading.text)) report.malformedHead++
       }
     } catch {
       /* a diagnostic may never block a request */

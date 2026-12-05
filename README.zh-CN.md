@@ -100,7 +100,7 @@
 - **配置条目** → `~/.config/opencode/opencode.jsonc`（不存在就创建；我们会把 Team 条目从 `opencode.json` 收回——两个文件会合并，所以只保留一个 Team 条目）——直到你删掉那一行。
 - **七个角色 + 六条命令** → `~/.config/opencode/agents/*.md` 和 `~/.config/opencode/commands/*.md`，由已安装的包生成（2.x 插件不能创建 agent，所以这一步不是可选的）。
 - **默认角色** → 在角色文件落盘之后才写 `default_agent: "Team"`，并从磁盘读回。
-- **不会碰：** 宿主的 npm 缓存和 `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS`——2.x 原生支持后台子代理，不设任何环境变量。
+- **不会碰：** 宿主的 npm 缓存和 `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS`——2.x 原生支持后台子代理（宿主 **2.3.0** 起后台就是默认，安装器的 2.x 路径从不设这个旗标），**2.4.x** 宿主线上不需要任何环境变量。
 - **撤销：** 删掉 `plugins` 那一行（可选：删掉生成的 `agents/` / `commands/` 文件）再重启。
 
 </details>
@@ -260,9 +260,9 @@ command；完全零重启做不到——宿主只在启动时读 MCP 连接，�
 
 这个走法和优先级是宿主自己的配置分层规则，照抄而不是自创。JSONC 注释在字节层被掩掉，所以注释掉的行不会被当成生效；某一层解析失败就**整层**跳过；单个坏键只损失它自己，未知键会告警且永不应用。
 
-**它会自己写一份。** 全局文件不存在时，插件在启动时创建它——原子写、绝不覆盖已有文件——把**全部 65 个**注册表键各写成一行带说明的**注释**。它解析出来是 `{}`，你取消注释之前什么都不设。`autoCreate: false`（或 `TM_CONFIG_AUTOCREATE=off`）可关。
+**它会自己写一份。** 全局文件不存在时，插件在启动时创建它——原子写、绝不覆盖已有文件——把**全部 60 个**注册表键各写成一行带说明的**注释**。它解析出来是 `{}`，你取消注释之前什么都不设。`autoCreate: false`（或 `TM_CONFIG_AUTOCREATE=off`）可关。
 
-**红线键**（`envProtect`、`r6FineAsk`、`privateSpace`、`webfetchAllowedDomains`、`bashReadonlyAllowed`）**只在 global 或 `system` 层被认**。项目文件可以写，但值会被忽略并报出来——一份提交进仓库的项目配置，不该替所有 clone 的人关掉守卫。这个集合从注册表推导，所以新加的红线键天然就是红线。
+**红线键**（`envProtect`、`r6FineAsk`、`privateSpace`、`webfetchAllowedDomains`、`bashReadonlyAllowed`）**只在 global 或 `system` 层被认**。项目文件可以写，但值会被忽略并报出来——一份提交进仓库的项目配置，不该替所有 clone 的人关掉守卫。这个集合从注册表推导，所以新加的红线键天然就是红线。**`hostNamespaceGate`（默认 `on`，不是红线键）** 收窄宿主内建命名空间工具（`automation_*` / `opencode_*`）：读形状的调用全角色放行，改状态的调用仅领队；认不出形状的调用放行并计数，而不是猜着拦。
 
 **插件选项**写在插件条目上，不在 `team-mode.jsonc` 里：
 
@@ -277,7 +277,7 @@ command；完全零重启做不到——宿主只在启动时读 MCP 连接，�
 
 | 选项 | 默认 | 含义 |
 |---|---|---|
-| `defaultAgent` | `true` | 检查并报告安装器写的 `default_agent` 指向谁。2.x 插件 ctx 没有 `agent.default`，插件没法替你设默认角色；`false` 只是跳过这项检查。 |
+| `defaultAgent` | `true` | 检查并报告安装器写的 `default_agent` 指向谁。运行时 `ctx.agent` 没有 `default`；宿主 2.4.4 在 `ctx.agent.transform` 收到的 AgentDraft 上暴露 `default(id)`，但生效未证实，所以插件不依赖它——设定默认角色的机制仍是安装器写的 `default_agent`。`false` 只是跳过这项检查。 |
 | `autoCreate` | `true` | 全局文件缺失时，启动写一份惰性模板。 |
 | `envProtect` | `true` | `false`/`"off"` 的管辖面：R6 **细粒度 ask 面 + extra-deny**。它**不**抬 env 文件路径红线与地址红线——红线没有同意路径。**自 1.9.8（`65f738f`）起这就是发布现实：更早的发布版里 `off` 会把路径面一并短路——那个缺陷已修。** |
 

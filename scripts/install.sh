@@ -129,6 +129,99 @@ if [ -z "$OPENCODE_VERSION" ]; then
   done
 fi
 
+# ── does this host need OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS? ─────────
+# Host 2.3.0 made background sub-agents the default ("Subagents now return
+# immediately, continue in the background, and report back whenever they become
+# idle"). 1.18.x and 2.1/2.2 only background a `task` when this environment flag
+# was set before the host process started, so it is set exactly for those
+# versions. An unreadable version keeps the old behaviour (set it): a flag an
+# old host ignores is cheaper than a background dispatch that silently blocks.
+# Same policy as install.ps1 — two front-ends, one rule.
+BG_FLAG="OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS"
+
+bg_skip_requested() {
+  case "$(printf '%s' "${TEAMMODE_SKIP_BACKGROUND_SUBAGENTS:-}" | tr 'A-Z' 'a-z')" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 0 = this host backgrounds sub-agents by default (>= 2.3.0); 1 = older/unreadable.
+bg_host_background_default() {
+  [ -n "$OPENCODE_VERSION" ] || return 1
+  local maj min
+  maj="${OPENCODE_VERSION%%.*}"
+  min="${OPENCODE_VERSION#*.}"
+  min="${min%%.*}"
+  case "$maj" in ''|*[!0-9]*) return 1 ;; esac
+  case "$min" in ''|*[!0-9]*) return 1 ;; esac
+  if [ "$maj" -gt 2 ]; then return 0; fi
+  if [ "$maj" -eq 2 ] && [ "$min" -ge 3 ]; then return 0; fi
+  return 1
+}
+
+# The host's VISIBLE sub-agent needs the flag on an old host and nothing on a
+# new one. Why: `task { background: true }` is the only sub-agent OpenCode can
+# show (its card links to the live child session, it does not block, and the
+# host wakes the parent with the result). The flag is read from the HOST process
+# environment, so a plugin cannot set it for itself. The undo line is printed
+# only when this run actually set the value.
+set_background_flag() {
+  local reason cur
+  if [ -n "$OPENCODE_VERSION" ]; then
+    reason="OpenCode ${OPENCODE_VERSION} is older than 2.3.0"
+  else
+    reason="the host version could not be detected (assuming a host older than 2.3.0)"
+  fi
+  cur="$(printf '%s' "${OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS:-}" | tr 'A-Z' 'a-z')"
+  if bg_host_background_default; then
+    if bg_skip_requested; then
+      echo "-  Left $BG_FLAG alone (opt-out) — and this host does not need it: OpenCode ${OPENCODE_VERSION} backgrounds sub-agents by default (2.3.0+); the opt-out only skips setting an unneeded flag here."
+    else
+      echo "✔  OpenCode ${OPENCODE_VERSION} backgrounds sub-agents by default (2.3.0+) — NOT setting $BG_FLAG."
+    fi
+    case "$cur" in
+      1|true|yes|on)
+        echo "   It is still set in this environment from an earlier install; this host ignores it."
+        echo "   To clean it up: launchctl unsetenv $BG_FLAG  (macOS) / systemctl --user unset-environment $BG_FLAG  (systemd)"
+        ;;
+    esac
+    return 0
+  fi
+  if bg_skip_requested; then
+    echo "-  Left $BG_FLAG alone (opt-out): ${reason}, so the flag is still required for background sub-agents; without it the host's task tool blocks the lead."
+    return 0
+  fi
+  case "$cur" in
+    1|true|yes|on)
+      echo "✔  $BG_FLAG already set in this environment (still required: ${reason})"
+      return 0
+      ;;
+  esac
+  echo "↻  Setting $BG_FLAG=true for this session — ${reason}, so the flag is still required for the visible background sub-agent ..."
+  if [ "$(uname -s)" = "Darwin" ] && command -v launchctl >/dev/null 2>&1; then
+    # launchctl reaches GUI apps launched from the Finder/Dock for THIS login
+    # session; it does not survive a logout, so the line below says so.
+    if launchctl setenv "$BG_FLAG" true 2>/dev/null; then
+      echo "✔  $BG_FLAG=true set for this login session (launchctl — re-run this installer after a reboot)"
+      echo "   To undo: launchctl unsetenv $BG_FLAG"
+    else
+      echo "!  launchctl setenv failed — set it yourself before launching OpenCode:"
+      echo "   export $BG_FLAG=true"
+    fi
+  elif command -v systemctl >/dev/null 2>&1 && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    if systemctl --user set-environment "$BG_FLAG=true" 2>/dev/null; then
+      echo "✔  $BG_FLAG=true set for this systemd user session (re-run after a reboot to re-apply)"
+      echo "   To undo: systemctl --user unset-environment $BG_FLAG"
+    else
+      echo "!  systemctl --user set-environment failed — export $BG_FLAG=true before launching OpenCode"
+    fi
+  else
+    echo "!  No session-scoped mechanism found — export $BG_FLAG=true before launching OpenCode:"
+    echo "   export $BG_FLAG=true"
+  fi
+}
+
 # ── the OpenCode 2.x install path ───────────────────────────────────────────
 # Why a separate branch (AGENTS.md, "The installer's v2 job is three things"):
 #   * a 2.x plugin CANNOT create an agent, so the six roles and six /team-*
@@ -890,8 +983,13 @@ install_v2() {
     fi
   fi
 
-  # ── 6. the 2.x checklist ──────────────────────────────────────────────────
-  local cmd_count
+  # ── 6. the host's background sub-agent flag ───────────────────────────────
+  # Version-conditional, exactly as on the 1.18.x path: a 2.3.0+ host needs
+  # nothing, 2.1/2.2 still require the flag before the host starts.
+  set_background_flag
+
+  # ── 7. the 2.x checklist ──────────────────────────────────────────────────
+  local cmd_count env_note
   cmd_count="$(find "${cfg_dir}/commands" -maxdepth 1 -name 'team-*.md' 2>/dev/null | grep -c . || true)"
   echo ""
   echo "── 2.x checklist ─────────────────────────────────────────────────────────────"
@@ -899,14 +997,12 @@ install_v2() {
   echo "   commands : ${cmd_count:-0}/6 found under ${cfg_dir}/commands/team-*.md (a hand-written"
   echo "              file the generator refused to overwrite would show short here)"
   echo "   default  : default_agent = Team, read back from ${cfg}"
-  echo "   env vars : NONE needed. OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS is a 1.18.x"
-  echo "              workaround; on 2.x sub-agents are background natively and the plugin"
-  echo "              forces background:true on every dispatch, so setting it changes"
-  echo "              nothing here and only makes the picture harder to read."
-  if [ -n "${OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS:-}" ]; then
-    echo "              It IS set in your environment (that is what 'changes nothing' refers"
-    echo "              to) — unset it when convenient; it matters only to a 1.18.x host."
+  if bg_host_background_default; then
+    env_note="NONE needed — host 2.3.0+ backgrounds sub-agents by default."
+  else
+    env_note="$BG_FLAG is required for a host older than 2.3.0; this installer handled it above (or the opt-out skipped it)."
   fi
+  echo "   env vars : ${env_note}"
   echo ""
   echo "✔  Done! Restart OpenCode to activate (or run: opencode service restart)."
   echo "   Then check — all session-free (no 'opencode run', no new session):"
@@ -1078,39 +1174,12 @@ if [ -d "${CFG_DIR}/node_modules/@te-river/opencode-team-mode" ]; then
   fi
 fi
 
-# ── the host's VISIBLE sub-agent: OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS ─
-# Same reasoning as install.ps1: `task { background: true }` is the only
-# sub-agent OpenCode can show (its card links to the live child session, it
-# does not block, and the host wakes the parent with the result), and the flag
-# is read from the HOST process environment, so a plugin cannot set it for
-# itself. Opt out with TEAMMODE_SKIP_BACKGROUND_SUBAGENTS=1.
-BG_FLAG="OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS"
-case "$(printf '%s' "${TEAMMODE_SKIP_BACKGROUND_SUBAGENTS:-}" | tr 'A-Z' 'a-z')" in
-  1|true|yes|on)
-    echo "-  Left $BG_FLAG alone (opt-out). Re-run without it to enable the visible background sub-agent."
-    ;;
-  *)
-    if [ "$(uname -s)" = "Darwin" ] && command -v launchctl >/dev/null 2>&1; then
-      # launchctl reaches GUI apps launched from the Finder/Dock for THIS login
-      # session; it does not survive a logout, so the line below says so.
-      if launchctl setenv "$BG_FLAG" true 2>/dev/null; then
-        echo "✔  $BG_FLAG=true set for this login session (launchctl — re-run this installer after a reboot)"
-      else
-        echo "!  launchctl setenv failed — set it yourself before launching OpenCode:"
-        echo "   export $BG_FLAG=true"
-      fi
-    elif command -v systemctl >/dev/null 2>&1 && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
-      if systemctl --user set-environment "$BG_FLAG=true" 2>/dev/null; then
-        echo "✔  $BG_FLAG=true set for this systemd user session (re-run after a reboot to re-apply)"
-      else
-        echo "!  systemctl --user set-environment failed — export $BG_FLAG=true before launching OpenCode"
-      fi
-    else
-      echo "!  No session-scoped mechanism found — export $BG_FLAG=true before launching OpenCode:"
-      echo "   export $BG_FLAG=true"
-    fi
-    ;;
-esac
+# ── the host's VISIBLE sub-agent flag (1.18.x path) ─────────────────────────
+# Same function the 2.x path calls: it decides from the detected version
+# whether the flag is still required (host < 2.3.0) or does nothing (2.3.0+
+# backgrounds every dispatch by default), and prints the undo only when it
+# actually wrote the value.
+set_background_flag
 
 echo ""
 echo "✔  Done! Restart OpenCode Desktop to activate."

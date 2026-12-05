@@ -33,6 +33,27 @@ import { mentionsComputerUse } from "./v2-permissions.js"
  * `dispose`, so counters that only land at teardown are counters that do not exist.
  */
 
+/**
+ * DELIVERY — "did this tool ride the assembled request, or does it only live in
+ * the Code Mode catalog" is a fact the HOST carries, not something this plugin
+ * may infer.  Since 2.4.4 the published event type of both
+ * `tool.hook("execute.before")` and `("execute.after")` carries
+ * `readonly codemode: boolean`, so the flag is READ, and only three states are
+ * reported:
+ *
+ *   catalog   the host said `codemode === true`
+ *   direct    the host said `codemode === false`
+ *   unknown   the tool reached execute and NO event carried a boolean — an older
+ *             host (or a host that stopped sending it).  This is deliberately not
+ *             folded into `direct`: "nowhere to read" is not "a measured no",
+ *             which is the same red line `counters_note` draws for the counters.
+ *
+ * Tool ids and a boolean only.  The event's `input` / `result` are never read for
+ * this, so no path, URL, command line or value can reach the record — the R6 口径
+ * binds a diagnostic too.
+ */
+export type DeliveryState = "catalog" | "direct" | "unknown"
+
 export interface V2ProbeReport {
   /** agent ids seen in a session context */
   agentsSeen: string[]
@@ -40,8 +61,21 @@ export interface V2ProbeReport {
   /** ids reaching tool.execute.before / after */
   executed: string[]
   executedAfter: string[]
+  /** per tool id, the delivery verdicts the host's own `codemode` flag produced on
+   *  its execute events (both hooks feed the same entry).  An entry with an EMPTY
+   *  set means "observed, field never present" — see `unknown` above. */
+  delivery: Map<string, Set<DeliveryState>>
+  /** execute events that carried NO tool name.  Counted on its own and deliberately
+   *  NOT entered in `delivery`: a phantom `?` row is a claim about a tool that does not
+   *  exist, and it inflated the per-tool totals (`?=unknown`). */
+  namelessExecuted: number
+  /** `session.context` events that carried no agent name — the SAME rule as above, applied to
+   *  `agentsSeen`/`probe_agents`: a `?` there reads as an observed agent the host never named. */
+  namelessAgents: number
   /** actions reaching permission.evaluate */
   actions: string[]
+  /** `permission.evaluate` events that carried no action name (`probe_actions` stays clean). */
+  namelessActions: number
   /** shape facts about the message list a request carries: how many messages, how
    *  many look like the host's injected `<task id=… state="completed">` envelope,
    *  and how long the biggest one is.  LENGTHS ONLY — the body of a sub-agent reply
@@ -55,6 +89,10 @@ export interface V2ProbeReport {
   messageShapes: Array<Record<string, unknown>>
   /** which host envelope spellings were seen — "v1-task" vs "v2-subagent" */
   envelopeForms: Set<string>
+  /** the envelope TAG names, straight off `HostEnvelope.tag`: `task` / `subagent` /
+   *  `background-result`.  `envelopeForms` cannot carry the third one — it collapses the
+   *  2.4.4 spelling into `v2-subagent` — so a rename shows up HERE first.  Names only. */
+  envelopeTags: Set<string>
   /** permission evaluations whose resources carried a URL (count, never the URL) */
   urlResources: number
   evaluations: number
@@ -65,6 +103,10 @@ export interface V2ProbeReport {
    *  that was never given, and "we should rebuild tm_join on ctx.event" is only a
    *  plan if ctx.event exists. */
   ctxDomains: string[]
+  /** times `probeSummary` threw on this report.  Every such failure STILL writes a row
+   *  (`probe_summary_failed`), because the old behaviour was to lose the whole
+   *  `v2-surface` line — and a missing row reads as "nothing was observed". */
+  summaryFailed: number
   /** whether TM_V2_PROBE reached THIS process.  Without this line, "no browser
    *  tools were seen" and "nobody was listening" are the same answer. */
   probeTarget: string
@@ -97,6 +139,22 @@ const URLish = (s: unknown): boolean => {
 const keysOf = (v: unknown): string[] => {
   if (!v || typeof v !== "object" || Array.isArray(v)) return []
   return Object.keys(v as Record<string, unknown>).sort()
+}
+
+/** A tool name the event actually carries, or `null`.  The old
+ *  `String(event?.tool ?? "?")` minted a `?` ENTRY — so `delivery_tools` grew a
+ *  `?=unknown` phantom and the per-tool totals counted a tool nobody named.  Callers
+ *  that get `null` count the event once and leave every per-tool table alone. */
+function namedToolId(tool: unknown): string | null {
+  return typeof tool === "string" && tool.trim() !== "" ? tool.trim() : null
+}
+
+/** A ROLE name the event actually carries, or `null` — the sibling of `namedToolId`, same rule:
+ *  a nameless observation is counted once and enters no per-role table.  The old
+ *  `String(row.agent ?? "?")` made `?` a role in `computeruse_deny_leak` and in the inspected
+ *  counts, i.e. the row claimed a role the host never named. */
+function namedRole(agent: unknown): string | null {
+  return typeof agent === "string" && agent.trim() !== "" ? agent.trim().toLowerCase() : null
 }
 
 /* ------------------------------------------------------------------------- *
@@ -156,10 +214,15 @@ export interface ComputerUseObservation {
   /** roles whose request surface we inspected, split by the decision we made */
   allowedInspected: Set<string>
   deniedInspected: Set<string>
+  /** computer-use observations that carried NO role name.  A count, never a `?` key: the old
+   *  `String(row.agent ?? "?")` put `?` into `leak` / the inspected sets, so `probe`-rendered
+   *  `computeruse_deny_leak` claimed a role called `?` and `computeruse_absent` counted an
+   *  inspection of a role the host never named (same family as `delivery_nameless`). */
+  namelessRoles: number
 }
 
 function emptyObservation(): ComputerUseObservation {
-  return { declared: null, seen: new Set(), offSurface: new Set(), leak: new Map(), allowedInspected: new Set(), deniedInspected: new Set() }
+  return { declared: null, seen: new Set(), offSurface: new Set(), leak: new Map(), allowedInspected: new Set(), deniedInspected: new Set(), namelessRoles: 0 }
 }
 
 const computerUse: ComputerUseObservation = emptyObservation()
@@ -172,6 +235,7 @@ export function resetComputerUseObservation(declared: boolean | null = null): vo
   computerUse.leak.clear()
   computerUse.allowedInspected.clear()
   computerUse.deniedInspected.clear()
+  computerUse.namelessRoles = 0
 }
 
 export function noteComputerUseDeclared(declared: boolean | null): void {
@@ -188,18 +252,25 @@ export function noteComputerUseRequest(row: {
   seen: readonly string[]
   remaining: readonly string[]
 }): void {
-  const agent = String(row.agent ?? "?").toLowerCase()
-  if (row.allowed) computerUse.allowedInspected.add(agent)
-  else computerUse.deniedInspected.add(agent)
-  // The LOOSE matcher here on purpose: the evidence set must carry whatever name the
-  // host minted, including a spelling our removal prefix does not know — that name is
-  // exactly what the user needs in order to fix the rule.
+  const agent = namedRole(row.agent)
+  // The TOOL names are the family's own evidence and ride no role table, so they are unioned
+  // whether or not this event named a role.  The LOOSE matcher here on purpose: the evidence set
+  // must carry whatever name the host minted, including a spelling our removal prefix does not
+  // know — that name is exactly what the user needs in order to fix the rule.
   for (const name of row.seen) if (mentionsComputerUse(name)) computerUse.seen.add(String(name))
+  if (agent === null) {
+    // An inspection with no role name is a COUNT, not a `?` member of the inspected sets: the
+    // allowed/denied split describes a role, and naming one we were never given is a fabrication.
+    computerUse.namelessRoles++
+    return
+  }
   if (row.allowed) {
     // An allowed role holding them is the intent, not a leak.
+    computerUse.allowedInspected.add(agent)
     computerUse.leak.delete(agent)
     return
   }
+  computerUse.deniedInspected.add(agent)
   const left = [...new Set(row.remaining.filter((n) => mentionsComputerUse(n)))].sort()
   if (left.length) computerUse.leak.set(agent, left)
 }
@@ -221,11 +292,17 @@ export function noteComputerUseRequest(row: {
  * this role), and the reader wants every name, sorted, not the last one.
  */
 export function noteComputerUseCall(row: { agent: string; allowed: boolean; names: readonly string[] }): void {
-  const agent = String(row.agent ?? "?").toLowerCase()
   const names = [...new Set(row.names.map(String).filter((n) => n && mentionsComputerUse(n)))].sort()
   if (!names.length) return
   for (const name of names) computerUse.seen.add(name)
   if (row.allowed) return
+  const agent = namedRole(row.agent)
+  if (agent === null) {
+    // The family was CALLED by a role the event did not name: the leak is a fact, the WHO is not,
+    // so this lands in the count rather than as a `?:name` row the reader would chase.
+    computerUse.namelessRoles++
+    return
+  }
   const already = computerUse.leak.get(agent) ?? []
   computerUse.leak.set(agent, [...new Set([...already, ...names])].sort())
 }
@@ -238,6 +315,10 @@ export interface ComputerUseState {
   leaks: Array<{ agent: string; names: string[] }>
   declared: boolean | null
   inspected: number
+  /** computer-use observations that carried no role name — a number, never a `?` in `leaks` or in
+   *  the inspected counts.  It is part of "did we look at all", which is why the caller adds it
+   *  back before judging `unobserved`. */
+  nameless: number
   /** declared, we looked, and not one tool appeared ON THE SURFACE */
   absent: boolean
 }
@@ -245,6 +326,7 @@ export interface ComputerUseState {
 export function computerUseState(): ComputerUseState {
   const tools = [...computerUse.seen].sort()
   const inspected = computerUse.allowedInspected.size + computerUse.deniedInspected.size
+  const nameless = computerUse.namelessRoles
   return {
     tools,
     offSurface: [...computerUse.offSurface].sort(),
@@ -253,7 +335,11 @@ export function computerUseState(): ComputerUseState {
       .map(([agent, names]) => ({ agent, names: [...names].sort() })),
     declared: computerUse.declared,
     inspected,
-    absent: computerUse.declared === true && inspected > 0 && tools.length === 0,
+    nameless,
+    // A nameless inspection is still an inspection: `declared-not-seen` ("we looked and nothing
+    // appeared anywhere") may not collapse into `unobserved` ("nobody looked") because the row
+    // happened to carry no role name.
+    absent: computerUse.declared === true && inspected + nameless > 0 && tools.length === 0,
   }
 }
 
@@ -294,7 +380,7 @@ export function computerUseFields(extraNames: readonly string[] = []): Record<st
   //  - declared-not-seen        declared, we looked, and nothing appeared anywhere
   const absentState = state.declared === null
     ? "declaration-unread"
-    : state.inspected === 0 && state.offSurface.length === 0
+    : state.inspected + state.nameless === 0 && state.offSurface.length === 0
       ? "unobserved"
       : tools.length
         ? "seen"
@@ -308,6 +394,9 @@ export function computerUseFields(extraNames: readonly string[] = []): Record<st
     computeruse_off_surface: state.offSurface.join(" "),
     computeruse_deny_leak: state.leaks.map((l) => `${l.agent}:${l.names.join("|")}`).join(" "),
     computeruse_absent: absentState,
+    // The nameless observations are a number of their own, so the leak table above can stay a
+    // table of roles the host actually named.
+    computeruse_nameless_roles: String(state.nameless),
   }
 }
 
@@ -353,6 +442,50 @@ export function readComputerUseDeclared(configDir: string = globalConfigDir()): 
   return readable ? false : null
 }
 
+/** What one execute event's `codemode` flag says.  `null` = this event carries no
+ *  fact: no field, an event that is not an object, or a non-boolean value (a host
+ *  that starts sending `"true"` or `0` has changed the contract, and guessing it
+ *  into a boolean would turn an unknown into a claim). */
+function readDeliveryState(event: unknown): DeliveryState | null {
+  if (!event || typeof event !== "object") return null
+  const flag = (event as Record<string, unknown>).codemode
+  if (typeof flag !== "boolean") return null
+  return flag ? "catalog" : "direct"
+}
+
+/** The delivery fields for the summary row, computed over the per-tool sets. */
+function deliveryFields(delivery: Map<string, Set<DeliveryState>>): Record<string, string | number> {
+  const ids = [...delivery.keys()].sort()
+  if (ids.length === 0) {
+    // Nothing reached either execute hook.  `unobserved` has to be sayable, because
+    // three zeroes read as "no tool is delivered directly" otherwise.
+    return { delivery: "unobserved", delivery_direct: 0, delivery_catalog: 0, delivery_unknown: 0, delivery_tools: "" }
+  }
+  let direct = 0
+  let catalog = 0
+  let unknown = 0
+  const labels: string[] = []
+  for (const id of ids) {
+    const values = delivery.get(id)
+    const isDirect = values?.has("direct") ?? false
+    const isCatalog = values?.has("catalog") ?? false
+    if (isDirect) direct += 1
+    if (isCatalog) catalog += 1
+    if (!isDirect && !isCatalog) unknown += 1
+    // A tool seen both ways is `both`, not a override of the earlier reading: an
+    // event replay or a host that flags per call would otherwise be invisible.
+    labels.push(`${id}=${isDirect && isCatalog ? "both" : isCatalog ? "catalog" : isDirect ? "direct" : "unknown"}`)
+  }
+  return {
+    // `no-field` = we watched tools execute and the host never once answered.
+    delivery: unknown === ids.length ? "no-field" : direct && catalog ? "mixed" : catalog ? "catalog" : "direct",
+    delivery_direct: direct,
+    delivery_catalog: catalog,
+    delivery_unknown: unknown,
+    delivery_tools: labels.join(" "),
+  }
+}
+
 /** Any ctx domain whose `hook` is absent is reported rather than crashing boot. */
 function hookFn(ctx: unknown, domain: string): ((name: string, cb: (e: unknown) => void) => unknown) | null {
   const d = (ctx as Record<string, unknown> | undefined)?.[domain] as Record<string, unknown> | undefined
@@ -372,7 +505,11 @@ export async function applyV2Probe(ctx: unknown, opts: ProbeOptions = {}): Promi
     toolNames: [],
     executed: [],
     executedAfter: [],
+    delivery: new Map<string, Set<DeliveryState>>(),
+    namelessExecuted: 0,
+    namelessAgents: 0,
     actions: [],
+    namelessActions: 0,
     urlResources: 0,
     evaluations: 0,
     messages: 0,
@@ -380,8 +517,10 @@ export async function applyV2Probe(ctx: unknown, opts: ProbeOptions = {}): Promi
     maxEnvelopeChars: 0,
     messageShapes: [],
     envelopeForms: new Set<string>(),
+    envelopeTags: new Set<string>(),
     hooksMissing: [],
     ctxDomains: [],
+    summaryFailed: 0,
     probeTarget: file ? path.basename(file) : "",
     lines: 0,
   }
@@ -406,6 +545,21 @@ export async function applyV2Probe(ctx: unknown, opts: ProbeOptions = {}): Promi
     }
   }
 
+  /** Record what the host said about how this tool reached the model.  The tool is
+   *  marked observed even when the event carries no field — an entry with an empty
+   *  set is the `unknown` state, and it is what keeps a field-less host from being
+   *  reported as a `direct` one.  Set-union makes a hook replay (the host re-fires
+   *  hooks in-process) a no-op.  Only the id and the boolean are touched. */
+  const noteDelivery = (id: string, event: unknown) => {
+    let values = report.delivery.get(id)
+    if (!values) {
+      values = new Set<DeliveryState>()
+      report.delivery.set(id, values)
+    }
+    const state = readDeliveryState(event)
+    if (state) values.add(state)
+  }
+
   let lastFlush = 0
   let lastSummary = ""
   // Declared BEFORE any hook is registered: the host can fire a context hook while
@@ -415,8 +569,28 @@ export async function applyV2Probe(ctx: unknown, opts: ProbeOptions = {}): Promi
     if (!opts.onSummary) return
     const now = Date.now()
     if (!force && now - lastFlush < flushMs) return
-    const summary = probeSummary(report)
-    const flat = JSON.stringify(summary)
+    // Building the summary must never cost the ROW. `probeSummary` is input-tolerant now, but
+    // a host reload can hand back an object shape we no longer understand, and the old code
+    // let that throw up into the hook wrapper: `onSummary` never ran, the `v2-surface` line
+    // vanished, and the absence read as "we never observed anything" — a worse claim than any
+    // row of `unobserved` fields. So a failure still delivers a row that says it failed.
+    let summary: Record<string, unknown>
+    try {
+      summary = probeSummary(report)
+    } catch (err) {
+      report.summaryFailed++
+      summary = {
+        probe_summary_failed: report.summaryFailed,
+        probe_summary_error: String((err as { message?: unknown })?.message ?? err ?? "").slice(0, 120) || SUMMARY_NO_MESSAGE,
+      }
+    }
+    const flat = (() => {
+      try {
+        return JSON.stringify(summary)
+      } catch {
+        return ""
+      }
+    })()
     // An idle session re-runs the context hook on every request; writing an
     // identical line each time would be noise that buries the ones that differ.
     if (!force && flat === lastSummary) return
@@ -502,12 +676,12 @@ export async function applyV2Probe(ctx: unknown, opts: ProbeOptions = {}): Promi
       const texts: string[] = []
       if (typeof m === "string") texts.push(m)
       else {
-        const parts = (m as { parts?: unknown })?.parts
-        if (Array.isArray(parts)) {
-          for (const pt of parts) {
-            if (typeof (pt as { text?: unknown })?.text === "string") texts.push((pt as { text: string }).text)
-          }
-        } else if (typeof (m as { text?: unknown })?.text === "string") texts.push((m as { text: string }).text)
+      const parts = (m as { parts?: unknown })?.parts ?? (m as { content?: unknown })?.content
+      if (Array.isArray(parts)) {
+        for (const pt of parts) {
+          if (typeof (pt as { text?: unknown })?.text === "string") texts.push((pt as { text: string }).text)
+        }
+      } else if (typeof (m as { text?: unknown })?.text === "string") texts.push((m as { text: string }).text)
       }
       // Asked of the same parser the offload uses — a probe that greps for the v1
       // string while the host emits another reports "0 envelopes" forever, and a
@@ -518,22 +692,37 @@ export async function applyV2Probe(ctx: unknown, opts: ProbeOptions = {}): Promi
         report.taskEnvelopes += 1
         report.maxEnvelopeChars = Math.max(report.maxEnvelopeChars, text.length)
         report.envelopeForms.add(env.form)
+        report.envelopeTags.add(env.tag)
       }
     }
     for (const n of names) seenToolNames.add(n)
-    const agent = String(event?.agent ?? "?")
-    if (!seenAgents.has(agent)) {
-      seenAgents.add(agent)
+    const agentName = typeof event?.agent === "string" ? event.agent.trim() : ""
+    if (!agentName) {
+      // A context event with no agent is a COUNT, not a `?` row in `probe_agents`: the name
+      // table may only carry agents the host actually named (same rule as `delivery_nameless`,
+      // and for the same reason — a `?` entry reads as an agent that does not exist).
+      if (report.namelessAgents === 0) write({ where: "context", namelessAgent: true, toolCount: names.length })
+      report.namelessAgents++
+    } else if (!seenAgents.has(agentName)) {
+      seenAgents.add(agentName)
       report.agentsSeen = [...seenAgents].sort()
-      write({ where: "context", agent, toolCount: names.length, tools: names.slice().sort() })
+      write({ where: "context", agent: agentName, toolCount: names.length, tools: names.slice().sort() })
     }
     report.toolNames = [...seenToolNames].sort()
     flush(false)
   })
 
   arm("tool", "execute.before", (raw) => {
-    const event = raw as { tool?: string; input?: unknown }
-    const id = String(event?.tool ?? "?")
+    const event = raw as { tool?: unknown; input?: unknown }
+    const id = namedToolId(event?.tool)
+    if (id === null) {
+      // An event with no name is still proof the hook fired, and nothing more: counted
+      // once (`delivery_nameless`), entered in no per-tool table.
+      if (report.namelessExecuted === 0) write({ where: "execute.before", nameless: true, inputKeys: keysOf(event?.input) })
+      report.namelessExecuted++
+      return
+    }
+    noteDelivery(id, raw)
     if (!seenExecuted.has(id)) {
       seenExecuted.add(id)
       report.executed = [...seenExecuted].sort()
@@ -551,8 +740,16 @@ export async function applyV2Probe(ctx: unknown, opts: ProbeOptions = {}): Promi
   })
 
   arm("tool", "execute.after", (raw) => {
-    const event = raw as { tool?: string; result?: unknown }
-    const id = String(event?.tool ?? "?")
+    const event = raw as { tool?: unknown; result?: unknown }
+    const id = namedToolId(event?.tool)
+    if (id === null) {
+      // Same rule as execute.before: a nameless result is a COUNT, not a `?` row in
+      // `delivery_tools` — both hooks feed one entry, so one counter covers both.
+      if (report.namelessExecuted === 0) write({ where: "execute.after", nameless: true, resultKeys: keysOf(event?.result) })
+      report.namelessExecuted++
+      return
+    }
+    noteDelivery(id, raw)
     if (!seenExecutedAfter.has(id)) {
       seenExecutedAfter.add(id)
       report.executedAfter = [...seenExecutedAfter].sort()
@@ -563,14 +760,23 @@ export async function applyV2Probe(ctx: unknown, opts: ProbeOptions = {}): Promi
   arm("permission", "evaluate", (raw) => {
     const event = raw as { action?: string; resources?: readonly unknown[] }
     report.evaluations += 1
-    const action = String(event?.action ?? "?")
     const resources = Array.isArray(event?.resources) ? event.resources : []
     const hasUrl = resources.some(URLish)
     if (hasUrl) report.urlResources += 1
-    if (seenActions.has(action)) return
-    seenActions.add(action)
+    const actionName = typeof event?.action === "string" ? event.action.trim() : ""
+    if (!actionName) {
+      // Same rule as the tool names and the agents: an evaluation that named no action is a
+      // COUNT (`probe_nameless_actions`, pending its v2.ts key), never a `?` entry in
+      // `probe_actions` — the URL and resource counts above still run, because they describe
+      // the evaluation whether or not it was labelled.
+      if (report.namelessActions === 0) write({ where: "permission.evaluate", namelessAction: true, resourceCount: resources.length, hasUrl })
+      report.namelessActions++
+      return
+    }
+    if (seenActions.has(actionName)) return
+    seenActions.add(actionName)
     report.actions = [...seenActions].sort()
-    write({ where: "permission.evaluate", action, resourceCount: resources.length, hasUrl })
+    write({ where: "permission.evaluate", action: actionName, resourceCount: resources.length, hasUrl })
   })
 
   // A registration that rejects is a host fact worth recording — silently dropping
@@ -586,30 +792,108 @@ export async function applyV2Probe(ctx: unknown, opts: ProbeOptions = {}): Promi
   return { enabled: Boolean(file), report, registrations, flush }
 }
 
-/** Compact form for the trajectory — names are safe, values never are. */
-export function probeSummary(report: V2ProbeReport): Record<string, unknown> {
-  const browserTools = report.toolNames.filter((n) => n.toLowerCase().includes("browser"))
+/** The marker a summary field carries when the report handed to `probeSummary` does not
+ *  have the container behind it.  Never `0`, never `""`: an absent read printed as a zero
+ *  is the exact lie AGENTS.md goal #6 exists to prevent ("没地方读" ≠ "0 次"). */
+const UNREAD = "unobserved"
+
+/** A `probeSummary` failure that reached `flush()` without a message of its own.  This is
+ *  OUR throw, not the host's, so it deliberately does not reuse the transport layer's
+ *  宿主抛错且无消息 marker — mixing them would blame the host for our bug. */
+const SUMMARY_NO_MESSAGE = "汇总构建抛出且无消息"
+
+/** Guarded readers for `probeSummary`.  The parameter is typed `V2ProbeReport`, but the
+ *  function is also handed reports built by an older module version after a host reload, a
+ *  report whose layer never attached, and hand-built objects from a harness.  A bare
+ *  `report.delivery.keys()` on one of those THREW, and because the throw sat inside
+ *  `flush()` → `onSummary`'s swallow-everything try/catch, the WHOLE `v2-surface` row
+ *  disappeared — a reader then saw no observation at all and concluded "we never looked".
+ *  So: every access below goes through these, and the function cannot throw on any input. */
+const namesOf = (v: unknown): readonly string[] | null => {
+  if (Array.isArray(v)) return v.filter((x): x is string => typeof x === "string")
+  if (v instanceof Set) return [...v].map((x) => String(x)).sort()
+  return null
+}
+const listOf = (v: unknown, sink: string[], key: string): string => {
+  const names = namesOf(v)
+  if (!names) {
+    sink.push(key)
+    return UNREAD
+  }
+  return names.join(" ")
+}
+const countOf = (v: unknown, sink: string[], key: string): number | string => {
+  if (typeof v === "number" && Number.isFinite(v)) return v
+  sink.push(key)
+  return UNREAD
+}
+
+/** Compact form for the trajectory — names are safe, values never are.  Input-tolerant BY
+ *  CONTRACT: `Partial<…> | null | undefined` is allowed, and the function returns a
+ *  complete field set for any of them (missing containers → `unobserved`, listed in
+ *  `probe_partial_fields`).  Callers may therefore treat a returned row as trustworthy
+ *  rather than as proof that nothing was observed. */
+export function probeSummary(report: Partial<V2ProbeReport> | null | undefined): Record<string, unknown> {
+  const src = (report ?? {}) as Partial<V2ProbeReport>
+  const absent: string[] = []
+  const toolNames = namesOf(src.toolNames)
+  if (!toolNames) absent.push("toolNames")
+  const names = toolNames ?? []
+  const delivery = src.delivery instanceof Map ? src.delivery : null
+  if (!delivery) absent.push("delivery")
+  const browserTools = names.filter((n) => n.toLowerCase().includes("browser"))
   return {
-    probe_agents: report.agentsSeen.join(" "),
-    probe_tool_count: report.toolNames.length,
-    probe_browser_tools: browserTools.join(" "),
+    probe_agents: listOf(src.agentsSeen, absent, "agentsSeen"),
+    probe_tool_count: toolNames ? toolNames.length : UNREAD,
+    probe_browser_tools: toolNames ? browserTools.join(" ") : UNREAD,
     // The computer-use state rides the SAME row: its three counters are computed
     // from `report.toolNames` plus what the removal pass observed, so there is one
-    // place to read and nothing extra to attach.
-    ...computerUseFields(report.toolNames),
-    probe_executed: report.executed.join(" "),
-    probe_executed_after: report.executedAfter.join(" "),
-    probe_actions: report.actions.join(" "),
-    probe_evaluations: report.evaluations,
-    probe_messages: report.messages,
-    probe_task_envelopes: report.taskEnvelopes,
-    probe_max_envelope_chars: report.maxEnvelopeChars,
-    probe_message_shapes: JSON.stringify(report.messageShapes).slice(0, 500),
-    probe_envelope_forms: [...report.envelopeForms].join(" "),
-    probe_url_resources: report.urlResources,
-    probe_hooks_missing: report.hooksMissing.join(" "),
-    probe_ctx_domains: report.ctxDomains.join(" "),
-    probe_lines: report.lines,
-    probe_target: report.probeTarget,
+    // place to read and nothing extra to attach.  An absent `toolNames` feeds it an
+    // EMPTY list (never a throw) and is named in `probe_partial_fields` below, so the
+    // resulting "nothing seen" is readable as a partial report rather than as a fact.
+    ...computerUseFields(names),
+    probe_executed: listOf(src.executed, absent, "executed"),
+    probe_executed_after: listOf(src.executedAfter, absent, "executedAfter"),
+    // The delivery fact the host itself reported (see DeliveryState): this is what
+    // replaces the old inferred 工具交付=… on the same row, and `unobserved` /
+    // `no-field` are the two answers that must never be read as "direct".  A MISSING map
+    // is fed as an empty one, which is exactly `unobserved` in this field's own vocabulary
+    // — and the absence is named in `probe_partial_fields`, so 「没地方读」 is not laundered
+    // into the empty-map reading.
+    // A MISSING map is not the empty map: `deliveryFields`'s `unobserved` is the empty-map
+    // reading (nothing reached either execute hook), while here we never had the container at
+    // all. Both words are `unobserved` in this field's own vocabulary, and the difference is
+    // carried by `probe_partial_fields`.
+    ...(delivery
+      ? deliveryFields(delivery)
+      : { delivery: UNREAD, delivery_direct: UNREAD, delivery_catalog: UNREAD, delivery_unknown: UNREAD, delivery_tools: UNREAD }),
+    // Nameless execute events are a number, never a `?` row inside `delivery_tools`.
+    delivery_nameless: countOf(src.namelessExecuted, absent, "namelessExecuted"),
+    // The same rule for the other two name tables: an unlabelled context event or permission
+    // evaluation is a COUNT, so `probe_agents` / `probe_actions` carry only names the host spoke.
+    // `?? 0` because a widened report is read by a caller whose throw is swallowed (v2.ts).
+    probe_nameless_agents: src.namelessAgents ?? 0,
+    probe_nameless_actions: src.namelessActions ?? 0,
+    probe_actions: listOf(src.actions, absent, "actions"),
+    probe_evaluations: countOf(src.evaluations, absent, "evaluations"),
+    probe_messages: countOf(src.messages, absent, "messages"),
+    probe_task_envelopes: countOf(src.taskEnvelopes, absent, "taskEnvelopes"),
+    probe_max_envelope_chars: countOf(src.maxEnvelopeChars, absent, "maxEnvelopeChars"),
+    // `JSON.stringify(undefined)` is `undefined`, not a string — the old bare call was one
+    // of the throw sites that deleted the row.
+    probe_message_shapes: Array.isArray(src.messageShapes) ? JSON.stringify(src.messageShapes).slice(0, 500) : (absent.push("messageShapes"), UNREAD),
+    probe_envelope_forms: listOf(src.envelopeForms, absent, "envelopeForms"),
+    // The tag vocabulary is where a host rename lands FIRST: `form` folds 2.4.4's
+    // `background-result` into `v2-subagent`, so a fourth spelling would stay invisible
+    // there while this list grows a new name.
+    probe_envelope_tags: listOf(src.envelopeTags, absent, "envelopeTags"),
+    probe_url_resources: countOf(src.urlResources, absent, "urlResources"),
+    probe_hooks_missing: listOf(src.hooksMissing, absent, "hooksMissing"),
+    probe_ctx_domains: listOf(src.ctxDomains, absent, "ctxDomains"),
+    probe_lines: countOf(src.lines, absent, "lines"),
+    probe_target: typeof src.probeTarget === "string" ? src.probeTarget : (absent.push("probeTarget"), UNREAD),
+    // Which containers were missing from the report we were handed.  A row built from a
+    // partial report must say so, or its `unobserved` fields look like measurements.
+    probe_partial_fields: absent.sort().join(" "),
   }
 }

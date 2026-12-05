@@ -174,8 +174,110 @@ assert.ok(
   "lead: a submitted goal is never reported as active — only the host's own status is proof",
 )
 assert.ok(
-  leadPrompt.includes("never for an ordinary") || leadPrompt.includes("Never for an ordinary"),
-  "lead: setting a goal is reserved for an explicit user ask (it costs extra host turns)",
+  leadPrompt.includes('tm_goal { action:"set"') &&
+    leadPrompt.includes("replace:true") &&
+    leadPrompt.includes("已提交") &&
+    leadPrompt.includes("Never `clear` one unless the user says so"),
+  "lead: Step 0 MIRRORS the goal into the host's own goal (set · replace:true only for a new contract · 已提交 never 已生效 · clear only on the user's words)",
+)
+assert.ok(
+  leadPrompt.includes("at most 3000 characters") && leadPrompt.includes("4000"),
+  "lead: the mirrored objective is bounded below the host's own cap",
+)
+/* FIX-P (2026-12-05): the mirror is an AUTHORIZED mirror with a source
+   criterion.  The WHEN is three separate branches, `active` replacement is
+   gated on a byte-identical objective recorded in the ledger this round,
+   `paused` / unknown statuses never replace, and "the user does not want a
+   goal" is a legitimate exit.  One assertion per branch — a combined regex
+   would pass with two of the three branches deleted.  The block counts
+   itself: a passing block nobody can size is indistinguishable from one that
+   never ran. */
+{
+  const flat = (s) => String(s).replace(/\s+/g, " ")
+  const goalSec = flat(
+    leadPrompt.slice(leadPrompt.indexOf("## Goal directive"), leadPrompt.indexOf("## Brainstorm")),
+  )
+  let GOAL_PINS = 0
+  const G = (cond, msg) => {
+    GOAL_PINS++
+    assert.ok(cond, msg)
+  }
+
+  /* 1. WHEN — gated / 0-1 / pure question are three independent branches */
+  G(
+    goalSec.includes(
+      "work that needs the approval gate (≥2 dispatches) → only AFTER the user approves the plan",
+    ),
+    "lead goal WHEN: a gated job (≥2 dispatches) mirrors only AFTER the plan is approved",
+  )
+  G(
+    goalSec.includes(
+      "a 0-1 dispatch job → at the end of Step 0, and after the align round when Step 0a runs",
+    ),
+    "lead goal WHEN: a 0-1 dispatch job mirrors at the end of Step 0, after align when Step 0a runs",
+  )
+  G(
+    goalSec.includes("a pure question → never"),
+    "lead goal WHEN: a pure question never mirrors — no acceptance criteria means nothing for the host reviewer to judge",
+  )
+
+  /* 2. SOURCE — replacement needs a goal WE mirrored, byte-identical to this
+     round's ledger record.  Deleting either half re-opens "replace the user's
+     own /goal because some active goal exists". */
+  G(
+    goalSec.includes(
+      "`active` → set with `replace:true` ONLY for a goal you mirrored yourself, and only when its `objective` is byte-identical to the mirror text recorded this round as a `tm_ledger` item",
+    ),
+    "lead goal SOURCE: replace:true only for our own mirror, byte-identical to the text this round recorded as a tm_ledger item",
+  )
+
+  /* 3. paused / unknown / not-ours — a third class that never replaces */
+  G(
+    goalSec.includes("`paused`, an unknown status, or an objective you did not mirror"),
+    "lead goal STATUS: paused / unknown / a not-ours objective is its own class, not replace:true",
+  )
+  G(
+    goalSec.includes(
+      "do NOT replace: report the status and objective in one sentence and ask the user to decide",
+    ),
+    "lead goal STATUS: that class reports + asks the user instead of replacing",
+  )
+
+  /* 4. the user may refuse a goal entirely */
+  G(
+    goalSec.includes("If the user says they do not want a goal, set none") &&
+      goalSec.includes("keep the text contract"),
+    "lead goal OPT-OUT: a user who does not want a goal gets none — the text contract stays",
+  )
+
+  /* 5. the next-turn recheck says still `null`, not a bare `null` that would
+     read as step 1's "null → set" */
+  G(
+    goalSec.includes("still `null` there, or a failed call, means fall back to the text contract"),
+    "lead goal RECHECK: still `null` on the next turn falls back to the text contract (distinct from step 1's null → set)",
+  )
+
+  /* 7. the same contract advancing is not a new contract */
+  G(
+    goalSec.includes("a round that only advances the same contract needs no set"),
+    "lead goal SAME CONTRACT: advancing the existing contract neither sets nor replaces",
+  )
+
+  console.log(
+    `   OK (${GOAL_PINS} goal-mirror assertions pinned — WHEN ×3 · source · status ×2 · opt-out · recheck · same-contract)`,
+  )
+}
+
+/* The lead carries its own copy of the nested-CLI red line (shared.ts's copy
+   is pinned per expert below).  These two clauses are lead-only: the invented
+   `run` / `--agent` command, and the boundary of the one sandbox exception. */
+assert.ok(
+  leadPrompt.includes("never invent a `run` / `--agent` command"),
+  "lead: the nested-CLI red line forbids an invented `run` / `--agent` command",
+)
+assert.ok(
+  leadPrompt.includes("never against the user's real config"),
+  "lead: the sandbox-boot exception is never against the user's real config",
 )
 assert.ok(leadPrompt.includes("BLACKBOARD WRITE FAILED"), "lead fallback rule")
 assert.equal(lead.mode, "primary", "team visible in Desktop switcher")
@@ -590,6 +692,10 @@ assert.ok(leadPrompt.includes("<session-key>"), "lead: session layer in board pa
          a settlement verdict plus the unverified-process caveat — not a licence for
          Chinese prose.  Same closed set as above: a new token still fails here. */
       "已结算", "未核验进程", "没有进程在跑", "没有运行中的子代理可停",
+      /* The mirror rule (user decision 2026-12-05): tm_goal's own reply word
+         states submitted-vs-active, and the rule must say it instead of
+         translating it.  Same closed set as above. */
+      "已提交",
     ]
     const strayByRole = []
     for (const [name, a] of Object.entries(cfg2.agent)) {
@@ -1054,6 +1160,13 @@ for (const expert of EXPERTS) {
     expert + ": web boundary rule names the tester's browser-only exception",
   )
   assert.ok(cfg2.agent[expert].prompt.includes("1. The user's OWN tools"), expert + ": priority ladder rung 1 (the user's own MCP/plugin tools come first)")
+  assert.ok(
+    cfg2.agent[expert].prompt.includes("## Never spawn a CLI to test something (red line)") &&
+      cfg2.agent[expert].prompt.includes("nope/nope") &&
+      cfg2.agent[expert].prompt.includes("OPENCODE_CONFIG_DIR") &&
+      cfg2.agent[expert].prompt.includes("TM_STORE_RECLAIM=off"),
+    expert + ": spawning a CLI to test something is a named red line, with the ONE sandbox-boot exception and its env redirects",
+  )
   assert.ok(cfg2.agent[expert].prompt.includes("2. TeamMode governed tools (tm_*)"), expert + ": priority ladder rung 2 (tm_* is the governed default, not the shadow)")
   assert.ok(cfg2.agent[expert].prompt.includes("3. Your own reasoning"), expert + ": priority ladder rung 3 (reasoning, never fabricate)")
   assert.ok(
@@ -1304,6 +1417,53 @@ console.log("\n8. board-write call shape (A5) + write-capable wording (A8)")
     "the detect-first rule is stated as an instruction, not a suggestion",
   )
   console.log("   OK (computer-use install contract: detect-first, ask once, boundaries, installer flags, decline marker, undo)")
+}
+
+/* 2.4.4's host-namespace roster is a TOOL-NAME list enforced at `execute.before`, and the AGENTS.md
+   red line says a permission triple for an action the host never evaluates CLAIMS A CAPABILITY THAT
+   DOES NOT EXIST (measured on 2.4.4: `automation_*` never reaches permission.evaluate; `opencode_*`
+   only for `opencode_list_mcp_events`). So the role definitions, the projected files and the
+   permission translator must all stay silent about those names, and the roster must live in exactly
+   one file — the same one-drift-per-copy rule that keeps `TM_TOOLS` and `V1_ONLY_TOOLS` single. */
+{
+  const read = (rel) => fs.readFileSync(new URL(`./${rel}`, import.meta.url), "utf8")
+  const { agents: ag } = await import("./dist/agents.js")
+  const v2p = await import("./dist/host/v2-permissions.js")
+  const gateSrc = read("src/host/v2-hostns-gate.ts")
+  const agentsSrc = read("src/agents.ts")
+  const permSrc = read("src/host/v2-permissions.ts")
+  const v2src = read("src/host/v2.ts")
+  assert.match(gateSrc, /export const HOST_NS_PREFIXES = \[/, "src/host/v2-hostns-gate.ts: the roster is defined once, in the layer that enforces it")
+  for (const [name, body] of [["src/agents.ts", agentsSrc], ["src/host/v2-permissions.ts", permSrc]]) {
+    assert.ok(
+      !/permission\[[`"'](?:automation|opencode)_/.test(body) && !/["'](automation|opencode)_[a-z_]+["']\s*:\s*["'](allow|ask|deny)/.test(body),
+      `${name}: no permission key names a host-namespace tool (an allow/deny for an action the host never evaluates is a fabricated capability)`,
+    )
+  }
+  for (const [role, a] of Object.entries(ag)) {
+    const ns = Object.keys(a.permission ?? {}).filter((k) => /^(automation|opencode)_/.test(k))
+    assert.deepEqual(ns, [], `${role}: the role definition carries no host-namespace permission key`)
+  }
+  // and the v2 action table declares no host-namespace action either — the translator can only
+  // write triples for names it knows, and a name the host never evaluates must not be on it.
+  const rawActions = v2p.V2_ACTION_NAMES
+  const actions = Array.isArray(rawActions)
+    ? rawActions.map(String)
+    : rawActions instanceof Set
+      ? [...rawActions].map(String)
+      : Object.entries(rawActions ?? {}).flatMap(([k, v]) => [String(k), String(v)])
+  assert.ok(actions.length > 5, `the action table is the real one (got ${actions.length} entries) — an empty list would pass the next line by accident`)
+  assert.ok(actions.some((a) => /^(shell|subagent|browser|edit)$/.test(a)), "…it names the actions the host does evaluate")
+  assert.deepEqual(actions.filter((n) => /^(automation|opencode)_/.test(n)), [], "no host-namespace tool family is declared as a v2 permission action (it would claim a capability the host never offers)")
+  // both 2.4.4 layers are actually wired, or the gate is a file nobody calls
+  assert.match(v2src, /applyV2HostNsGate\(/, "src/host/v2.ts: the namespace gate is attached at setup")
+  assert.match(v2src, /applyV2HttpObserve\(/, "src/host/v2.ts: the transport observer is attached at setup")
+  assert.match(v2src, /hostNsGateSummary\(/, "…and its summary rides the observation rows (a zero must say which zero it is)")
+  // the ADR's red line, stated at the source layer: observation only, never an answer
+  const httpSrc = read("src/host/v2-http-observe.ts")
+  assert.ok(!/\b(event|evt|payload)\.response\s*=[^=]/.test(httpSrc), "src/host/v2-http-observe.ts assigns nothing to event.response")
+  assert.match(httpSrc, /event\.response !== undefined/, "…while it does READ the presence, which is the baseline evidence a takeover ADR would need")
+  console.log("   OK (host-namespace roster lives in one file; no permission key or projected triple claims an action the host never evaluates; both 2.4.4 layers wired; the transport layer assigns nothing to event.response)")
 }
 
 console.log("\nALL BLACKBOARD TESTS PASSED ✅")

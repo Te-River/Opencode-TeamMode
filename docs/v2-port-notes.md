@@ -769,3 +769,67 @@ channel.
 `previewMaxTokens` 的默认值在 2026-11-19 从 80 提到 120（单一真源 `src/tm/config-layers.ts`）。
 本文件更早处出现的 `≤80-token` 字样（如 :178 那次"表格被压成预览"的事故记录）是**当时的实测**，
 不回写；当前默认以上述注册表为准。
+
+## 2026-12-05 · host 2.4.4：完成信封改名、命名空间工具的两个 seam、`ctx.agent.default` 与 AgentDraft
+
+**完成信封改名，且旧 matcher 的失败是静默的 `[L]`.** 2.4.4 父会话里收到的注入标签逐字为
+`<background-result kind="subagent" sessionID="ses_…" state="completed" description="…">`。
+历史扫描（`src/host/v2-subagent.ts`）与正文解析（`src/task-offload.ts`）当时各自只认 `task` /
+`subagent`，于是 `completion_envelopes:0` / `completion_settled:0` / `native_envelopes:0` 落在一个
+已经结束的子会话旁边——一个读起来像"没派发/没有大结果"的零。现在三种写法（`task` / `subagent` /
+`background-result`）**必须同时被结算与取正文两路接受**，标签名单唯一真源是
+`HOST_COMPLETION_TAGS`，两路共用 `partInjectionReading` 一个门；会话 id 文法唯一真源是
+`SESSION_ID_SRC`，本轮放宽到允许内部下划线——旧的窄类把 `ses_child_9` 截成 `ses_child`，
+会生成一条幻影子会话行。结算语义同理收成 `historyStateOf` 一处：`completed|succeeded|done` 才算
+结算，`state="interrupted"` 与未识别状态归 `error`（2.4.4 上 `interrupted` 曾被读成已结算）。
+part 标记三态由 `injectionMarkOf` 判定：`host|typed|unknown`，`typed`（`synthetic:false`）不结算
+也不取正文，`unknown` 仍按位置判据接受。`quoted` / `malformed` / `typed_refused` / `unmatched_tag`
+四格各自计数——"我们拒绝了"和"宿主没注入"不是同一个下一步。ACK 没有第二道 synthetic 门：
+裁决先验是 `claimNamedChild` 的 `session.get → parentID === caller`（本轮实测
+`session_get_shape="sessionID"`、`resolved=1`）；残留风险如实保留——一个**真实已结算**子会话的
+ACK 被人粘贴进历史，仍会把它复活成 `running` 候选。
+
+**命名空间工具：`browser` 是唯一有具名 action 的，`automation_*` 根本不进 `permission.evaluate` `[L]`.**
+同一轮（`r-20261205-004056-a85e5a`）的 `v2-surface` 行：
+permission.evaluate 的 action 集合是 `browser edit external_directory glob grep read shell
+subagent opencode_list_mcp_events`（外加本轮其它 action），`execute.before` 的实际工具名是
+`automation_list opencode_list_mcp_events opencode_worktree_list browser_tabs_* tm_* …`。三个事实：
+① `automation_*` 从未出现在 evaluate，而 `browser` 出现了——所以 `browser` 保留具名 action，
+`automation` 不写三元组（给宿主从不 evaluate 的 action 写 allow/deny 是声称不存在的治理）；
+② `opencode_*` 在**同一个宿主构建里不一致**：`opencode_list_mcp_events` 被 evaluate，
+兄弟 `opencode_worktree_list` 没有——靠 action 名治理不了；③ `browse_*`（MCP 工具）是逐工具 evaluate 的，
+而宿主内建的 45 个 `browser_*` 工具共用 `browser` 一个 action（`execute.before` 里见到的是
+`browser_tabs_*` 等工具名）——所以治理按工具名，不按 action；`generate_image` / `generate_video` /
+`opencode_session_move` 两个 seam 都没出现（该轮没调用）——未观测的名字**不凭记忆写规则**。结论：门禁只能落在
+`execute.before`，按工具名的动词形状 + 角色判定（读放行、写仅领队、未识别形状放行并计数
+`hostns_unshaped`）；`generate_*` 暂不设规则，等下一个有直接证据的宿主。
+
+**`ctx.agent.default` 与 AgentDraft——"存在且不抛"不等于"生效" `[L]`.** 2.4.4 运行时
+`ctx.agent` 的 own props 恰为 `get, list, reload, transform`，`typeof ctx.agent.default ===
+"undefined"`（2.1.4 的旧结论对运行时仍然成立）。`default(id)` 住在 `ctx.agent.transform` 回调收到的
+**AgentDraft** 上（own props `default, get, list, remove, update`），本轮实测它存在且调用不抛。
+但三条零 token 的症状层读取都取不到"它真的改了默认角色"的证据：二进制里 `default_agent` 是配置键，
+`agent.default` 落在 108 MB 运行时区，都不构成 arrival 证据——所以文档写成两句（运行时没有 /
+AgentDraft 上有但生效未证实），代码继续不调用它，默认角色仍由安装器最后写 `default_agent`。
+
+**ctx 形状 `[L]`.** 2.4.4 顶层 26 个域；`experimental` = `artifact, automation, generate, push,
+terminal`（`experimental.automation` = `create/list/delete`，2.4.1 起 Effect/Promise 插件可用）。
+`session.children` **不存在**；`session.get` 的会话记录**没有 `agent` 字段**——因此
+`applyV2NonLeadBackgroundDeny` 的角色回退只能靠事件/已学角色，一个叫不出角色的调用计
+`noAgentSkipped` 并原样放行，`scope_unknown` 会真实出现，而不是 bug。
+
+**二进制扫描 `[B]`.** `default_agent` 在宿主二进制里 5 处命中（配置键）；`agent.default` 命中落在
+108 MB 运行时区；`AgentDraft` **0 命中**——这是类型名在打包时被擦除，**不构成"宿主没有这个类型"的
+证据**，只能证明"别拿类型名当扫描依据"。
+
+**两个观测面的边界 `[L]`.** `delivery` 是 `direct|catalog|unknown` 三态，缺失 `codemode` 字段记
+`unknown`，绝不渲染成 `direct`；`probe_envelope_tags` 记录探针实际见到的标签名。
+`session.hook("http.request")`（2.4.4）本轮只做观测（ADR 候选 2）：只记名字/计数/布尔，全仓
+**不写 `event.response`**——回答或改写模型 HTTP 会踩前缀缓存、Team 隔离与重试归属三条已定原则。
+
+**症状层需要重装 + restart，role 文件重生成不承载代码 `[L]`.** 2.4.4 上
+`opencode-cli run --standalone --model nope/nope` 仍不落会话（本轮实测：沙箱 store 与真实 store
+没有同名会话），可继续作零 token 取证。但门禁/观测代码住在 `dist/` 的已安装副本里：
+`node scripts/gen-v2-config.mjs` 只在 prompt 或权限三元组变更时需要；让代码生效必须更新安装副本
+（`scripts/install.ps1`）并 `opencode service restart`。把 `agents/*.md` 重生成当"部署"是错的，
+把 `dist/` 重建当"到达"也是错的——arrival 的判据仍是宿主自己的 log 行或新 `v2-boot` 轨迹行。

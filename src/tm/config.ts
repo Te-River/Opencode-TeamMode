@@ -162,6 +162,8 @@ export interface TmConfig {
   dynamicTail: "on" | "off"
   /** 易变上下文写成宿主的 keyed session instructions（2.2.0+）；宿主没有该缝时人格把它降级成 fallback-system。 */
   sessionInstructions: "on" | "off"
+  /** 宿主内建命名空间工具（automation_* / opencode_*）角色门禁；`off` = 不注册该门禁。 */
+  hostNamespaceGate: "on" | "off"
 }
 
 /** The registry's defaults, keyed by canonical key.  Derived from

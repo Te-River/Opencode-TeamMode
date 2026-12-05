@@ -342,6 +342,79 @@ if (-not $OpenCodeVersion) {
     }
 }
 
+# ── does this host need OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS? ─────────
+# Host 2.3.0 made background sub-agents the default ("Subagents now return
+# immediately, continue in the background, and report back whenever they become
+# idle"). 1.18.x and 2.1/2.2 only background a `task` when this environment flag
+# was set before the host process started, so it is set exactly for those
+# versions. An unreadable version keeps the old behaviour (set it): a flag an
+# old host ignores is cheaper than a background dispatch that silently blocks.
+$OpenCodeMinor = -1
+if ("$OpenCodeVersion" -match '^(\d+)\.(\d+)') {
+    $OpenCodeMajor = [int]$Matches[1]
+    $OpenCodeMinor = [int]$Matches[2]
+}
+$bgHostDefault = ($OpenCodeMajor -gt 2) -or ($OpenCodeMajor -eq 2 -and $OpenCodeMinor -ge 3)
+
+# The host's VISIBLE sub-agent needs the flag on an old host and nothing on a
+# new one. Why: `task { background: true }` is the only sub-agent OpenCode can
+# show you — its card links to the live child session, it does not block the
+# lead, and the host wakes the parent with the result. TeamMode keeps that
+# result inside the token budget (TM_TASK_OFFLOAD). The flag is read from the
+# HOST process environment at startup, so a plugin cannot set it for itself —
+# it has to exist before OpenCode launches. The installer only writes it when
+# the host is older than 2.3.0; a newer host backgrounds every dispatch by
+# default and the flag does nothing there.
+#   skip it:   .\install.ps1 -NoBackgroundSubagents   (or set
+#              TEAMMODE_SKIP_BACKGROUND_SUBAGENTS=1 for a piped install)
+#   undo it:   REG delete HKCU\Environment /v OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS /f
+#              (printed only when a flag was actually set)
+function Set-BackgroundFlag {
+    $bgFlag = "OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS"
+    $bgSkip = [bool]$NoBackgroundSubagents -or @("1", "true", "yes", "on") -contains ("$env:TEAMMODE_SKIP_BACKGROUND_SUBAGENTS").ToLower()
+    $cur = [Environment]::GetEnvironmentVariable($bgFlag, "User")
+    $curSet = @("1", "true", "yes", "on") -contains ("$cur").ToLower()
+    $bgReason = if ($OpenCodeVersion) {
+        "OpenCode $OpenCodeVersion is older than 2.3.0"
+    } else {
+        "the host version could not be detected (assuming a host older than 2.3.0)"
+    }
+    if ($bgHostDefault) {
+        if ($bgSkip) {
+            Write-Host "-  Left $bgFlag alone (opt-out) — and this host does not need it: OpenCode $OpenCodeVersion backgrounds sub-agents by default (2.3.0+); the opt-out only skips setting an unneeded flag here." -ForegroundColor Yellow
+        } else {
+            Write-Host "✔  OpenCode $OpenCodeVersion backgrounds sub-agents by default (2.3.0+) — NOT setting $bgFlag." -ForegroundColor Green
+        }
+        if ($curSet) {
+            Write-Host "   It is still set for your user from an earlier install; this host ignores it." -ForegroundColor DarkGray
+            Write-Host "   To clean it up: REG delete HKCU\Environment /v $bgFlag /f" -ForegroundColor DarkGray
+        }
+        return
+    }
+    if ($bgSkip) {
+        Write-Host "-  Left $bgFlag alone (opt-out): $bgReason, so the flag is still required for background sub-agents; without it the host's task tool blocks the lead." -ForegroundColor Yellow
+        return
+    }
+    if ($curSet) {
+        Write-Host "✔  $bgFlag already set for your user (still required: $bgReason)" -ForegroundColor Green
+        return
+    }
+    Write-Host "↻  Setting $bgFlag=true for this user — $bgReason, so the flag is still required for the visible background sub-agent ..." -ForegroundColor Yellow
+    $null = & cmd.exe /c setx $bgFlag true 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "!  setx failed (exit $LASTEXITCODE) — set it yourself, or launch OpenCode from a shell that exports it:" -ForegroundColor Yellow
+        Write-Host "   `$env:$bgFlag='true'; & `"$env:LOCALAPPDATA\Programs\@opencode-aidesktop\OpenCode.exe`"" -ForegroundColor Yellow
+    } else {
+        $after = [Environment]::GetEnvironmentVariable($bgFlag, "User")
+        if ($after -eq "true") {
+            Write-Host "✔  $bgFlag=true written to HKCU\Environment (takes effect on the next full restart of OpenCode)" -ForegroundColor Green
+            Write-Host "   To undo: REG delete HKCU\Environment /v $bgFlag /f" -ForegroundColor DarkGray
+        } else {
+            Write-Host "!  setx reported success but the value did not read back — set it manually (System > Advanced > Environment Variables)" -ForegroundColor Yellow
+        }
+    }
+}
+
 # ── the OpenCode 2.x install path ──────────────────────────────────────────
 # Why a separate branch (AGENTS.md, "The installer's v2 job is three things"):
 #   * a 2.x plugin CANNOT create an agent, so the six roles and six /team-*
@@ -356,7 +429,9 @@ if (-not $OpenCodeVersion) {
 #     — a default naming a missing agent makes the host fall back to `build`
 #     silently, with nothing on screen explaining why Team stopped. The value is
 #     read back off the file afterwards, because a write is not an arrival;
-#   * OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS is NOT set (v1-only hack).
+#   * OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS is set only when the host is
+#     older than 2.3.0 (see Set-BackgroundFlag); a 2.3.0+ host backgrounds
+#     every dispatch by default and the flag does nothing there.
 #
 # A major of 2 or MORE takes this branch (the one assumption here): everything
 # it needs — `plugin add`, and a config dir the host reads agents/ and
@@ -883,22 +958,24 @@ function Install-V2 {
     # shared with install.sh. Deleting a temp copy of it used to be the point of a finally
     # block; deleting the shipped helper would not be.
 
-    # ── 6. the 2.x checklist ────────────────────────────────────────────────
+    # ── 6. the host's background sub-agent flag ─────────────────────────────
+    # Version-conditional, exactly as on the 1.18.x path: a 2.3.0+ host needs
+    # nothing, 2.1/2.2 still require the flag before the host starts.
+    Set-BackgroundFlag
+
+    # ── 7. the 2.x checklist ────────────────────────────────────────────────
     $cmdCount = @(Get-ChildItem (Join-Path $cfgDir "commands") -Filter "team-*.md" -ErrorAction SilentlyContinue).Count
-    $staleFlag = [Environment]::GetEnvironmentVariable($bgFlag, "User")
     Write-Host ""
     Write-Host "── 2.x checklist ─────────────────────────────────────────────────────────────" -ForegroundColor Cyan
     Write-Host "   roles    : 7/7 files under $(Join-Path $cfgDir 'agents')" -ForegroundColor DarkGray
     Write-Host "   commands : $cmdCount/6 found under $(Join-Path $cfgDir 'commands\team-*.md') (a hand-" -ForegroundColor DarkGray
     Write-Host "              written file the generator refused to overwrite shows short here)" -ForegroundColor DarkGray
     Write-Host "   default  : default_agent = Team, read back from $cfgFile" -ForegroundColor DarkGray
-    Write-Host "   env vars : NONE needed. $bgFlag is a 1.18.x workaround; on 2.x" -ForegroundColor DarkGray
-    Write-Host "              sub-agents are background natively and the plugin forces" -ForegroundColor DarkGray
-    Write-Host "              background:true on every dispatch, so setting it changes nothing" -ForegroundColor DarkGray
-    Write-Host "              here and only makes the picture harder to read." -ForegroundColor DarkGray
-    if (@("1", "true", "yes", "on") -contains ("$staleFlag").ToLower()) {
-        Write-Host "              It IS set for your user — undo it when convenient:" -ForegroundColor Yellow
-        Write-Host "              REG delete HKCU\Environment /v $bgFlag /f" -ForegroundColor Yellow
+    if ($bgHostDefault) {
+        Write-Host "   env vars : NONE needed — host 2.3.0+ backgrounds sub-agents by default." -ForegroundColor DarkGray
+    } else {
+        Write-Host "   env vars : $bgFlag is required for a host older than 2.3.0;" -ForegroundColor DarkGray
+        Write-Host "              this installer handled it above (or the opt-out skipped it)." -ForegroundColor DarkGray
     }
     Write-Host ""
     Write-Host "✔  Done! Restart OpenCode to activate (or run: opencode service restart)." -ForegroundColor Green
@@ -1098,42 +1175,12 @@ if (Test-Path $nmCopy) {
     }
 }
 
-# ── the host's VISIBLE sub-agent: OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS ─
-# Why this is here: `task { background: true }` is the only sub-agent OpenCode
-# can show you — its card links to the live child session, it does not block the
-# lead, and the host wakes the parent with the result. TeamMode keeps that
-# result inside the token budget (TM_TASK_OFFLOAD). The flag is read from the
-# HOST process environment at startup, so a plugin cannot set it for itself —
-# it has to exist before OpenCode launches. It is an experimental OpenCode
-# switch, and this writes a user-level environment variable, so it is said out
-# loud here and it is reversible:
-#   skip it:   .\install.ps1 -NoBackgroundSubagents   (or set
-#              TEAMMODE_SKIP_BACKGROUND_SUBAGENTS=1 for a piped install)
-#   undo it:   REG delete HKCU\Environment /v OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS /f
-$BG_FLAG = "OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS"
-$bgSkip = [bool]$NoBackgroundSubagents -or @("1","true","yes","on") -contains ("$env:TEAMMODE_SKIP_BACKGROUND_SUBAGENTS").ToLower()
-if ($bgSkip) {
-    Write-Host "-  Left $BG_FLAG alone (opt-out): the host's task tool will block the lead, and its sub-agent cards stay non-background. Re-run without -NoBackgroundSubagents to enable." -ForegroundColor Yellow
-} else {
-    $cur = [Environment]::GetEnvironmentVariable($BG_FLAG, "User")
-    if (@("1","true","yes","on") -contains ("$cur").ToLower()) {
-        Write-Host "✔  $BG_FLAG already set for your user" -ForegroundColor Green
-    } else {
-        Write-Host "↻  Setting $BG_FLAG=true for this user (enables the visible background sub-agent) ..." -ForegroundColor Yellow
-        $null = & cmd.exe /c setx $BG_FLAG true 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "!  setx failed (exit $LASTEXITCODE) — set it yourself, or launch OpenCode from a shell that exports it:" -ForegroundColor Yellow
-            Write-Host "   `$env:$BG_FLAG='true'; & `"$env:LOCALAPPDATA\Programs\@opencode-aidesktop\OpenCode.exe`"" -ForegroundColor Yellow
-        } else {
-            $after = [Environment]::GetEnvironmentVariable($BG_FLAG, "User")
-            if ($after -eq "true") {
-                Write-Host "✔  $BG_FLAG=true written to HKCU\Environment (takes effect on the next full restart of OpenCode)" -ForegroundColor Green
-            } else {
-                Write-Host "!  setx reported success but the value did not read back — set it manually (System > Advanced > Environment Variables)" -ForegroundColor Yellow
-            }
-        }
-    }
-}
+# ── the host's VISIBLE sub-agent flag (1.18.x path) ─────────────────────────
+# Same function the 2.x path calls: it decides from the detected version
+# whether the flag is still required (host < 2.3.0) or does nothing (2.3.0+
+# backgrounds every dispatch by default), and prints the undo only when it
+# actually wrote the value.
+Set-BackgroundFlag
 
 # ── done ────────────────────────────────────────────────────────────────────
 Write-Host ""
