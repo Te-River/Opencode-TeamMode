@@ -5,6 +5,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning is semver (the 1.4.x train shipped under working labels; the
 registry saw 1.5.0 as the install-script fix release).
 
+## [1.11.0] - 2026-12-05
+
+### Added
+
+- **会话内 CLI 禁门（永久门，用户要求）**：新增 `src/host/v2-shell-cli-guard.ts`，注册 `ctx.shell.hook("create.before")`，对 ours 会话拒绝 `opencode` / `opencode-cli` / `claude` / `codex` / `gemini` 为首 token 的调用（含 `cmd /c` 与 `&&`/`;`/`|` 的后续分段）；**放行**两类——`opencode plugin add|list|check|update|remove`（管理命令，不建会话）与文档化零 token 沙箱 boot（`--standalone` + `--model nope/nope`）。新配置键 `nestedCliGuard`（默认 `on`，非红线，注册表 61 键）；12 个 `cli_guard_*` 计数进 surface/shutdown，`tm_stats` 新增「会话内 CLI 拦截」小节，四态文案互不相同（无输入 / 拦了 0 次 / 没地方拦 / 用户关闭）。
+- **`agents_merged_conflicts`**：权限三元组合并时若同一 action 出现不同 effect，按 `deny > ask > allow` 取更严，并在启动行上报冲突（出厂矩阵为空）。
+- **提示词：CLI 管理命令放行 + 更新口径**：lead 与六专家共享红线里显式允许 `opencode plugin …` 与用户要求的 `opencode service restart`；写入"代码走 `plugin update` / `@latest` 自动升级、prompt/三元组走 `gen-v2-config`、未监视本地依赖才需 restart"的三段口径。
+
+### Fixed
+
+- **权限 action 名（2.4.5 实测）**：`write` 工具在 `permission.evaluate` 上报的是 `edit`（真实会话 `guard_actions … edit=18`，无 `write`；官方 action 表亦无 `write`/`patch`）⇒ 映射改为 `write→edit`、`apply_patch→edit`；`apply_patch` 从 `NEVER_ALLOWED` 移除（它原本全角色 deny，只改映射会把 `edit` 收紧成 deny）。行为等价：各角色 edit 与 write 本来同效，消失的只是宿主从不评估的死规则。
+- **提示词（气泡渲染）**：`## Presentation` 曾教人用普通围栏代码交付，而宿主气泡只渲染 GFM 表格、普通围栏按原文显示（mermaid 为例外）；改为"表格渲染 / 短片段 inline code / 长输出给看板或文件路径"。
+- **文档（2.4.5 复核）**：`AGENTS.md` 10 处 + `docs/v2-port-notes.md` 新增 `2026-12-05` 节（59 条断言分级、8 条过期、15 条待探针配方）+ `docs/research/plugin-loader-contract.md` 注记 + `agent-data-exchange.md:112` 作废注记。要点：插件**可以**在 `setup` 注册 agent/command（`editor.update` 是 upsert，2.4.5 实测创建→`ctx.agent.get` 读回）、`.opencode/plugins/` 自动发现在 2.4.5 生效（2.0.16 的否定结论作废）、`ctx.permission.assert` 存在（弹窗行为待真实回合）、`ctx.session` 有 20+ 方法且**无 `children`**。
+
+### Changed
+
+- 提示词词数（本仓 `estimateTokens` 口径）：Team **8,682** · 六专家合计 29,474 · **总计 38,156**（自设上限 8,700 / 38,500）。
+
 ## [1.10.0] - 2026-12-05
 
 ### Fixed
