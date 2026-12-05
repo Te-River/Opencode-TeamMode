@@ -5,11 +5,31 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning is semver (the 1.4.x train shipped under working labels; the
 registry saw 1.5.0 as the install-script fix release).
 
-## [Unreleased]
+## [1.10.0] - 2026-12-05
+
+### Fixed
+
+- **完成信封改名使 `tm_join` 永远报"运行中"（宿主 2.4.4 现场缺陷）。** 2.4.4 注入的标签变成 `<background-result kind="subagent" sessionID="ses_…" state="completed" description="…">`，而历史扫描与正文解析各自只认 `task` / `subagent`，于是 `completion_envelopes:0` / `completion_settled:0` 落在一个已经结束的子会话旁边。三写法现在同时被**结算**与**取正文**两路接受，标签名单唯一真源 `HOST_COMPLETION_TAGS`（`src/task-offload.ts`），两路共用同一个 `partInjectionReading` 门；结算词表唯一真源 `historyStateOf`——`state="interrupted"` 与任何未识别状态都归 `error`，不再被读成已结算。
+- **引文 / 人手粘贴 / 未识别标签不再误结算，且各自计数。** `injectionMarkOf` 三态 `host|typed|unknown`：`synthetic:false` 的 part 既不结算也不取正文，缺标记的 part 仍按位置判据接受；`quoted` / `malformed` / `typed_refused` / `unmatched_tag` 四格把"我们拒绝了"从"宿主没注入"里拆出来——认不出 ≠ 没交付。
+- **`SESSION_ID_SRC` 截断修复。** 会话 id 文法放宽到允许内部下划线，`ses_child_9` 不再被截成 `ses_child` 并生成幻影子会话行；settle 与取正文走同一条文法。
+
+### Added
+
+- **宿主内建命名空间门禁 `src/host/v2-hostns-gate.ts` + 新配置键 `hostNamespaceGate`（默认 `on`，非红线；注册表 60 键）。** 2.4.4 实测 `automation_*` 从不进 `permission.evaluate`、`opencode_*` 的 evaluate 不一致，故门禁落在能看见两个命名空间的 `execute.before`：读动词七角色放行、写动词仅领队、未识别形状 `unshaped` 放行并计数；`generate_*` 两个 seam 均未观测，**不写规则**。计数 `hostns_seen/read/lead/refused/after_denied/after_unrefused/foreign_skipped/unknown_skipped/no_agent_skipped/threw` 上 surface + shutdown 两行。
+- **`session.hook("http.request")` 只观测层 `src/host/v2-http-observe.ts`（ADR 候选 2）。** 只记名字 / 计数 / 布尔（`fired` / `eventKeys` / `hasSessionField` / `responseInitiallySet` / `shapeMismatch` / scope 三桶 / `threw`），全仓不写 `event.response`——回答或改写模型 HTTP 会踩前缀缓存、Team 隔离和重试归属三条原则。
+- **交付三态与信封四格进入观测。** `delivery` = `direct|catalog|unknown`（缺失绝不渲染成 `direct`）、`probe_envelope_tags` 记录探针实际见到的标签，完成四格与 `hostns_*` 一并上 `v2-surface` / `v2-shutdown`。
+- **禁止在会话内调 CLI 做临时测试（用户要求）。** 不 spawn 宿主 CLI / agent runner、不建嵌套会话、不把用户项目当试验场——嵌套会话会污染用户的会话列表与项目管理；唯一例外是文档化的零 token 沙箱 boot（`opencode-cli run --standalone --model nope/nope` + `HOME`/`USERPROFILE`/`TMP`/`TEMP`/`OPENCODE_CONFIG_DIR` 全重定向 + `TM_STORE_RECLAIM=off`），仅限验证宿主/插件本身，且必须在回复中声明。
 
 ### Changed
 
 - **`previewMaxTokens` 默认 80 → 120（预览变宽，代价是每次卸载多付固定开销）。** 用户在 2.3.2 主机上核完 `read` 的治理链路后决定放宽预览：硬上限落在单一真源 `src/tm/config-layers.ts` 注册表（`preview.ts` 的 `?? 120` 兜底同步对齐，避免两条默认值漂移），提示词 / 工具描述 / 两份 README / 安装指南 / AGENTS.md 同步改写。`src/tm/stats.ts` 的 `PREVIEW_FALLBACK_TOKENS` 仍为 80：那是老轨迹事件（未记录 `preview_tokens`）按当时上限记账的估算兜底，跟本旋钮无关。
+- **后台子代理旗标不再是前提（宿主 2.3.0 起）。** changelog 原文 "Subagents now return immediately, continue in the background…"；安装器现按宿主版本条件化——`<2.3.0`（含探测失败）仍设置 `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS`，`≥2.3.0` 不设、只打印清理命令，1.18.x 路径照旧设；prompt / 安装器文案不再把它说成"开关"。
+- **Step 0 的 Goal 镜像到宿主原生目标，且只在授权之后。** ≥2 派发：用户批准计划后才 `tm_goal {action:"set"}`；0-1 派发：Step 0 末尾（有 Step 0a 时在 align 之后）；纯问答不设。`active` 时仅当 `objective` 与本轮写入 `tm_ledger` 的镜像文本逐字一致才 `replace:true`；`paused` / 未知状态 / 非自己镜像（用户的 `/goal`）不替换，报告并请示；绝不擅自 `clear`；`set` 是 fire-and-forget，只报已提交，下一轮 `status:"active"` 才算生效。
+- **提示词瘦身：48,224 → 37,967 tok（−21.3%，本仓 `estimateTokens` 口径，2026-12-05）。** Team 8,695 · researcher 5,425 · tester 4,904 · reviewer 4,999 · implementer 4,836 · computerUser 4,579 · architect 4,529；lead 距自设 8,700 上限仅 5 tok，后续加句必须同文件压缩。
+
+### Docs
+
+- **2.4.4 文档校正。** AGENTS.md：两行不存在的文件路径改为 `src/host/v2-guard.ts` 的实际行号（`isBackgroundTruthy` `:255-266`，shell 超时钳位 `:885-980`，接线 `src/host/v2.ts:522-529`）并补 v2.3.1 "超时转后台 + 前台 `timeout:0` 等于 120 秒"的语义；`ctx.agent.default` 拆成"运行时没有 / AgentDraft 上存在但生效未证实"两句，并把 2.1.4 旧结论改成历史的一环；补 ctx 形状（26 域、`experimental` 五子域、无 `session.children`、session 记录无 `agent` 字段）、完成信封三写法、ACK 以 `parentID===caller` 为先验的裁决与残留风险、生效边界（安装副本 + `opencode service restart`；`agents/*.md` 只承载 prompt 与权限三元组）。README 双语补 `hostNamespaceGate`、`defaultAgent` 的准确说法、2.4.x 支持与 60 键计数；`docs/v2-port-notes.md` 追加 2026-12-05 的 2.4.4 实测节。
 
 ## [1.9.10] - 2026-11-12
 
