@@ -32,12 +32,14 @@ opencode --version        # 2.x → this page ;  1.18.x → installation.md, whi
 
 ## Part A — English
 
-### One command, or the steps below
+### The official CLI (main path), or the installer
 
-`scripts/install.sh` / `scripts\install.ps1` now detect the host major version and run
-all three steps of this page on 2.x (plugin entry → generate roles and commands →
-`default_agent` last, with a read-back from disk). Two things are said rather than
-implied:
+The host's own CLI is the main path: four commands, and it is the flow the host itself
+documents (Step 1 has the copyable block). `scripts/install.sh` / `scripts\install.ps1`
+are the **automation / repair path** — they detect the host major version and run the same
+three steps end to end on 2.x (plugin entry → generate roles and commands → `default_agent`
+last, with a read-back from disk), which is what you want for a migration or a config that
+was hand-edited. Two things about them are said rather than implied:
 
 - the version probe also asks the **desktop app** (`resources/opencode-cli.version`,
   then the bundled `opencode-cli.exe --version`), because the desktop install does not
@@ -50,8 +52,8 @@ implied:
   and fixed two defects: `ours()` did not recognise a working-tree path spelling (so the next run
   would have added a SECOND entry, the double load this function exists to prevent), and
   PowerShell's `Copy-Item <src>\* <dst>` threw mid-copy when the destination did not exist yet,
-  leaving a half-copied package. The manual steps below are still the documented fallback: if the
-  installer's v2 branch misbehaves on YOUR host, follow them and report which step said what.
+  leaving a half-copied package. The manual steps below are the reference: if the installer
+  misbehaves on YOUR host, follow them and report which step said what.
 
 ### What is different on 2.x (read this before the steps)
 
@@ -79,23 +81,22 @@ self-built `tm_browser`, which `1.7.0` removed in favour of the host's own `brow
 
 ### Step 1 — Install the plugin
 
-Two supported paths, one destination — both continue at Step 2 and end at the same Step 4
-checks:
+The host's own CLI is the main path; the installer is the same three steps automated (see
+above). Both continue at Step 2 and end at the same Step 4 checks.
 
-| | A · the one-command installer | B · the host's own CLI |
-|---|---|---|
-| Run | `scripts/install.ps1` (Windows) / `scripts/install.sh` (POSIX), section above | `opencode plugin add` |
-| It does | writes the entry → runs the generator → writes `default_agent` last, read back from disk | writes the entry; Steps 2–3 stay yours |
-| Upgrade | re-run it (the only path that carries migrations) | `opencode plugin update` + the generator when a release changed a prompt or a triple |
-
-**Path B, in order — the last line only after Step 3:**
+**In order — the last line only after Step 3:**
 
 ```bash
-opencode plugin add @te-river/opencode-team-mode@latest
-node ~/.config/opencode/node_modules/@te-river/opencode-team-mode/scripts/gen-v2-config.mjs
+opencode plugin add "@te-river/opencode-team-mode@latest"
+node <pkg>/scripts/gen-v2-config.mjs        # 7 roles + 6 commands into ~/.config/opencode
 # Step 3: write "default_agent": "Team" — LAST, once the role files exist
 opencode service restart
 ```
+
+`<pkg>` is the installed copy: `~/.config/opencode/node_modules/@te-river/opencode-team-mode`
+on POSIX, `%USERPROFILE%\.config\opencode\node_modules\…` on Windows (Step 2 repeats the
+exact path). The installer (`scripts/install.ps1` / `install.sh`) runs the same sequence and
+reads `default_agent` back from disk.
 
 `plugin add` accepts a registry name/version/range or a Git specifier — **not** a tarball, not
 an npm alias, and not a local path ("Plugin target must be an npm registry package or Git
@@ -266,6 +267,17 @@ the `--model nope/nope` boot probe — and do not open a session to verify: ever
 leaves an empty session in the user's desktop list. The plugin writes its boot evidence
 at `setup()`, before any session exists; read that evidence directly.
 
+Short version — one verdict, not the command echo:
+
+```bash
+opencode plugin check "@te-river/opencode-team-mode@latest"   # what the config resolves to
+opencode plugin list --builtin                                # what is installed
+```
+
+The verdict is the second line plus the newest timestamp directory under
+`~/.cache/opencode/npm/@te-river/opencode-team-mode@latest/`; plain `opencode plugin list`
+may keep printing an old version. The checks below spell the same judgement out.
+
 Five checks, in this order — the first three answer **different** version questions and
 they disagree on purpose (measured 2026-12-05 on host 2.4.5):
 
@@ -425,45 +437,53 @@ sentence asking the model to be careful.
 ### Updating / 更新
 
 The entry this page installs is `"@te-river/opencode-team-mode@latest"`, and that spelling
-decides how an upgrade reaches you:
+decides how an upgrade reaches you: the host checks a spec that declares what it follows
+(`@latest`, a `^1.2.0` / `~1.2.0` / `1.x` / `>=… <…` range, `github:acme/plugin#main`, a Git
+`semver:` range) **at startup and every 24 h**, installs a newer version and hot-reloads it;
+a version that fails to load leaves the old one running and installed.
 
-- **The code follows `@latest` by itself.** A spec that declares what it follows (`@latest`,
-  a `^1.2.0` / `~1.2.0` / `1.x` / `>=… <…` range, `github:acme/plugin#main`, a Git `semver:`
-  range) is checked by the host **at startup and every 24 h**; a newer version is installed
-  and hot-reloaded, and a version that fails to load leaves the old one running and installed.
-  `opencode plugin list --builtin` prints what is installed.
+**The shortest update:**
+
+```bash
+opencode plugin update "@te-river/opencode-team-mode@latest"
+# only when this release changed prompts or permission triples (check CHANGELOG):
+node <pkg>/scripts/gen-v2-config.mjs
+opencode service restart
+```
+
+`<pkg>` is the installed copy, exactly as in Step 1.
+
 - **Prompts and permission triples do NOT follow the package.** They live in the generated
   `agents/*.md` / `commands/*.md`, which the package never rewrites at runtime — so any release
   that changed a prompt or a triple needs the generator again, or you run new code against old
   prompts. Re-running is cheap: unchanged files are skipped (`已是最新`).
+- **The installer remains the one-key automation/repair path, not the only update route.**
+  Re-running `scripts/install.ps1` / `install.sh` replaces (never appends) our entry, rewrites
+  `default_agent` and reads it back, and regenerates the role files — the path that carries
+  migrations. `opencode plugin update` upgrades in place instead.
+- **Not auto-upgraded:** local plugins and exact versions (`./vendor/team-mode`, `@1.9.10`)
+  change only when you change them; a bare name or bare repo and npm tags other than `@latest`
+  do not auto-upgrade either, though `plugin check` / `plugin update` can still install them.
 
-```bash
-node ~/.config/opencode/node_modules/@te-river/opencode-team-mode/scripts/gen-v2-config.mjs
-```
+**One verdict, not the command echo.** `opencode plugin list --builtin` prints the installed
+copy (plain `opencode plugin list` may keep printing the old version, it printed `1.9.10` here
+while `--builtin` printed `1.10.0`), and the newest timestamp directory under
+`~/.cache/opencode/npm/@te-river/opencode-team-mode@latest/` names the installed version
+(`1796456345094 → 1.10.0` beside the older `1794068588860 → 1.9.10`).
+`opencode plugin check "@te-river/opencode-team-mode@latest"` answers the config-resolution
+question; the bare package name fails with `Plugin is not configured`. Two command echoes that
+do NOT prove failure — both measured 2026-12-05 on host 2.4.5:
 
-- **The installer is still the one-key path, but no longer the only upgrade path.** Re-running
-  `scripts/install.ps1` / `install.sh` replaces (never appends) our entry, rewrites
-  `default_agent` and reads it back, and regenerates the role files — the only path that
-  carries migrations. `opencode plugin update` upgrades in place instead.
+- `opencode plugin update` printed `No plugin updates available` *after* the new version was
+  already installed.
+- `opencode plugin update` printed `Transport: The operation timed out` *after* the install had
+  succeeded — the timeout lands in the reload/notify stage. Read `plugin list --builtin` and the
+  cache directory above before retrying.
 
-```bash
-opencode plugin update                                          # every outdated plugin
-opencode plugin update "@te-river/opencode-team-mode@latest"    # or one target: the config string
-```
-
-`update` **skips local plugins and exact versions** by design (`./vendor/team-mode`, `@1.9.10`
-change only when you change them); a bare name or bare repo and npm tags other than `@latest`
-do not auto-upgrade either, though `plugin check` / `plugin update` can still install them.
-
-**`No plugin updates available` is not proof that nothing updated.** Measured 2026-12-05 on
-host 2.4.5: `opencode plugin update` printed it *after* the new version was already installed.
-Judge by `opencode plugin check "@te-river/opencode-team-mode@latest"` and by the newest
-timestamp directory under `~/.cache/opencode/npm/@te-river/opencode-team-mode@latest/`
-(`1796456345094 → 1.10.0` beside the older `1794068588860 → 1.9.10`). Finish with
-`opencode service restart` unless the hot reload already swapped it — a local dependency the
-host does not watch always needs the restart. On 2.1.2, `plugin update` answered "Plugin is not
-configured" for a configured plugin (upstream anomalyco/opencode#57719); if you hit that,
-re-run the installer.
+Finish with `opencode service restart` unless the hot reload already swapped it — a local
+dependency the host does not watch always needs the restart. On 2.1.2, `plugin update` answered
+"Plugin is not configured" for a configured plugin (upstream anomalyco/opencode#57719); if you
+hit that, re-run the installer.
 
 **Two traps when upgrading by hand:**
 
@@ -504,13 +524,20 @@ internal `TM_CONFIG_AUTOCREATE=off`); the boot row records `config_autocreate` a
 `created` / `present` / `off` / `failed`.
 
 Keys are camelCase (`offloadThreshold`, `searchDefaultEngine`, …) — the registry in
-`src/tm/config-layers.ts` is the single source of truth (65 keys, each with its type, default and
-doc). Five keys are **red lines a PROJECT file may not change** — `envProtect`, `r6FineAsk`,
-`privateSpace`, `webfetchAllowedDomains`, `bashReadonlyAllowed`; they are settable only in the
-global or `system` file, and a project value is ignored and reported. A file that fails to parse is skipped
-**whole** (half a config is worse than none), while a single bad key loses only itself. Unknown keys
-warn at boot and are never applied. `tm_stats` shows which layer each key came from, the red-line
-keys a file tried to set and lost, the unknown keys, the skipped layers, and the auto-create state.
+`src/tm/config-layers.ts` is the single source of truth (**61 keys**, each with its type,
+default and doc). Five keys are **red lines a PROJECT file may not change** — `envProtect`,
+`r6FineAsk`, `privateSpace`, `webfetchAllowedDomains`, `bashReadonlyAllowed`; they are
+settable only in the global or `system` file, and a project value is ignored and reported.
+One of the newer non-red-line keys is `nestedCliGuard` (default `"on"`): inside a Team
+session, a shell command whose first executable token is `opencode` / `opencode-cli` /
+`claude` / `codex` / `gemini` is refused at `shell.hook("create.before")`. The management
+commands (`opencode plugin add|list|check|update|remove`) and the documented zero-token
+sandbox boot (`--standalone --model nope/nope`) pass; `"off"` registers nothing at all —
+a user exit, not a hook failure. A file that fails to parse is skipped
+**whole** (half a config is worse than none), while a single bad key loses only itself.
+Unknown keys warn at boot and are never applied. `tm_stats` shows which layer each key came
+from, the red-line keys a file tried to set and lost, the unknown keys, the skipped layers,
+and the auto-create state.
 
 **R6 (env protection) is armed by default** (`envProtect` defaults to `"strict"`; the canonical
 values are `strict` / `standard` / `off`). A Team role's native `read` of a `.env` is denied
@@ -575,12 +602,13 @@ On the desktop, **Settings › Extensions › Plugins** can switch a plugin's de
 
 ## Part B — 中文
 
-### 一条命令，或者按下面的步骤来
+### 官方 CLI（主路径），或者安装器
 
-`scripts/install.sh` / `scripts\install.ps1` 现在会探测宿主主版本，并在 2.x 上把本页的三步全做完（插件条目 → 生成角色与命令 → 最后写 `default_agent`，并从磁盘读回校验）。两件事直说而不含糊：
+宿主自带的 CLI 就是主路径：四条命令，也是宿主自己的官方流程（第 1 步有可直接复制的代码块）。
+`scripts/install.sh` / `scripts\install.ps1` 是**自动化 / 修复路径**：它们探测宿主主版本，并在 2.x 上把同样三步全做完（插件条目 → 生成角色与命令 → 最后写 `default_agent`，并从磁盘读回校验）——迁移、或配置被手改过之后，用它们最省事。关于安装器，两件事直说而不含糊：
 
 - 版本探测也会去问**桌面端**（`resources/opencode-cli.version`，再试自带的 `opencode-cli.exe --version`），因为桌面安装不把 `opencode` 放进 `PATH`——在这种机器上，只探 PATH 会得到"没找到"，而 2.0.16 正在跑；
-- 这条 v2 分支**已经在活体 2.0.18 宿主上端到端跑过**（两个前端都跑了，`HOME` 与 `USERPROFILE` 重定向）：Team 只有**一条** `loading plugin`、零加载失败、`v2-boot tools_registered:9`、每个配置文件里别人家的条目原样保留、旧的 `.json` 之后仍能被严格 `JSON.parse`。是"跑"而不是"读"抓出并修好了两个缺陷：`ours()` 认不出工作树路径的写法（下一次运行就会加出**第二条**条目——恰好是这个函数存在的理由），以及 PowerShell 的 `Copy-Item <src>\* <dst>` 在目标目录尚不存在时会中途抛错，留下半份包。下面的手动步骤仍是文档化的退路：安装脚本在你那台宿主上表现不对，就按手动步骤做，并回报是哪一步说了什么。
+- 这条 v2 分支**已经在活体 2.0.18 宿主上端到端跑过**（两个前端都跑了，`HOME` 与 `USERPROFILE` 重定向）：Team 只有**一条** `loading plugin`、零加载失败、`v2-boot tools_registered:9`、每个配置文件里别人家的条目原样保留、旧的 `.json` 之后仍能被严格 `JSON.parse`。是"跑"而不是"读"抓出并修好了两个缺陷：`ours()` 认不出工作树路径的写法（下一次运行就会加出**第二条**条目——恰好是这个函数存在的理由），以及 PowerShell 的 `Copy-Item <src>\* <dst>` 在目标目录尚不存在时会中途抛错，留下半份包。下面的手动步骤是参照：安装器在你那台宿主上表现不对，就按它们做，并回报是哪一步说了什么。
 
 ### 2.x 上到底哪里不一样（先看这张表再动手）
 
@@ -609,29 +637,27 @@ OpenCode 2.x（桌面版或 CLI），以及 PATH 上可用的 Node.js（插件�
 
 ### 第 1 步 — 安装插件
 
-两条受支持的路径，同一个终点——都接着第 2 步走，都以第 4 步同一组检查收尾：
+宿主自带的 CLI 是主路径；安装器是同样三步的自动化（见上）。两者都接着第 2 步走，都以第 4 步同一组检查收尾。
 
-| | A · 一键安装器 | B · 宿主自带的 CLI |
-|---|---|---|
-| 怎么跑 | `scripts/install.ps1`（Windows）/ `scripts/install.sh`（POSIX），见上一节 | `opencode plugin add` |
-| 它做什么 | 写条目 → 跑生成器 → 最后写 `default_agent`，并从磁盘回读 | 写条目；第 2、3 步仍由你做 |
-| 升级 | 重跑它（唯一带迁移的路径） | `opencode plugin update` + 当某版改过提示词或三元组时重跑生成器 |
-
-**路径 B，按顺序执行——最后一条要等第 3 步做完：**
+**按顺序执行——最后一条要等第 3 步做完：**
 
 ```bash
-opencode plugin add @te-river/opencode-team-mode@latest
-node ~/.config/opencode/node_modules/@te-river/opencode-team-mode/scripts/gen-v2-config.mjs
+opencode plugin add "@te-river/opencode-team-mode@latest"
+node <pkg>/scripts/gen-v2-config.mjs        # 7 角色 + 6 命令写进 ~/.config/opencode
 # 第 3 步：写 "default_agent": "Team"——最后写，在角色文件已存在之后
 opencode service restart
 ```
+
+`<pkg>` 是已安装的那份：POSIX 上是 `~/.config/opencode/node_modules/@te-river/opencode-team-mode`，
+Windows 上是 `%USERPROFILE%\.config\opencode\node_modules\…`（第 2 步重复了完整路径）。
+安装器（`scripts/install.ps1` / `install.sh`）跑同一套顺序，并从磁盘回读 `default_agent`。
 
 `plugin add` 只接受 registry 包名/版本/范围或 Git 说明符——**不接受** tarball、不接受 npm alias、
 也不接受本地路径（"Plugin target must be an npm registry package or Git package specifier"）。
 Git 支持托管简写（`github:acme/plugin#main`）、HTTPS 与 SSH（私有库复用你现有的凭据），
 还支持 `::path:` 选子目录。所以**本地目录**条目只能手写进配置——见下面。
 
-不管走 A 还是 B，键名都是 **`plugins`（复数）**，里面一行就是完整的安装：宿主会在**启动时自己
+不管走哪条路径，键名都是 **`plugins`（复数）**，里面一行就是完整的安装：宿主会在**启动时自己
 解析并安装**这个条目指向的包。不需要先 `npm install`，也没有缓存要清（`plugin add` 写的就是
 这同一个键，写进 `opencode.json`，所以你会看到条目出现在那儿）。
 
@@ -765,6 +791,16 @@ opencode service restart
 的启动探针也不行——也不要开新会话来验证：每跑一次，用户的桌面会话列表里就多一个空会话。
 插件在 `setup()` 里、任何会话存在之前就写好了启动证据；直接去读那份证据。
 
+最短版——一条判据，不是命令回显：
+
+```bash
+opencode plugin check "@te-river/opencode-team-mode@latest"   # 配置最终解析到哪一版
+opencode plugin list --builtin                                # 本地装的是哪一版
+```
+
+判据是第二条，加上 `~/.cache/opencode/npm/@te-river/opencode-team-mode@latest/` 下最新的时间戳目录；
+直接跑 `opencode plugin list` 可能仍打印旧版本。下面的五项核对是同一判据的展开。
+
 按顺序做五项核对——前三项回答的是**三个不同的版本问题**，而且它们会故意互相矛盾
 （2026-12-05 在宿主 2.4.5 上实测）：
 
@@ -897,38 +933,44 @@ rm -f <配置目录>/team-mode.computeruse-declined                   # 5. 只�
 ### 更新
 
 本页安装的条目是 `"@te-river/opencode-team-mode@latest"`，这个写法决定升级怎么到你手上：
+声明了"跟随什么"的条目（`@latest`、`^1.2.0` / `~1.2.0` / `1.x` / `>=… <…` 范围、
+`github:acme/plugin#main`、Git 的 `semver:` 范围）会被宿主在**启动时以及每 24 小时**检查一次；
+有新版本就安装并**热重载**，而新版本加载失败时旧版本继续运行、也保留安装。
 
-- **代码自己跟着 `@latest` 走。** 声明了"跟随什么"的条目（`@latest`、`^1.2.0` / `~1.2.0` /
-  `1.x` / `>=… <…` 范围、`github:acme/plugin#main`、Git 的 `semver:` 范围）会被宿主在**启动时
-  以及每 24 小时**检查一次；有新版本就安装并**热重载**，而新版本加载失败时旧版本继续运行、
-  也保留安装。`opencode plugin list --builtin` 显示本地装的是哪一版。
+**最短的更新：**
+
+```bash
+opencode plugin update "@te-river/opencode-team-mode@latest"
+# 只有这次发布改过提示词/权限三元组（看 CHANGELOG）才需要：
+node <pkg>/scripts/gen-v2-config.mjs
+opencode service restart
+```
+
+`<pkg>` 就是第 1 步里那份已安装的副本。
+
 - **提示词和权限三元组不跟着包走。** 它们住在生成出来的 `agents/*.md` / `commands/*.md` 里，
   包在运行时从不改写这些文件——所以任何改过提示词或三元组的版本都必须重跑生成器，否则就是
   "新版代码 + 旧版提示词"。重跑很便宜：没变的文件会被跳过（`已是最新`）。
+- **安装器仍是一键的自动化/修复路径，但不再是唯一的升级手段。** 重跑 `scripts/install.ps1` /
+  `install.sh` 会**替换**（而不是追加）我们的条目、重写 `default_agent` 并从磁盘回读、重新生成
+  角色文件——它是带迁移的路径。`opencode plugin update` 则是原地升级。
+- **不会自动升级：** 本地插件与精确版本（`./vendor/team-mode`、`@1.9.10`）只有你改它才会变；
+  裸包名、裸仓库和 `@latest` 以外的 npm tag 也不会自动升级，但 `plugin check` / `plugin update`
+  仍能装上。
 
-```bash
-node ~/.config/opencode/node_modules/@te-river/opencode-team-mode/scripts/gen-v2-config.mjs
-```
+**一条判据，不是命令回显。** `opencode plugin list --builtin` 显示已安装副本（直接跑
+`opencode plugin list` 可能仍打印旧版本：本次它打 `1.9.10`，而 `--builtin` 打 `1.10.0`），
+`~/.cache/opencode/npm/@te-river/opencode-team-mode@latest/` 下最新的时间戳目录点名已安装的版本
+（`1796456345094 → 1.10.0`，旁边是旧的 `1794068588860 → 1.9.10`）。
+`opencode plugin check "@te-river/opencode-team-mode@latest"` 回答"配置解析到哪一版"；
+裸包名会报 `Plugin is not configured`。两种**不代表失败**的命令回显——都在 2026-12-05 宿主
+2.4.5 上实测：
 
-- **安装器仍是一键路径，但不再是唯一的升级手段。** 重跑 `scripts/install.ps1` / `install.sh` 会
-  **替换**（而不是追加）我们的条目、重写 `default_agent` 并从磁盘回读、重新生成角色文件——它是
-  唯一带迁移的路径。`opencode plugin update` 则是原地升级。
+- `opencode plugin update` 在**新版本已经装好之后**打印了 `No plugin updates available`。
+- `opencode plugin update` 在**安装已经成功之后**打印 `Transport: The operation timed out`——
+  超时发生在 reload/通知阶段。先看 `plugin list --builtin` 与上面那个缓存目录，再决定要不要重试。
 
-```bash
-opencode plugin update                                          # 所有过期的插件
-opencode plugin update "@te-river/opencode-team-mode@latest"    # 或者只升这一条：用配置里的原串
-```
-
-`update` **按设计跳过本地插件与精确版本**（`./vendor/team-mode`、`@1.9.10` 只有你改它才会变）；
-裸包名、裸仓库和 `@latest` 以外的 npm tag 也不会自动升级，但 `plugin check` / `plugin update`
-仍能装上。
-
-**`No plugin updates available` 不代表没有更新。** 2026-12-05 在宿主 2.4.5 上实测：
-`opencode plugin update` 在**新版本已经装好之后**打印了这句话。判据是
-`opencode plugin check "@te-river/opencode-team-mode@latest"`，以及
-`~/.cache/opencode/npm/@te-river/opencode-team-mode@latest/` 下最新的时间戳目录
-（`1796456345094 → 1.10.0`，旁边是旧的 `1794068588860 → 1.9.10`）。最后用
-`opencode service restart` 收尾（热重载已经换掉就不必）——宿主不监视的本地依赖改动永远需要它。
+最后用 `opencode service restart` 收尾（热重载已经换掉就不必）——宿主不监视的本地依赖改动永远需要它。
 2.1.2 上 `plugin update` 曾对已配置的插件报 "Plugin is not configured"（上游
 anomalyco/opencode#57719）；遇到就重跑安装器。
 
@@ -963,7 +1005,7 @@ anomalyco/opencode#57719）；遇到就重跑安装器。
 启动行会记录 `config_autocreate`（`created` / `present` / `off` / `failed`）。
 
 键名是 camelCase（`offloadThreshold`、`searchDefaultEngine` …）——`src/tm/config-layers.ts` 里的注册表是唯一事实来源
-（65 个键，每个都带类型、默认值与说明）。有五个键是**项目文件不许改写的红线**——`envProtect`、`r6FineAsk`、
+（**61 个键**，每个都带类型、默认值与说明）。有五个键是**项目文件不许改写的红线**——`envProtect`、`r6FineAsk`、
 `privateSpace`、`webfetchAllowedDomains`、`bashReadonlyAllowed`；它们只能在**全局或 system 文件**里设置，项目文件里写了会被忽略并报告。
 解析失败的那一层**整层跳过**（半份配置比没有配置更危险），单个坏键只丢它自己。未知键在启动时告警、**不应用**。
 `tm_stats` 会显示每个键最终来自哪一层、被忽略的红线键、未知键、被跳过的层，以及自动生成的状态。
@@ -1026,6 +1068,7 @@ env 文件的**路径**红线不被它关掉——`.env` / shell rc 家族在任
 | `webfetchAllowedDomains`（配置） | `["*"]`（**仅 v2**） | 域名门禁默认关掉，只留地址红线（管的是受治理的 `tm_*` 通道；原生浏览器目录自 2026-11-07 起不受任何插件墙管辖）；显式给了值就以它为准（那 22 个种子主机——加引擎种子共 24 个——是 v1 时代的默认，v1 支持已移除） |
 | `nativeOffload`（配置） | on | 用 `tool.execute.after` 治理宿主原生工具的结果；off 就退回宿主原样 |
 | `r6FineAsk`（配置） | `""`（自动） | 由按命令分类器决定哪条 shell 要问；`off` 回到"每条 shell 都问"，宿主没有 `permission.hook` 时也自动回到这一档 |
+| `nestedCliGuard`（配置） | `"on"` | 会话内 CLI 拦截：Team 会话里第一条可执行 token 是 `opencode` / `opencode-cli` / `claude` / `codex` / `gemini` 的 shell 命令会在 `shell.hook("create.before")` 被拒；管理命令（`opencode plugin` 的 add / list / check / update / remove 子命令）与文档化的零 token 沙箱 boot（`--standalone --model nope/nope`）放行。`"off"` 完全不注册该钩子（用户出口，不是故障）；非红线，项目文件也能设 |
 | `TM_V2_PROBE`（环境，内部） | 未设 | 把宿主真实工具面/动作名记成 JSONL（只有名字和计数） |
 | `TM_STORE_RECLAIM`（环境，内部） | on | 测试覆盖 `storeReclaim` 键：off 时启动不回收存储分片 |
 | `TM_CONFIG_AUTOCREATE`（环境，内部） | on | off 时不在启动时自动生成全局 `team-mode.jsonc` |

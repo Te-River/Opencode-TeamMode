@@ -5,6 +5,8 @@
 > exports `{id, setup}` and nothing else. This page is kept for reference only and is **not
 > a working install path** — install from **[installation-v2.md](./installation-v2.md)**.
 >
+> **On OpenCode 2.x, in one line:** `opencode plugin add "@te-river/opencode-team-mode@latest"` → `node <pkg>/scripts/gen-v2-config.mjs` → write `default_agent: "Team"` last → `opencode service restart`. Version checks: `opencode plugin check "@te-river/opencode-team-mode@latest"` and `opencode plugin list --builtin`; a `Transport` timeout from `opencode plugin update` is not proof of failure; the 2.x config registry has **61 keys** (e.g. `nestedCliGuard`, default `"on"`). Details: [installation-v2.md](./installation-v2.md).
+>
 > **Scope of everything below.** This page is true only of the **1.6.x-era v1 package** —
 > the last one a 1.18.x host could actually load. Everything it describes belongs to that
 > build and NOT to the current release (`1.9.8`): the governed `tm_*` file / search / shell /
@@ -22,6 +24,8 @@
 > **⚠️ 历史文档——1.18.x 已不再支持。** 自 1.7.0 线起本包只面向 OpenCode 2.x：`server`
 > （1.18.x）人格已移除，插件只导出 `{id, setup}`。本页仅作历史记录，**不是可用的安装
 > 路径**——请走 **[installation-v2.md](./installation-v2.md)**。
+>
+> **OpenCode 2.x 上，一行版：** `opencode plugin add "@te-river/opencode-team-mode@latest"` → `node <pkg>/scripts/gen-v2-config.mjs` → 最后写 `default_agent: "Team"` → `opencode service restart`。版本判据：`opencode plugin check "@te-river/opencode-team-mode@latest"` 与 `opencode plugin list --builtin`；`opencode plugin update` 报 `Transport` 超时不算失败；2.x 配置注册表共 **61 个键**（如 `nestedCliGuard`，默认 `"on"`）。细节见 [installation-v2.md](./installation-v2.md)。
 >
 > **下面正文的适用范围。** 本页只对 **1.6.x 时代的 v1 包**成立——那是 1.18.x 宿主最后
 > 还能真正加载的一份。页里描述的东西全部属于那个构建，**不属于当前发布版（`1.9.8`）**：

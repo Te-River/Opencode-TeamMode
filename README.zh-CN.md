@@ -97,7 +97,15 @@
 
 **第三步 · 提问。** `/team-run <任务>`，或者 `@team <任务>`。需要 ≥2 次派工时，你会先拿到一份 ≤30 行的计划，它等你批准。
 
-更新：**重跑安装脚本**（它会重新生成角色/命令文件）。2.x 下包由宿主自己安装，`@latest` 不会原地重新解析；如果宿主一直加载旧版本，清掉它的按包缓存（本平台是 `~/.cache/opencode/npm/@te-river`）再重启。`~/package.json` 钉住另一份副本的坑和 `entrypoint=` 诊断在[故障排查](#-故障排查)。
+**更新。** 代码自己跟 `@latest` 走——宿主启动时以及每 24 小时检查一次，装上新版并热重载（新版加载失败则旧版继续运行）。提示词和权限三元组是生成文件，所以改过它们的版本要重跑生成器：
+
+```bash
+opencode plugin update "@te-river/opencode-team-mode@latest"
+node <pkg>/scripts/gen-v2-config.mjs   # 只有 CHANGELOG 说提示词/三元组变了才需要
+opencode service restart
+```
+
+`opencode plugin update` 可能在**已经装好之后**打印 `Transport: The operation timed out`（超时发生在 reload/通知阶段）——判据是 `opencode plugin list --builtin` 和 `~/.cache/opencode/npm/@te-river/opencode-team-mode@latest/` 下最新的时间戳目录，不是命令回显。`opencode plugin check "@te-river/opencode-team-mode@latest"`（配置里的原串，不是裸包名）回答"配置解析到哪一版"。`~/package.json` 钉住另一份副本的坑和 `entrypoint=` 诊断在[故障排查](#-故障排查)。
 
 <details>
 <summary><b>安装会在你机器上改什么</b></summary>
@@ -302,7 +310,7 @@ command；完全零重启做不到——宿主只在启动时读 MCP 连接，�
 }
 ```
 
-你自己的定义优先，插件绝不覆盖。让这层配置值得信任的只有一条规则：**`CONFIG_KEYS` 就是注册表，也是唯一事实来源**——不在里面的键会被报成未知且永不应用；`tm_stats` 会渲染每个键的来源、被跳过的层、未知键，以及被它忽略掉的红线尝试。
+你自己的定义优先，插件绝不覆盖。让这层配置值得信任的只有一条规则：**`CONFIG_KEYS` 就是注册表，也是唯一事实来源**（**61 个键**）——不在里面的键会被报成未知且永不应用；`tm_stats` 会渲染每个键的来源、被跳过的层、未知键，以及被它忽略掉的红线尝试。最新的非红线键是 `nestedCliGuard`（默认 `"on"`）：Team 会话里，第一条可执行 token 是 `opencode` / `opencode-cli` / `claude` / `codex` / `gemini` 的 shell 命令会被拒；`opencode plugin …` 管理命令与文档化的零 token 沙箱 boot（`--standalone --model nope/nope`）放行。
 
 **三个 `TM_*` 名字作为内部 / 测试开关存活，它们不是配置：** `TM_STORE_RECLAIM`（覆盖 `storeReclaim`）、`TM_V2_PROBE`（一个 JSONL 路径，表面探针把宿主真实的工具 id、权限动作名和参数键**名**记进去——只有名字和计数，绝不记命令行、路径、URL 或值）、`TM_CONFIG_AUTOCREATE`（`off` 抑制惰性模板的创建）。
 
@@ -316,7 +324,7 @@ command；完全零重启做不到——宿主只在启动时读 MCP 连接，�
 
 **我在项目文件里设的红线键被忽略了。** 这是设计。那五个键只在 global 或 `system` 层被认，`tm_stats` 会按名字报出那次尝试，而不是静默丢掉。
 
-**插件为什么不自己更新？** OpenCode 按 spec 字符串缓存插件，`@latest` 不会原地重新解析（上游问题，不是我们的）。重跑安装脚本会重新生成角色/命令文件；如果宿主一直加载旧版本，清掉它的按包缓存（`~/.cache/opencode/npm/@te-river`）再重启。如果 boot 探针的 `entrypoint=` 一行指向宿主缓存之外，那就是一份 `~/package.json` 在钉另一份副本——这一行才是诊断手段，不是去猜缓存层。
+**插件为什么不自己更新？** 代码其实会跟 `@latest`：宿主启动时以及每 24 小时检查一次并热重载新版；本地目录条目或精确版本只有你改它才会变。如果宿主一直加载旧版本，boot 探针的 `entrypoint=` 一行说清跑的是哪一份——指向宿主缓存之外，就是一份 `~/package.json` 在钉另一份副本，这一行才是诊断手段，不是去猜缓存层。提示词/权限三元组是另一回事：改过它们的版本要重跑生成器（快速开始里有三条命令的更新）。
 
 **`AGENT NOT FOUND: "Team"`。** 文件名就是 agent id，而 Windows / APFS 在一次写入经由另一个文件打开时会**保留**既有拼写——于是 1.7.2 之前的 `team.md` 每次安装都活下来，宿主把领队注册成小写。用 `--agent team`；安装器的回收步骤在证明是同一个文件之后，会把只有大小写不同的条目改名。
 

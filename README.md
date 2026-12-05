@@ -107,7 +107,15 @@ Then restart with `opencode service restart` (or quit Desktop from the tray, not
 
 **3 · Ask.** `/team-run <task>`, or `@team <task>`. If the run needs ≥2 dispatches you get a ≤30-line plan first and it waits for your approval.
 
-Updates: **re-run the installer** (it regenerates the role/command files). On 2.x the host installs the package itself and a `@latest` spec is not re-resolved in place; if the host keeps loading the previous version, clear its per-package cache (`~/.cache/opencode/npm/@te-river`) and restart. The `~/package.json` shadowing trap and the `entrypoint=` diagnosis are in [Troubleshooting](#-troubleshooting).
+**Updates.** The code follows `@latest` — the host checks at startup and every 24 h, installs a newer version and hot-reloads it (a version that fails to load leaves the old one running). Prompts and permission triples are generated files, so a release that changed them needs the generator again:
+
+```bash
+opencode plugin update "@te-river/opencode-team-mode@latest"
+node <pkg>/scripts/gen-v2-config.mjs   # only when CHANGELOG says prompts/triples changed
+opencode service restart
+```
+
+`opencode plugin update` may print `Transport: The operation timed out` **after** the install already succeeded (the timeout lands in the reload/notify stage) — the verdict is `opencode plugin list --builtin` plus the newest directory under `~/.cache/opencode/npm/@te-river/opencode-team-mode@latest/`, not the command echo. `opencode plugin check "@te-river/opencode-team-mode@latest"` (the config string, not the bare name) says what the config resolves to. The `~/package.json` shadowing trap and the `entrypoint=` diagnosis are in [Troubleshooting](#-troubleshooting).
 
 <details>
 <summary><b>What the installer changes on your machine</b></summary>
@@ -327,7 +335,7 @@ On 2.x an entry is a string **or** an object with `package` and `options`; the 1
 }
 ```
 
-Your own definitions win; the plugin never clobbers them. The one rule that makes the layer trustworthy: **`CONFIG_KEYS` is the registry and the single source of truth** — a key absent from it is reported and never applied, and `tm_stats` renders per-key source, skipped layers, unknown keys and the red-line attempts it ignored.
+Your own definitions win; the plugin never clobbers them. The one rule that makes the layer trustworthy: **`CONFIG_KEYS` is the registry and the single source of truth** (**61 keys**) — a key absent from it is reported and never applied, and `tm_stats` renders per-key source, skipped layers, unknown keys and the red-line attempts it ignored. The newest non-red-line key is `nestedCliGuard` (default `"on"`): inside a Team session it refuses a shell command whose first executable token is `opencode` / `opencode-cli` / `claude` / `codex` / `gemini`, while the `opencode plugin …` management commands and the documented zero-token sandbox boot (`--standalone --model nope/nope`) pass.
 
 **Three `TM_*` names survive as internal / test switches — not configuration:** `TM_STORE_RECLAIM` (overrides `storeReclaim`), `TM_V2_PROBE` (a JSONL path where the surface probe records the host's real tool ids, action names and argument key **names** — names and counts only, never a command line, path, URL or value), `TM_CONFIG_AUTOCREATE` (`off` suppresses the inert template).
 
@@ -341,7 +349,7 @@ Your own definitions win; the plugin never clobbers them. The one rule that make
 
 **A red-line key in my project file was ignored.** By design. Those five are honored only in the global or `system` layer, and `tm_stats` names the attempt instead of dropping it silently.
 
-**The plugin will not update itself.** OpenCode caches plugins by spec string and a `@latest` spec is not re-resolved in place (upstream limitation). Re-running the installer regenerates the role/command files; if the host keeps loading the previous version, clear its per-package cache (`~/.cache/opencode/npm/@te-river`) and restart. If the boot probe's `entrypoint=` line points outside the host's own cache, a `~/package.json` is pinning a different copy — that line is the diagnosis, not a guess about cache layers.
+**The plugin will not update itself?** The code follows `@latest` — the host checks at startup and every 24 h and hot-reloads a newer version; a local directory entry or an exact version changes only when you change it. If the host keeps loading a previous version, the boot probe's `entrypoint=` line says which copy is running — if it points outside the host's own cache, a `~/package.json` is pinning a different copy; that line is the diagnosis, not a guess about cache layers. Prompts and permission triples are separate: re-run the generator after a release that changed them (Quick start has the three-command update).
 
 **`AGENT NOT FOUND: "Team"`.** The file name is the agent id, and Windows / APFS keep the existing spelling when a write opens that file through another one — so a pre-1.7.2 `team.md` survived every install and the host registered a lowercase lead. Use `--agent team`; the installer's reclaim step renames a case-only entry once it has proven it is the same file.
 
