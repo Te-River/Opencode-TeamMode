@@ -551,6 +551,83 @@ export function hostNamespaceLines(line: Record<string, unknown>): string[] {
   return out
 }
 
+/**
+ * The nested-CLI refusal at the host's shell-creation seam (`ctx.shell.hook("create.before")`,
+ * `src/host/v2-shell-cli-guard.ts`).  Three facts must never collapse into one number:
+ *  · `seen: 0` — no Team shell creation was observed (nothing to judge; it is NOT
+ *    "blocked zero times", and this layer has no second seam to prove the hook still fires);
+ *  · `seen > 0, refused: 0` — the hook is live and simply saw no banned CLI (that IS
+ *    "blocked zero times");
+ *  · `seam: missing / register-failed / off` — there was nowhere to block (a seam fact or
+ *    the user's own exit, never a count).
+ * The rule itself is restated here because tm_stats is where an agent looks it up; the
+ * roster lives once, in the guard module.
+ */
+export function nestedCliGuardLines(line: Record<string, unknown>): string[] {
+  if (line.cli_guard_seen === undefined && line.cli_guard_seam === undefined) return []
+  const seam = String(line.cli_guard_seam ?? "")
+  const out: string[] = []
+  if (line.cli_guard_disabled === true || seam === "off") {
+    out.push(
+      "`nestedCliGuard: \"off\"`：本进程未注册会话内 CLI 拦截（用户配置的出口，不是钩子故障，也不是「拦住了 0 次」；管理命令与沙箱 boot 的判定随之不存在）。",
+    )
+    return out
+  }
+  if (seam === "missing") {
+    out.push(
+      "`ctx.shell.hook(\"create.before\")` 不存在：拦截装不上（missing）。这一格不是「拦住了 0 次」——是根本没有地方拦。",
+    )
+    return out
+  }
+  if (seam === "register-failed") {
+    out.push("`ctx.shell.hook(\"create.before\")` 注册失败（register-failed）：拦截未生效。当故障报，别读成「拦住了 0 次」。")
+    return out
+  }
+  const seen = Number(line.cli_guard_seen ?? 0)
+  const refused = Number(line.cli_guard_refused ?? 0)
+  const mgmt = Number(line.cli_guard_allowed_management ?? 0)
+  const sandbox = Number(line.cli_guard_allowed_sandbox ?? 0)
+  if (line.cli_guard_seen !== undefined) {
+    if (!seen) {
+      out.push(
+        "已注册，本进程 0 次观测到 Team 会话的 shell 创建：这一格是「没有输入可判定」——" +
+          "既不是「没有会话内 CLI 调用」（本层没有独立判据），也不是「拦住了 0 次」（被拦次数是另一个数）。" +
+          "本层也没有第二个 seam 能证明宿主仍会触发 create.before。",
+      )
+    } else {
+      out.push(
+        `观测 Team 会话 shell 创建 ${seen} 次 · 拒绝 ${refused} · 管理命令放行 ${mgmt} · 沙箱 boot 放行 ${sandbox} · ` +
+          `其余非 CLI 放行 ${Math.max(0, seen - refused - mgmt - sandbox)}`,
+      )
+    }
+    const blind = [
+      Number(line.cli_guard_foreign_skipped ?? 0)
+        ? `非 Team 会话跳过 ${Number(line.cli_guard_foreign_skipped)}（不碰、只计数）`
+        : "",
+      Number(line.cli_guard_unknown_skipped ?? 0)
+        ? `角色无法归因（scope=unknown）跳过 ${Number(line.cli_guard_unknown_skipped)}（unknown ≠ ours）`
+        : "",
+      Number(line.cli_guard_no_agent_skipped ?? 0)
+        ? `角色无法确定 ${Number(line.cli_guard_no_agent_skipped)}（不猜，故不拦）`
+        : "",
+      Number(line.cli_guard_threw ?? 0) ? `分析抛异常放行 ${Number(line.cli_guard_threw)}（该次判定没做成）` : "",
+      Number(line.cli_guard_row_failed ?? 0)
+        ? `⚠ ${Number(line.cli_guard_row_failed)} 行没写进轨迹（「没记下来」不是「没发生」）`
+        : "",
+    ].filter(Boolean)
+    if (blind.length) out.push(`未拦下的原因，逐个计数：${blind.join(" · ")}`)
+  }
+  const note = String(line.cli_guard_note ?? "").trim()
+  if (note) out.push(note)
+  out.push(
+    "规则：每个命令分段的首个可执行 token（`cmd /c`、`&&`、`;`、`|` 之后的分段同理）basename ∈ " +
+      "`opencode` / `opencode-cli` / `claude` / `codex` / `gemini` 即拒绝；放行两条——" +
+      "① `opencode plugin add|list|check|update|remove`（管理命令，不建会话；`list` 可带 `--builtin`），" +
+      "② 同一条调用同时带 `--standalone` 与 `--model nope/nope`（或 `--model=nope/nope`，文档化零 token 沙箱 boot）。",
+  )
+  return out
+}
+
 /** The host's completion-injection spellings, rendered from the ONE list
  *  (`HOST_COMPLETION_TAGS` in `../task-offload.js`).  This section used to say `<task>`,
  *  a generation this host stopped using, and 2.4.4's `<background-result …>` then read as
@@ -966,6 +1043,24 @@ export function renderStats(
     const hnRow = bootSnapshots(b).find((l) => l && l.hostns_seen !== undefined)
     const hnLines = hnRow ? hostNamespaceLines(hnRow) : []
     if (hnLines.length) out.push("", "### 宿主命名空间工具（automation_* / opencode_*）", "", ...hnLines.map((t) => `- ${t}`))
+    // The nested-CLI refusal gets its own section for the same reason: whether a Team
+    // session could still start `opencode` / `claude` is a measurement, and its row must
+    // distinguish "nothing to judge" from "blocked zero times" from "nowhere to block".
+    // Row pick mirrors the HTTP section: newest row that carries the counters, else the
+    // newest row that carries at least the seam verdict (the boot row) — because the boot
+    // row deliberately does NOT carry the counters (a `seen:0` there would shadow them).
+    const cliRows = bootSnapshots(b).filter(
+      (l) => l && (l.cli_guard_seen !== undefined || l.cli_guard_seam !== undefined),
+    )
+    const cliTs = (l: Record<string, unknown>): number => {
+      const t = Date.parse(String(l.ts ?? ""))
+      return Number.isFinite(t) ? t : -1
+    }
+    const cliOrdered = [...cliRows].sort((x, y) => cliTs(y) - cliTs(x))
+    const cliRow = cliOrdered.find((l) => l.cli_guard_seen !== undefined) ?? cliOrdered[0]
+    const cliLines = cliRow ? nestedCliGuardLines(cliRow) : []
+    if (cliLines.length)
+      out.push("", "### 会话内 CLI 拦截（宿主 shell create.before）", "", ...cliLines.map((t) => `- ${t}`))
     // The 2.4.4 transport observation gets its own section for the same reason: it is
     // the only place that answers "does this host route model HTTP requests past
     // plugins at all", and the answer must distinguish missing / not-seen / fired.

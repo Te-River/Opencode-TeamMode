@@ -225,11 +225,12 @@ export interface V2SessionHooks {
    *  registrant is `v2-http-observe.ts` and it only reads key names and counts. */
   readonly "http.request": V2HttpRequestEvent
   /*
-   * There is deliberately NO `prompt` point here.  An earlier revision declared
-   * one, and reading it as callable would have built the v2 sub-agent offload on a
-   * hook the host never fires: `.hook("prompt")` appears ZERO times in the 2.0.16
-   * binary (read-only check, per the rule that these types must be re-verified
-   * against a live `npm pack`/host, not against a doc).
+   * There is deliberately NO `prompt` point here.  The 2.0.16 binary read that
+   * produced this declaration found `.hook("prompt")` ZERO times; that evidence
+   * is superseded on 2.4.5, whose OFFICIAL docs say the `prompt` hook exists,
+   * is MUTABLE, and fires for REAL user prompts — synthetic messages, shell,
+   * compaction and move do NOT fire it (docs read 2026-12-05; this environment
+   * has not yet measured it on a live 2.4.5 turn, so the declaration stays out).
    *
    * What v2 actually offers for the injected sub-agent reply is a DURABLE EVENT,
    * `session.synthetic`, whose schema carries `{sessionID, text, description?,
@@ -238,7 +239,8 @@ export interface V2SessionHooks {
    * oversized child reply, and can keep its child session on the compaction
    * survival list so it stays reachable, but it cannot swap the body before it
    * lands the way v1's `chat.message` allowed.  Anything that reads a `prompt`
-   * hook as the v2 answer is wrong.
+   * hook as the v2 answer is wrong — and reading it before a real-turn check
+   * would build on a documented-but-unmeasured seam.
    *
    * CORRECTION 2026-10-21: this paragraph is about the HOOK surface, which indeed
    * has no prompt point.  The METHOD surface is richer than we declared — the

@@ -53,6 +53,7 @@ import { applyV2ProbeChain } from "./v2-probe-chain.js"
 import { applyV2SubagentRegistry, applyV2CompletionWatch } from "./v2-subagent.js"
 import { applyV2ComputerUseGate, computerUseGateSummary } from "./v2-computeruse-gate.js"
 import { applyV2HostNsGate, hostNsGateSummary, HOST_NS_PREFIXES } from "./v2-hostns-gate.js"
+import { applyV2ShellCliGuard, shellCliGuardSummary } from "./v2-shell-cli-guard.js"
 import { applyV2HttpObserve, httpObserveFields, NO_MESSAGE_THROW } from "./v2-http-observe.js"
 import { v2CapabilityRows } from "./v2-capabilities.js"
 import { applyV2SessionLayer, removalPlan, resolveSplitConfig } from "./v2-session.js"
@@ -549,6 +550,34 @@ export const v2Personality: V2Plugin = {
       },
     })
     registrations.push(...shellTimeout.registrations)
+    // Nested-CLI refusal (host 2.4.5 `ctx.shell.hook("create.before")`, registration
+    // verified in a zero-token sandbox): the prompt rule "never drive a real model turn
+    // from inside a session" becomes a runtime refusal.  Registered right after the
+    // guard family and BEFORE the probe, so the throttled surface snapshot can carry its
+    // counters — a counter that only lands at teardown is a counter nobody sees.  Scoped
+    // like every other writer: `foreign` / `unknown` are counted and untouched.
+    const cliGuard = applyV2ShellCliGuard(ctx, {
+      scope,
+      // `nestedCliGuard: "off"` is the user's exit: no hook is attached at all.
+      enabled: cfg.nestedCliGuard !== "off",
+      onRow: (row) => {
+        try {
+          tmRuntime.pipelines.store.appendTrajectory({ tool: "host", step_id: "cli-guard", api: 2, ...row })
+        } catch {
+          /* the trajectory is an extra, never a reason to fail a call */
+        }
+      },
+    })
+    registrations.push(...cliGuard.registrations)
+    // Three states, three sentences: "you turned it off", "the seam is absent / refused
+    // the registration", and "registered".  A missing gate may never read as a passing one.
+    if (cfg.nestedCliGuard === "off") {
+      notes.push('nestedCliGuard: "off"：会话内 CLI 拦截未注册（用户配置的出口，不是故障；opencode/claude 等仍可在会话内启动）')
+    } else if (cliGuard.report.seam === "missing") {
+      notes.push('ctx.shell.hook("create.before") 不存在：会话内 CLI 拦截装不上（missing），opencode / opencode-cli / claude / codex / gemini 仍可能在会话内启动')
+    } else if (cliGuard.report.seam === "register-failed") {
+      notes.push('ctx.shell.hook("create.before") 注册失败：会话内 CLI 拦截未生效（missing）')
+    }
     // JIT governance over the HOST's tools, so the offload promise does not depend
     // on which tool the model happened to pick (see v2-offload.ts for why a
     // per-tool promise is no promise).  Registered BEFORE the probe so the probe's
@@ -865,6 +894,10 @@ export const v2Personality: V2Plugin = {
 
     const missingAgents: string[] = []
     const unmappedActions = new Set<string>()
+    // A collision is a REPORTED fact: two matrix keys mapped onto one v2 action
+    // with different effects (deny > ask > allow decides, but silently choosing
+    // would hide a matrix that no longer says what its author meant).
+    const mergeConflicts = new Set<string>()
     const wantedIds = Object.keys(agents as Record<string, unknown>)
     // R6 on v2: the plugin cannot raise a dialog (probed), but an `ask` EFFECT
     // the host evaluates DOES open one.  A live `--standalone` run recorded
@@ -884,11 +917,12 @@ export const v2Personality: V2Plugin = {
               missingAgents.push(id)
               continue
             }
-            const { triples, unmapped } = triplesFromAgentPermission(
+            const { triples, unmapped, conflicts } = triplesFromAgentPermission(
               (agents as Record<string, { permission?: Record<string, unknown> }>)[id]?.permission,
               { escalateShellAsk, agentName: id },
             )
             for (const u of unmapped) unmappedActions.add(u)
+            for (const c of conflicts) mergeConflicts.add(`${c.action}:${c.effects.join("+")}=>${c.kept}`)
             // `V1_ONLY_TOOLS` is passed as the reclaim set: a triple naming a
             // retired action can only have come from an earlier boot, and a
             // permission rule for a tool the host has never heard of reads as a
@@ -920,6 +954,7 @@ export const v2Personality: V2Plugin = {
               agents_resolved_in_request: resolvedAgentIds().join(","),
               agents_default: agentsDefault,
               agents_unmapped: [...unmappedActions].join(" "),
+              agents_merged_conflicts: [...mergeConflicts].join(" "),
               agents_normalized: true,
               // Is "all six missing" the host having no roles, or the callback
               // firing before it loaded them?  Those need different fixes and the
@@ -956,6 +991,11 @@ export const v2Personality: V2Plugin = {
     }
     if (unmappedActions.size) {
       notes.push(`白名单里这些键在 v2 没有对应动作，已如实丢弃：${[...unmappedActions].join(",")}`)
+    }
+    if (mergeConflicts.size) {
+      notes.push(
+        `白名单里同一 v2 动作由多个键声明且效果不同，已按更严者（deny > ask > allow）合并：${[...mergeConflicts].join(",")}`,
+      )
     }
     if (escalateShellAsk) {
       notes.push(
@@ -1357,6 +1397,21 @@ export const v2Personality: V2Plugin = {
       shell_timeout_clamped: shellTimeout.report.clamped,
       shell_timeout_foreign_skipped: shellTimeout.report.foreignSkipped,
       shell_timeout_threw: shellTimeout.report.threw,
+      // Nested-CLI refusal: `seen` counts every Team shell creation the guard examined
+      // (the liveness signal), so `seen:0` reads as "nothing to judge", never "blocked 0".
+      cli_guard_seen: cliGuard.report.seen,
+      cli_guard_refused: cliGuard.report.refused,
+      cli_guard_allowed_management: cliGuard.report.allowedManagement,
+      cli_guard_allowed_sandbox: cliGuard.report.allowedSandbox,
+      cli_guard_foreign_skipped: cliGuard.report.foreignSkipped,
+      cli_guard_unknown_skipped: cliGuard.report.unknownSkipped,
+      cli_guard_no_agent_skipped: cliGuard.report.noAgentSkipped,
+      cli_guard_threw: cliGuard.report.threw,
+      cli_guard_disabled: cliGuard.report.disabled,
+      cli_guard_seam: cliGuard.report.seam,
+      cli_guard_rows: cliGuard.report.rows,
+      cli_guard_row_failed: cliGuard.report.rowFailed,
+      cli_guard_note: shellCliGuardSummary(cliGuard.report),
       // (a) The PLAN, not our hook's own cut.  `session.report.removed` counts what
       // THIS layer deleted from `event.tools`, and on a live host that is 0 because
       // the permission layer already excluded the denied names before the request
@@ -1581,6 +1636,11 @@ export const v2Personality: V2Plugin = {
         default_agent_check: defaultAgentEnabled ? defaultAgentCheck.state : "opt-out",
         default_agent_missing: defaultAgentCheck.state === "missing-role" ? defaultAgentCheck.defaultAgent ?? "" : "",
         env_protect: envProtectMode,
+        // Seam verdict only — the COUNTERS stay off the boot row on purpose (same trap
+        // the http observation documents: a boot row carrying `seen:0` would become the
+        // row `tm_stats` reads, making "fired N times" unreachable). The stats section
+        // reads the newest row that actually carries `cli_guard_seen`.
+        cli_guard_seam: cliGuard.report.seam,
         note: notes.join(" · "),
       })
     } catch {
@@ -1652,6 +1712,21 @@ export const v2Personality: V2Plugin = {
           shell_timeout_clamped: shellTimeout.report.clamped,
           shell_timeout_foreign_skipped: shellTimeout.report.foreignSkipped,
           shell_timeout_threw: shellTimeout.report.threw,
+          // Nested-CLI refusal — the same field set as `observationCounters` (n8: a field
+          // only the spread carries can silently drift out of this row).
+          cli_guard_seen: cliGuard.report.seen,
+          cli_guard_refused: cliGuard.report.refused,
+          cli_guard_allowed_management: cliGuard.report.allowedManagement,
+          cli_guard_allowed_sandbox: cliGuard.report.allowedSandbox,
+          cli_guard_foreign_skipped: cliGuard.report.foreignSkipped,
+          cli_guard_unknown_skipped: cliGuard.report.unknownSkipped,
+          cli_guard_no_agent_skipped: cliGuard.report.noAgentSkipped,
+          cli_guard_threw: cliGuard.report.threw,
+          cli_guard_disabled: cliGuard.report.disabled,
+          cli_guard_seam: cliGuard.report.seam,
+          cli_guard_rows: cliGuard.report.rows,
+          cli_guard_row_failed: cliGuard.report.rowFailed,
+          cli_guard_note: shellCliGuardSummary(cliGuard.report),
           note_pushed: session.report.notePushed,
           compaction_lines: session.report.compactionLines,
           // #49 feature 4: 拆分任务 — the same counter set as the surface row.

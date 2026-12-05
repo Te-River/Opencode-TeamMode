@@ -164,6 +164,8 @@ export interface TmConfig {
   sessionInstructions: "on" | "off"
   /** 宿主内建命名空间工具（automation_* / opencode_*）角色门禁；`off` = 不注册该门禁。 */
   hostNamespaceGate: "on" | "off"
+  /** 会话内 CLI 拦截（宿主 shell create.before）；`off` = 完全不注册该钩子。 */
+  nestedCliGuard: "on" | "off"
 }
 
 /** The registry's defaults, keyed by canonical key.  Derived from

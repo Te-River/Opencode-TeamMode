@@ -1238,6 +1238,157 @@ assert.ok(
 )
 console.log("   OK (names mapped, dead keys reported, ask escalation honest, idempotent)")
 
+console.log("5b. the permission ACTION merge — one triple per action, strictest effect wins (2.4.5 measured)")
+{
+  const { triplesFromAgentPermission } = await import("./dist/host/v2-permissions.js")
+  const project = (permission, agentName) =>
+    triplesFromAgentPermission(permission, agentName ? { agentName } : {})
+
+  // (a) DEAD RULES AT ZERO.  A `write` TOOL call reaches permission.evaluate as
+  // action `edit` (2.4.5 real session: `guard_actions … edit=18`, never `write`),
+  // and the official action table has no `write`/`patch` either — a triple under
+  // those names is a rule the host never evaluates.  Both matrix keys must
+  // collapse onto ONE `edit` triple; two would leave the outcome to rule order.
+  for (const id of Object.keys(agents)) {
+    const { triples } = project(agents[id].permission, id)
+    assert.equal(
+      triples.filter((t) => t.action === "write").length,
+      0,
+      `${id}: no triple under the dead action name \`write\``,
+    )
+    assert.equal(
+      triples.filter((t) => t.action === "patch").length,
+      0,
+      `${id}: no triple under the dead action name \`patch\``,
+    )
+    const edits = triples.filter((t) => t.action === "edit")
+    assert.equal(
+      edits.length,
+      1,
+      `${id}: exactly ONE \`edit\` triple (write + apply_patch both collapse here)`,
+    )
+    // (c) THE REGRESSION PIN.  An `apply_patch` back in NEVER_ALLOWED would put a
+    // `deny` under the SAME action as the grant -> merge -> `edit: deny`, and the
+    // three roles that carry the file tool would lose it with no symptom.  The
+    // NEVER_ALLOWED array is module-private, so the observable effect is pinned
+    // instead of the array: the exported matrix must carry NO apply_patch key, and
+    // the merged edit effect must equal the matrix's own edit grant.
+    assert.ok(
+      !("apply_patch" in agents[id].permission),
+      `${id}: the matrix carries NO apply_patch key — re-adding it to NEVER_ALLOWED would merge into edit:deny`,
+    )
+    assert.equal(
+      edits[0].effect,
+      agents[id].permission.edit,
+      `${id}: the merged \`edit\` effect mirrors the matrix's own grant (${agents[id].permission.edit})`,
+    )
+  }
+  // The same facts through the LIVE boot merge, not only the pure projection.
+  for (const id of Object.keys(agents)) {
+    const booted = fake.agents.get(id).permissions
+    const edits = booted.filter((p) => p.action === "edit")
+    assert.equal(edits.length, 1, `${id}: the booted config has exactly one edit rule`)
+    assert.equal(edits[0].effect, agents[id].permission.edit, `${id}: …and the boot kept the matrix's effect`)
+    assert.ok(
+      !booted.some((p) => p.action === "write" || p.action === "patch"),
+      `${id}: the booted config carries no dead action`,
+    )
+  }
+
+  // (b) STRICTER COLLISION WINS.  Pure table: declaration order must NOT decide,
+  // deny > ask > allow, and an agreeing collision is not a conflict.
+  const only = (permission) => {
+    const { triples } = project(permission)
+    assert.equal(triples.length, 1, `one triple for ${JSON.stringify(permission)}`)
+    return triples[0]
+  }
+  assert.equal(only({ edit: "allow", write: "allow" }).effect, "allow", "agreement: allow")
+  assert.equal(only({ edit: "allow", write: "deny" }).effect, "deny", "allow + deny = deny")
+  assert.equal(
+    only({ write: "deny", edit: "allow" }).effect,
+    "deny",
+    "…the same when the keys are declared in the other order",
+  )
+  assert.equal(only({ edit: "ask", write: "allow" }).effect, "ask", "ask + allow = ask")
+  assert.equal(only({ edit: "deny", write: "ask" }).effect, "deny", "deny + ask = deny")
+  assert.equal(
+    only({ apply_patch: "allow", edit: "allow" }).action,
+    "edit",
+    "apply_patch rides the same mapping — never a `patch` action",
+  )
+
+  const conflictOf = (permission) => project(permission).conflicts
+  assert.deepEqual(
+    conflictOf({ edit: "allow", write: "deny" }),
+    [{ action: "edit", effects: ["allow", "deny"], kept: "deny" }],
+    "the collision is RETURNED (action, both effects in declaration order, kept effect)",
+  )
+  assert.deepEqual(
+    conflictOf({ write: "deny", edit: "allow" }),
+    [{ action: "edit", effects: ["deny", "allow"], kept: "deny" }],
+    "…and only the effects array follows declaration order, never the verdict",
+  )
+  assert.deepEqual(conflictOf({ edit: "allow", write: "allow" }), [], "an agreeing collision is not a conflict")
+  assert.deepEqual(conflictOf(agents.Team.permission), [], "the shipped lead matrix has NO collision at all")
+
+  // (d) THE BOOT ROW.  `agents_merged_conflicts` rides the `v2-agents`
+  // personality row written inside the transform callback (NOT `v2-boot`), so a
+  // real collision is synthesized by temp-flipping the exported lead matrix's
+  // `write` key and read back from a fresh trajectory root; finally restores it.
+  {
+    const root = workspace("perm-conflict")
+    const tjRoot = path.join(root, "tj")
+    writeCfg({ trajectoryDir: tjRoot, dynamicTail: "off" })
+    const savedWrite = agents.Team.permission.write
+    const isolated = allAgents.map((a) => ({ ...a, permissions: [] }))
+    try {
+      agents.Team.permission.write = "deny"
+      const dir = workspace("perm-conflict-ws")
+      const f = makeFakeCtx({ directory: dir, agents: isolated })
+      const b = await withCapturedConsole(() => plugin.setup(f.ctx))
+      assert.equal((b.errors ?? []).length, 0, `a colliding matrix still boots: ${(b.errors ?? []).join(" | ")}`)
+      const row = readDeathRows(tjRoot).filter((e) => e.step_id === "v2-agents").pop()
+      assert.ok(row, "the boot-time `v2-agents` row is written")
+      assert.equal(
+        row.agents_merged_conflicts,
+        "edit:allow+deny=>deny",
+        `the boot row NAMES the collision instead of letting key order decide (got ${JSON.stringify(row.agents_merged_conflicts)})`,
+      )
+      const merged = f.agents.get("Team").permissions.filter((p) => p.action === "edit")
+      assert.equal(merged.length, 1, "the merged matrix still carries exactly one edit triple")
+      assert.equal(merged[0].effect, "deny", "…with the stricter effect kept")
+      await b.value?.()
+    } finally {
+      agents.Team.permission.write = savedWrite
+      clearCfg()
+    }
+  }
+
+  // (e) THE GENERATED ROLE FILES.  gen-v2-config projects the same triples into
+  // `agents/*.md`; a dead action or a second edit there is a rule the installer
+  // ships to the user.  Fresh temp dir, the same script group 8 runs.
+  {
+    const genRoot5 = workspace("perm-gen")
+    const genScript = fileURLToPath(new URL("./scripts/gen-v2-config.mjs", import.meta.url))
+    execFileSync(process.execPath, [genScript, "--dir", genRoot5], { encoding: "utf8" })
+    for (const id of Object.keys(agents)) {
+      const md = fs.readFileSync(path.join(genRoot5, "agents", `${id}.md`), "utf8")
+      const countAction = (name) =>
+        (md.match(new RegExp(`^\\s+- action: ${JSON.stringify(name)}$`, "gm")) ?? []).length
+      assert.equal(countAction("write"), 0, `${id}.md carries no \`write\` action`)
+      assert.equal(countAction("patch"), 0, `${id}.md carries no \`patch\` action`)
+      assert.equal(countAction("edit"), 1, `${id}.md carries exactly one \`edit\` action`)
+      const editEffect = md.match(/- action: "edit"\s*\n\s+resource: "\*"\s*\n\s+effect: "(\w+)"/)?.[1]
+      assert.equal(
+        editEffect,
+        agents[id].permission.edit,
+        `${id}.md keeps the matrix's edit effect (${agents[id].permission.edit})`,
+      )
+    }
+  }
+}
+console.log("   OK (no dead write/patch action on any role or generated file; one edit each, effect = the matrix's grant; stricter collision wins in both declaration orders; the boot row names the real collision)")
+
 console.log("6. the gaps are said out loud")
 const bare = makeFakeCtx({ directory: ws, agents: [] })
 const second = await withCapturedConsole(() => plugin.setup(bare.ctx))
@@ -7215,6 +7366,254 @@ console.log("46. 2.4.4 三处修复的验收锚 — 已落地的钉成契约，�
   console.log(`   · 本组共 ${fails.length} 条未满足：${fails.map((f) => f.split(" ")[0]).join(", ") || "无"}`)
   assert.deepEqual(fails, [], `验收锚未满足（${fails.length} 条）：\n  ${fails.join("\n  ")}`)
   console.log("   OK (every 2.4.4 anchor satisfied: unshaped pass+count, output-verb writes refused, afterUnrefused split, capped key tally, fired>0 row selection, unmatched-tag counter wired, refusal reaches the probe)")
+}
+
+// ---------------------------------------------------------------------------
+// 47. NESTED-CLI REFUSAL at the host's shell-creation seam — the decision table
+//     (pure), the three registration states, fail-open on a thrown analysis, the
+//     config key, and the tm_stats sentences that must never collapse.
+// ---------------------------------------------------------------------------
+console.log("47. 会话内嵌套 CLI 拦截 — create.before 判定表、注册三态、分析抛错放行、配置键、tm_stats 三态文案")
+{
+  const {
+    applyV2ShellCliGuard,
+    classifyNestedCliCommand,
+    splitCommandSegments,
+    shellCliGuardSummary,
+    NESTED_CLI_BASENAMES,
+  } = await import("./dist/host/v2-shell-cli-guard.js")
+  const { nestedCliGuardLines } = await import("./dist/tm/stats.js")
+  const { CONFIG_KEYS, RED_LINE_EXEMPT_KEYS } = await import("./dist/tm/config-layers.js")
+  const { resolveConfig } = await import("./dist/tm/config.js")
+
+  // ① the roster is ONE list, and it is the five CLIs the product names
+  assert.deepEqual(
+    [...NESTED_CLI_BASENAMES],
+    ["opencode", "opencode-cli", "claude", "codex", "gemini"],
+    "the banned-CLI roster is the five documented basenames",
+  )
+
+  // ② the decision table — pure, total; a refusal anywhere in the command wins
+  const table = [
+    ["opencode run --agent team", "refuse", "opencode"],
+    ["opencode-cli run --standalone --model nope/nope", "allow-sandbox", "opencode-cli"],
+    ['opencode plugin update "@te-river/opencode-team-mode@latest"', "allow-management", "opencode"],
+    ["opencode plugin list --builtin", "allow-management", "opencode"],
+    ["cmd /c opencode run", "refuse", "opencode"],
+    ["npm test && opencode run", "refuse", "opencode"],
+    ["claude -p hi", "refuse", "claude"],
+    ["echo opencode", "allow", ""],
+    ["FOO=1 codex exec", "refuse", "codex"],
+    ["opencode --standalone run", "refuse", "opencode"],
+    ["opencode run && opencode plugin list", "refuse", "opencode"],
+  ]
+  for (const [cmd, verdict, cli] of table) {
+    const got = classifyNestedCliCommand(cmd)
+    assert.equal(got.verdict, verdict, `判定表：${JSON.stringify(cmd)} → ${verdict}（实际 ${got.verdict}）`)
+    assert.equal(got.cli, cli, `判定表：${JSON.stringify(cmd)} 的 cli basename`)
+  }
+  // non-string inputs answer a verdict instead of throwing (the "total" contract)
+  for (const weird of [undefined, null, 42, {}, [], true]) {
+    assert.equal(classifyNestedCliCommand(weird).verdict, "allow", `非字符串输入 ${String(weird)} 答 allow 而不是抛`)
+  }
+  // quotes protect separators; an env assignment does not hide the executable
+  assert.deepEqual(
+    splitCommandSegments('echo "a && b" && opencode run'),
+    [["echo", "a && b"], ["opencode", "run"]],
+    "引号里的 && 不是分段点（引号包裹不能成为绕过）",
+  )
+
+  // ③ the three registration states, each its own fact
+  const makeBag = () => {
+    const calls = []
+    const disposals = []
+    return {
+      calls,
+      disposals,
+      ctx: {
+        shell: {
+          hook: (name, cb) => {
+            calls.push({ name, cb })
+            return Promise.resolve({ dispose: async () => { disposals.push(name) } })
+          },
+        },
+      },
+    }
+  }
+  const scopeOf = (verdict) => ({
+    names: new Set(),
+    isOurs: () => verdict === "ours",
+    decide: () => verdict,
+    learn: () => {},
+    agentOf: () => "",
+    report: { ours: 0, foreign: 0, unknown: 0 },
+    count: (v) => v,
+  })
+  {
+    // config off = register NOTHING (the user exit, never a seam failure)
+    const bag = makeBag()
+    const g = applyV2ShellCliGuard(bag.ctx, { enabled: false, scope: scopeOf("ours") })
+    assert.equal(g.registrations.length, 0, "nestedCliGuard=off：注册数 0")
+    assert.equal(bag.calls.length, 0, "…ctx.shell.hook 一次都没被调用（不是注册后失效）")
+    assert.equal(g.report.seam, "off", "…seam=off，不冒充 missing/register-failed")
+    assert.equal(g.report.disabled, true)
+    assert.doesNotThrow(() => g.fire({ command: "opencode run", agent: "team" }), "off 时 fire 是空操作，不拒绝")
+    assert.match(shellCliGuardSummary(g.report), /nestedCliGuard=off/, "摘要说清这是用户配置的出口")
+  }
+  {
+    // no ctx.shell.hook = seam missing, and registration must not throw
+    for (const ctx of [{}, { shell: {} }, { shell: { hook: "not-a-function" } }, null, undefined]) {
+      const g = applyV2ShellCliGuard(ctx, { scope: scopeOf("ours") })
+      assert.equal(g.report.seam, "missing", `没有 shell.hook 时 seam=missing（${JSON.stringify(ctx)}）`)
+      assert.equal(g.registrations.length, 0, "…没有任何注册")
+    }
+    const g = applyV2ShellCliGuard({}, { scope: scopeOf("ours") })
+    assert.match(shellCliGuardSummary(g.report), /不存在/, "摘要说「不存在」，不是「拦住了 0 次」")
+  }
+  {
+    // a synchronous throw from the host at registration time
+    const g = applyV2ShellCliGuard({ shell: { hook: () => { throw new Error("host refuses") } } }, { scope: scopeOf("ours") })
+    assert.equal(g.report.seam, "register-failed", "注册抛错 → register-failed")
+  }
+  {
+    // an ASYNC rejection is a write the host did not accept — still reported
+    const g = applyV2ShellCliGuard({ shell: { hook: () => Promise.reject(new Error("async nope")) } }, { scope: scopeOf("ours") })
+    await new Promise((r) => setTimeout(r, 5))
+    assert.equal(g.report.seam, "register-failed", "异步注册被拒也落到 register-failed，不成为未处理 rejection")
+  }
+
+  // ④ the hook body: refusal is a THROW, the row carries the basename and never the command line
+  {
+    const bag = makeBag()
+    const rows = []
+    const g = applyV2ShellCliGuard(bag.ctx, { scope: scopeOf("ours"), onRow: (r) => rows.push(r) })
+    assert.equal(g.report.seam, "ok")
+    assert.equal(bag.calls[0]?.name, "create.before", "注册在宿主 shell 的 create.before 缝上")
+    assert.throws(
+      () => g.fire({ command: "opencode run --agent team", agent: "Team", sessionID: "ses_cli" }),
+      /create\.before/,
+      "命中被禁 CLI 时抛错拒绝，句子点名他拦在哪一步",
+    )
+    let msg = ""
+    try {
+      g.fire({ command: "opencode run --agent team --model secret-model", agent: "team", sessionID: "ses_cli" })
+    } catch (e) {
+      msg = String(e?.message ?? e)
+    }
+    assert.match(msg, /--standalone/, "拒绝句给出沙箱 boot 出口")
+    assert.match(msg, /opencode plugin (add|list|check|update|remove)/, "拒绝句给出管理命令出口")
+    assert.ok(!msg.includes("--agent team"), "拒绝句不回显命令行（R6：诊断只到 basename）")
+    assert.deepEqual(rows[0], { event: "refused", agent: "team", cli: "opencode" }, "轨迹行只有 agent + basename")
+    assert.ok(!JSON.stringify(rows).includes("secret-model"), "轨迹里也没有命令行")
+    assert.equal(g.report.refused, 2, "每次命中都计数")
+    await g.registrations[0].dispose()
+    assert.deepEqual(bag.disposals, ["create.before"], "dispose 释放的是宿主给的注册")
+
+    // the two allowed classes are counted separately, and plain non-CLI stays quiet
+    const g2 = applyV2ShellCliGuard(makeBag().ctx, { scope: scopeOf("ours") })
+    g2.fire({ command: "opencode plugin list --builtin", agent: "team", sessionID: "s" })
+    g2.fire({ command: "opencode-cli run --standalone --model nope/nope", agent: "team", sessionID: "s" })
+    g2.fire({ command: "echo hi", agent: "team", sessionID: "s" })
+    assert.equal(g2.report.allowedManagement, 1, "管理命令放行计数")
+    assert.equal(g2.report.allowedSandbox, 1, "沙箱 boot 放行计数")
+    assert.equal(g2.report.seen, 3, "三次 shell 创建都被看到")
+    assert.equal(g2.report.refused, 0)
+    assert.match(shellCliGuardSummary(g2.report), /管理命令放行 1/, "摘要分开报两类放行")
+  }
+
+  // ⑤ scope first: foreign / unknown / nameless are counted and LEFT ALONE
+  {
+    const foreign = applyV2ShellCliGuard(makeBag().ctx, { scope: scopeOf("foreign") })
+    foreign.fire({ command: "opencode run", agent: "build", sessionID: "s" })
+    assert.equal(foreign.report.foreignSkipped, 1, "非 Team 会话只计数")
+    assert.equal(foreign.report.seen, 0, "…不判定")
+    const unknown = applyV2ShellCliGuard(makeBag().ctx, { scope: scopeOf("unknown") })
+    unknown.fire({ command: "opencode run", sessionID: "s" })
+    assert.equal(unknown.report.unknownSkipped, 1, "unknown ≠ ours，跳过并计数")
+    assert.equal(unknown.report.refused, 0, "…绝不拦")
+    const nameless = applyV2ShellCliGuard(makeBag().ctx, { scope: scopeOf("ours") })
+    nameless.fire({ command: "opencode run", sessionID: "s" })
+    assert.equal(nameless.report.noAgentSkipped, 1, "没有角色名就记无名跳过")
+    assert.equal(nameless.report.refused, 0, "…不猜角色，不拦")
+  }
+
+  // ⑥ fail-OPEN on a thrown analysis, fail-STRICT on the refusal itself
+  {
+    const poisoned = { get command() { throw new Error("analysis boom") } }
+    const g = applyV2ShellCliGuard(makeBag().ctx, { scope: scopeOf("ours") })
+    assert.doesNotThrow(() => g.fire(poisoned), "分析抛错必须放行（fail-open）")
+    assert.equal(g.report.threw, 1, "…并计数 threw")
+    assert.equal(g.report.refused, 0, "…抛错不是一次拒绝")
+    // a broken trajectory sink does not resurrect a refused call
+    const g2 = applyV2ShellCliGuard(makeBag().ctx, { scope: scopeOf("ours"), onRow: () => { throw new Error("disk full") } })
+    assert.throws(() => g2.fire({ command: "claude -p hi", agent: "tester", sessionID: "s" }), /claude/)
+    assert.equal(g2.report.rowFailed, 1, "轨迹写失败单独计数")
+    assert.equal(g2.report.refused, 1, "没记下来不是没拒绝")
+  }
+
+  // ⑦ the config key drives the registration — through the real setup, not a text read
+  {
+    const spec = CONFIG_KEYS.find((k) => k.key === "nestedCliGuard")
+    assert.ok(spec, "nestedCliGuard 在注册表里")
+    assert.equal(spec.default, "on", "默认 on")
+    assert.deepEqual(spec.enum, ["on", "off"], "on/off 枚举")
+    assert.ok(!spec.redLine && !RED_LINE_EXEMPT_KEYS.includes("nestedCliGuard"), "非红线：项目层可设，出口是配置决定")
+    assert.equal(resolveConfig({}).nestedCliGuard, "on", "resolveConfig({}) 默认 on")
+    assert.equal(resolveConfig({ nestedCliGuard: "off" }).nestedCliGuard, "off", "…显式 off 生效")
+    const v2src = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "src", "host", "v2.ts"), "utf8")
+    assert.match(v2src, /enabled:\s*cfg\.nestedCliGuard !== "off"/, "注册由配置键驱动")
+    assert.match(v2src, /step_id: "cli-guard"/, "命中写 cli-guard 轨迹行")
+    assert.match(v2src, /cli_guard_seen/, "surface/shutdown 行带上计数")
+
+    const bootWith = async (name, cfg) => {
+      clearCfg()
+      if (cfg) writeCfg(cfg)
+      const f = makeFakeCtx({ directory: workspace(name), agents: allAgents })
+      const boot = await withCapturedConsole(() => plugin.setup(f.ctx))
+      return { f, dispose: boot.value }
+    }
+    const on = await bootWith("cli-guard-on", null)
+    try {
+      assert.ok(on.f.hookNames().includes("shell.create.before"), "默认配置下 create.before 真的注册到宿主缝上")
+      await assert.rejects(
+        on.f.hook("shell.create.before").fire({ command: "opencode run --agent team", agent: "team", sessionID: "ses_cli_e2e" }),
+        /拦截|create\.before/,
+        "通过真实 setup 装配的钩子拒绝一次会话内 opencode run",
+      )
+      await on.f.hook("shell.create.before").fire({ command: "opencode plugin list --builtin", agent: "team", sessionID: "ses_cli_e2e" })
+    } finally {
+      await on.dispose()
+    }
+    const off = await bootWith("cli-guard-off", { nestedCliGuard: "off" })
+    try {
+      assert.ok(!off.f.hookNames().includes("shell.create.before"), "nestedCliGuard=off：钩子根本不注册")
+    } finally {
+      await off.dispose()
+      clearCfg()
+    }
+  }
+
+  // ⑧ tm_stats: 「没有输入 / 拦了 0 次 / 没地方拦 / 用户关掉」 are four different sentences
+  {
+    const noInput = nestedCliGuardLines({ cli_guard_seen: 0, cli_guard_refused: 0, cli_guard_seam: "ok" }).join(" ")
+    const zeroBlocked = nestedCliGuardLines({ cli_guard_seen: 4, cli_guard_refused: 0, cli_guard_seam: "ok" }).join(" ")
+    const noSeam = nestedCliGuardLines({ cli_guard_seam: "missing" }).join(" ")
+    const offKey = nestedCliGuardLines({ cli_guard_seam: "off", cli_guard_disabled: true }).join(" ")
+    assert.match(noInput, /没有输入可判定/, "seen=0 是「没有输入可判定」")
+    assert.match(zeroBlocked, /拒绝 0/, "seen>0 且 refused=0 才是「拦了 0 次」")
+    assert.match(noSeam, /根本没有地方拦/, "seam=missing 是「没地方拦」")
+    assert.match(offKey, /用户配置的出口/, "off 是用户出口，不是故障")
+    const all = [noInput, zeroBlocked, noSeam, offKey]
+    assert.equal(new Set(all).size, 4, "四种事实四句文案，互不相同")
+    assert.deepEqual(nestedCliGuardLines({}), [], "没有 cli_guard 字段的旧行不渲染、不发明判定")
+    const summaries = [shellCliGuardSummary({ disabled: true }), shellCliGuardSummary({ seam: "missing", seen: 0 }), shellCliGuardSummary({ seam: "ok", seen: 0 })]
+    assert.equal(new Set(summaries).size, 3, "surface/shutdown 的三态摘要也互不相同")
+    // the section itself: tm_stats must SHOW the guard's verdict, not only hold the renderer
+    const statsSrc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "src", "tm", "stats.ts"), "utf8")
+    assert.match(statsSrc, /### 会话内 CLI 拦截（宿主 shell create\.before）/, "tm_stats 有这个独立小节")
+    assert.match(statsSrc, /nestedCliGuardLines\(cliRow\)/, "小节内容来自本行渲染器，而不是另一份手写判断")
+  }
+  console.log("   OK (roster one list; 11-row decision table + non-string inputs + quote protection; off/missing/register-failed distinct; refusal throws with exits and no command line; foreign/unknown/nameless skipped and counted; analysis throw fail-open; config key drives the boot; tm_stats four-way wording)")
 }
 
 // B5: the group count is DERIVED from the numbered group headers this file

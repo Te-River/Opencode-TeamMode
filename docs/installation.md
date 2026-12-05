@@ -34,15 +34,18 @@
 > 会话的 `background` 改写成 `false`。本页描述的那份冻结 v1 保持它当年的语义：v1 上 `off` 仍是
 > 把整个 R6 面关掉。请把下面的句子读成 v1 时代的描述，而不是指令。
 
-> **This page is the OpenCode 1.18.x path.** On OpenCode 2.x a plugin cannot create an
-> agent, so the roles and the six `/team-*` commands have to be generated into
+> **This page is the OpenCode 1.18.x path.** On OpenCode 2.x a plugin *can* register an
+> agent at runtime, but this package's contract is the generated files (explicit permissions;
+> runtime registration surviving the config merge is unverified), so the roles and the six
+> `/team-*` commands have to be generated into
 > `~/.config/opencode/agents/` and `commands/` (seven roles on the current line — the
 > seventh is `computerUser`) — that flow is its own page:
 > **[installation-v2.md](./installation-v2.md)**. Check `opencode --version` first;
 > following the wrong one leaves Team half-installed (the plugin loads, the roles do not
 > exist).
 >
-> **本页是 1.18.x 的装法。** OpenCode 2.x 上插件不能创建 agent，角色和六条 `/team-*`
+> **本页是 1.18.x 的装法。** OpenCode 2.x 上插件能在 runtime 注册 agent，但本包的契约是生成出来的
+> 文件（权限显式可评审；runtime 注册能否活过配置合并尚未验证），所以角色和六条 `/team-*`
 > 命令必须生成到 `~/.config/opencode/agents/` 与 `commands/`（当前那条线是七个角色——第七个是
 > `computerUser`）——那一套单独写在
 > **[installation-v2.md](./installation-v2.md)**。先跑 `opencode --version` 再选：走错页面会

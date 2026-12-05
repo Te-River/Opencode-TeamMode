@@ -237,6 +237,13 @@ describe) is listed as `team-mode`, which is that FILE's basename, while an npm 
 listed verbatim as `@te-river/opencode-team-mode@latest`. A `plugins` entry pointing at a
 local directory also listed itself as `team-mode` — the loaded plugin's own id.
 
+**2026-12-05 · 2.4.5 实测：`.opencode/plugins/` 自动发现生效；2.0.16 的否定结论作废.** 把
+`discover-probe.js` 放进 `<workspace>/.opencode/plugins/`，2.4.5 的 boot 打出
+`loading plugin id=…discover-probe.js entrypoint=…`，插件执行并写了自己的日志——所以
+`docs/research/agent-data-exchange.md:112` 记的「放进 `<workspace>/.opencode/plugins/*.mjs`
+没有被加载（2.0.16，三轮无一条日志）」只属于那个 build 与布局，不是契约。本节与 §1 的
+`ConfigPluginSource.scan` 只描述 `config.plugins` 这一条路径，**不构成对目录发现的否定**。
+
 The mechanism is inferred, the consequence is not: **the row name cannot tell you which
 spelling is installed**, because a file named `team-mode.js` and a package whose id is
 `team-mode` print identically. Two rows that look like one plugin may be two loads, and

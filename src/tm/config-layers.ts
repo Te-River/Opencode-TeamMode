@@ -206,6 +206,7 @@ export const CONFIG_KEYS: readonly ConfigKeySpec[] = [
   { key: "sessionInstructions", type: "string", default: "on", enum: ["on", "off"], doc: "把易变上下文（状态卡/窗口/重试指令/拆分建议）写成宿主的 keyed session instructions（2.2.0+：不破缓存、跨压缩存活、不额外起一轮）；宿主没有该缝时自动回退到 system 注入。off = 不注册该层，走 system。" },
   { key: "subagentConcurrency", type: "number", default: 8, min: -1, max: 100, doc: "子代理并发上限（running + 在飞派发）；0 = 不限；负值无效，回落默认 8（不夹到 0——0 是“不限”，一个笔误不该把上限关掉）。" },
   { key: "hostNamespaceGate", type: "string", default: "on", enum: ["on", "off"], doc: "宿主内建命名空间工具（automation_* / opencode_*）的角色门禁：on = 按工具名的动词形状判定，六个专家的状态变更调用被拒（读动词与形状未知名七个角色都放行）；off = 完全不注册该门禁钩子。只管这一层角色收窄，不影响也不放宽 R6 环境防护与网络地址红线。" },
+  { key: "nestedCliGuard", type: "string", default: "on", enum: ["on", "off"], doc: "会话内 CLI 拦截：on = 在宿主 shell 创建（create.before）处拒绝 Team 会话里嵌套启动 opencode / opencode-cli / claude / codex / gemini（按每个命令分段的首个可执行 token 判定）；管理命令（opencode plugin add|list|check|update|remove）与文档化零 token 沙箱 boot（--standalone 且 --model nope/nope / --model=nope/nope）放行。off = 完全不注册该钩子（用户出口）。非红线，项目文件可设；只管我们自己的会话，build/plan 不碰，也不影响 R6 与网络地址红线。" },
   // ---- RED-LINE knobs: honored ONLY in the global file (D1) ----
   {
     key: "envProtect",

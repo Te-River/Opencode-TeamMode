@@ -258,10 +258,11 @@ export function sessionApiOf(client: unknown): SessionApi | null {
 }
 
 /** What the host's own `session.get` said about ONE session, reduced to the facts that can
- *  settle a row.  Measured on 2.1.4: `ctx.session.get({sessionID})` returns
- *  `{id, projectID, agent, model, cost, tokens, outcome, time:{created, updated, idle, viewed},
- *  title, permissions, location}` — `time.idle` exists exactly when the session has finished
- *  a run, and `outcome` is the host's own word for how it went.
+ *  settle a row.  Measured on 2.4.5 (2026-12-05): `ctx.session.get({sessionID})` returns
+ *  `{cost, id, location, model, projectID, time, tokens}` — there is NO `agent` key, so a
+ *  role can never be read off this record (an earlier note claimed one; it is gone).
+ *  `time.idle` exists exactly when the session has finished a run; `outcome` is read
+ *  defensively because the 2.4.5 key list does not name it either.
  *
  *  `answered:false` means "we could not ask", NEVER "it is still running".  The two lead to
  *  opposite conclusions (fall back to the presumption vs keep 运行中), so they stay separate

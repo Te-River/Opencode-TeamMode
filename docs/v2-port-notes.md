@@ -833,3 +833,129 @@ terminal`（`experimental.automation` = `create/list/delete`，2.4.1 起 Effect/
 `node scripts/gen-v2-config.mjs` 只在 prompt 或权限三元组变更时需要；让代码生效必须更新安装副本
 （`scripts/install.ps1`）并 `opencode service restart`。把 `agents/*.md` 重生成当"部署"是错的，
 把 `dist/` 重建当"到达"也是错的——arrival 的判据仍是宿主自己的 log 行或新 `v2-boot` 轨迹行。
+
+## 2026-12-05 · 2.x 插件**能**注册 agent：官方契约 + 2.4.5 沙箱实测（推翻"不能创建"）
+
+**旧断言是错的，但按本文件头部的规则不回头改写日期条目 `[L]`.** 官方插件文档
+`https://opencode.ai/docs/build/plugins/server` 原文：**"Register a new agent with
+`editor.update`. If the ID already exists, it edits that agent. Otherwise, it creates one…"**，
+以及 **"Register a transform to inspect, create, update, remove, or select the default
+agent."**；接口签名是 `interface AgentEditor { list(); get(id); default(id); update(id, fn);
+remove(id) }`——`update` 本身就是 upsert，"没有 `add`"不等于"不能创建"。本仓此前多处（含
+AGENTS.md 的旧句、本文件 2026-09-25 那节 :71、`docs/research/host-subagent-injection.md:15`）把这两件事读反了；本轮只改
+**当前规则**的措辞，旧条目（含被原样移入本文件的 2026-09-25 快照）按文件头部的规则保留原样，
+作为"当时信了什么"的记录。
+
+**2.4.5 零 token 沙箱实测：创建 → 读回 → 删除全部成功 `[L]`.** 在 `setup` 里
+`ctx.agent.transform(e => e.update("probe-created-245", …))` 之后，
+`ctx.agent.get({agentID:"probe-created-245"})` **返回了被创建的 agent**
+（`{id,name,request:{…},description,mode:"primary",hidden:false,permissions:[…]}`）；
+`editor.remove("probe-created-245")` 也成功。命令侧同类：`ctx.command.transform` 存在。
+
+**同一轮读到的会话面 `[L]`.** `ctx.session.list` 返回 `{data,cursor}`，且会话记录**没有
+`parent` 字段**（父链只能经 `session.get` 或事件取得）；`ctx.session.wait({sessionID})` 存在，
+传一个假 id 报 `Session.NotFoundError`——decode/存储错误正是"调用确实到达宿主"的证据。
+
+**仍未证实的两件事——在真机验证之前，文件才是契约 `[L]`.** ① 插件运行时注册的 agent
+**能否活过配置目录合并、进入真实请求的 agent 清单**：`nope/nope` 沙箱不装配请求，没有观测口径；
+② `editor.default(id)` 调用不抛，但"是否真的改了默认角色"仍无症状层证据。所以本包继续用
+`scripts/gen-v2-config.mjs` 生成 `agents/*.md` / `commands/*.md`：权限矩阵在文件里是显式、
+可评审的，而运行时注册的 agent 默认 `permissions` 是放宽的——不写 permissions 就等于静默的
+安全回退。
+
+## 2026-12-05 — 2.4.5 复核（怀疑式翻新）
+
+> 本节是**新增的日期条目**，不回头改上面的旧条目（文件头部的规则）。来源标记沿用
+> `[B]` 二进制读取 / `[L]` 实机（沙箱或真实会话）/ `[R]` 本仓代码 / `[D]` 官方文档。
+> 本轮全部是 `[L]` + `[D]`，没有新的 `[B]`。
+
+**一句话：** 2.4.5 推翻了四条旧记录（权限 action 名、`.opencode/plugins` 发现、「插件不能弹窗」、
+`prompt` hook 0 次），并补齐了三条已测量但尚未落到规则里的事实（`session.list`/`wait` 形状、
+`read` 的附件口径、完成信封的三种写法）。**旧条目保留原样**，这里是它们之后的翻新。
+
+### 1. 权限 action 名：`write` 工具上报的是 `edit` `[L]`
+
+真实会话的轨迹行是 `guard_actions … edit=18`，整行**没有 `write` 键**；同一会话的 `probe_actions`
+也只有 `edit`。官方 2.4.5 的 action 表（`read / edit / glob / grep / shell / subagent / skill /
+question / webfetch / websearch / external_directory / <server>_<tool> / opencode_*_mcp_resource /
+execute`）同样没有 `write` 和 `patch`。
+
+结论：`v2-permissions.ts` 里 `write` 与 `apply_patch→patch` 的 triple **从未命中，是死规则**；
+`pathGuard` 的 `write` 分支同理（`write` 根本不会以 action 名到达）。这是文档记录，代码修复
+另包；在修复落地前，任何"我们 deny 了 write"的说法都是过度声称。
+
+### 2. `.opencode/plugins/` 自动发现：2.4.5 实测生效 `[L]` + `[D]`
+
+把 `discover-probe.js` 放进 `<workspace>/.opencode/plugins/`，2.4.5 的 boot 日志出现
+`loading plugin id=…discover-probe.js entrypoint=…`，插件**执行并写了自己的日志文件**。
+官方 `https://opencode.ai/v2/docs/plugins/` 也写明 `.opencode/plugins/` 会被自动发现。
+
+因此 `docs/research/agent-data-exchange.md:112` 记的「放进 `<workspace>/.opencode/plugins/*.mjs`
+没有被加载（2.0.16，三轮无一条日志）」**只是那个 build/布局的结果，不是契约**；本文件与
+`docs/research/plugin-loader-contract.md` 里描述 `config.plugins` 的条目只覆盖那一条路径，
+不构成对目录发现的否定（loader 页 §8 已加注）。
+
+### 3. `ctx.permission.assert` 存在："插件不能弹窗"过宽 `[L]` + `[D]`
+
+`ctx.permission.assert` 在 2.4.5 沙箱里 `typeof === "function"`；官方文档称它在 ask 时可向用户
+弹窗。沙箱里对一个**没有匹配 action** 的调用，`assert` **没有返回**（疑似在原地等待应答）——
+这正是"它能到达对话框"的反面证据，但还不是症状层证据。
+
+所以措辞改成三句话：① 2.x 的 **ToolContext 没有 `ask`**（这条仍是硬事实，`askFnOf` 照旧报
+unavailable）；② 插件侧的同意面**可能**是 `ctx.permission.assert`；③ 弹窗行为**待真实回合验证**，
+在此之前受治理调用继续 fail-closed。旧句"v2 gives a plugin no dialog to raise"按此收窄，
+不再是"任何形式的同意面都不存在"。
+
+### 4. `session.hook("prompt")`：旧断言是 2.0.16 的 `[D]` + `[L]`
+
+官方 2.4.5 文档说 `prompt` hook **可变**，且对**真实用户 prompt** 触发；`synthetic` / shell /
+compaction / move 不触发。我们 `2026-09-28` 那节写的 `session.prompt fired 0` 是 **2.0.16 的
+测量**，2.4.5 未复测——它可以继续作为"当时那个宿主不路由"的记录，**不能再被引用为"宿主不提供
+prompt 钩子"**。`session.model.request` 的"6 次但无消息列表"同样只属于那次测量。
+
+### 5. `ctx.session.list` / `wait` 的形状 `[L]`
+
+沙箱插件读回：`ctx.session.list` 返回 **`{data, cursor}`**；会话记录的键是
+`cost, id, location, model, projectID, time, tokens`——**没有父字段**。`ctx.session.wait({sessionID})`
+存在；传一个假 id 报 `Session.NotFoundError`（decode/存储错误 = 调用确实到达宿主）。
+后果：父链只能经 `session.get` 或事件取得，`tm_join` 不得从 list 记录推断父子关系。
+
+### 6. `read` 的边界：工具层与模型层要分开报 `[D]` + `[L]`
+
+官方 `https://opencode.ai/v2/docs/tools/`（2.4.5）：文本分页 2 000 行 / 50 KiB；附件只接受
+PNG / JPEG / GIF / WebP / PDF（≤20 MiB）；其他二进制失败；**PDF 还要求模型本身支持**。
+今日实测：模型对 PDF 报 `this model does not support pdf input`——这是**模型能力拒绝**，不是
+`read` 拒绝。两个失败面必须分开写，否则下一次会把"换模型"误诊成"工具坏了"。
+
+### 7. 完成信封：三种写法 + 单源（已落地）`[R]`
+
+`task` / `subagent` / `background-result` 三种写法由 `HOST_COMPLETION_TAGS`（`src/task-offload.ts`）
+一处识别，`SESSION_ID_SRC` 是唯一的 session-id 文法；`write` 没有 action（与 §1 同一事实）。
+`2026-09-25` 那节记录的 `task_envelopes: 0` 教训仍然成立：**一个匹配器认出 0 条，不等于宿主
+没有信封**，所以 `native_envelopes`（认出）与 `native_offloaded`（改写）必须分开计数。
+
+### 待探针（15 条）与验证配方
+
+> ID 沿用 lead 探针台账的编号。本轮只拿到编号清单，问题按本文件已记录的证据面归位；
+> 若与台账原文有出入，以台账为准。**纪律：** 先沙箱（`nope/nope`，`HOME`/`USERPROFILE`/`TMP`/
+> `TEMP`/`OPENCODE_CONFIG_DIR` 全部重定向 + `TM_STORE_RECLAIM=off`）；沙箱装不了请求、模型与
+> 真实 prompt，所以带"真机"的条目必须逐次经用户批准、并声明会落一条会话；R6 口径照旧——只记
+> 名字/计数/布尔/长度，不落值、路径或命令行。
+
+| ID | 问题 | 验证配方 |
+|---|---|---|
+| A10 | `ctx.permission.assert` 真实语义：弹窗？返回值？超时？ | 沙箱已证"存在 + 无匹配 action 时阻塞"；真实回合对一个 `ask` action 调用它，记录对话框、返回值与耗时。未过验证前文档只写"存在" |
+| A12 | 每个内置工具在 `permission.evaluate` 上报的 action 名（`write→edit` 之外的 `apply_patch` / `edit` / MCP 工具） | 真机一轮 `TM_V2_PROBE` JSONL + 轨迹 `guard_actions`，逐工具触发一次；或对 2.4.5 二进制窗口扫描 tool→action 映射 |
+| A13 | `ctx.session.wait({sessionID})`：何时 resolve、有无超时参数、能否等子会话 | 沙箱插件对自身与假 id 调 `wait`（假 id 已得 `Session.NotFoundError`）；父子腿需真机 |
+| A20 | `ctx.session.list` 的 cursor 语义与覆盖范围（含不含子会话） | 沙箱插件调 `list()` / `list({cursor})`，只记键名、条数、cursor 是否推进；不落记录内容 |
+| A21 | `session.hook("prompt")` 在 2.4.5 的触发与可变性 | 真机一条用户 prompt（需批准），hook 只记 `fired`、parts 数、改写是否生效；`nope/nope` 不装配 prompt，测不了 |
+| A22 | `AgentDraft.default(id)` 是否到达症状层 | 沙箱只证"不抛"；真机看 desktop picker + `default_agent` 文件读回（HTTP 需 `service.json` 凭据，属越界，不碰） |
+| B3 | `.opencode/plugins/` 的发现边界：裸 `.js`/`.mjs`/`.ts`、包目录、workspace vs 全局 config | 沙箱 boot × 4 布局，一次只变一个变量，grep `loading plugin` 行；2.4.5 已验证裸 `.js` 一例 |
+| B4 | 2.4.5 完成信封的实际写法与合成标记 | 真机一次 `background:true` 子代理；或读回一个已存在的父会话 `ctx.session.context`，按 `HOST_COMPLETION_TAGS` 统计命中（不落正文） |
+| B7 | `session.hook("context")` 的 denied-tool 删除在 2.4.5 仍生效 | 真机 `TM_V2_PROBE` 看 `tools_in_request` 名单；沙箱不装配请求，只能 fake-ctx 回放 |
+| B8 | `tool.execute.after` 仍对原生工具触发（offload 覆盖） | 真机一次大文件 `read` / `shell`，看轨迹 `native:` 行与 `probe_target`；2.0.16 的 `native_tokens_saved` 只作历史 |
+| B13 | `session.hook("compaction")` 仍被调用（保命清单） | 真机触发宿主压缩（最贵）；或先查 2.4.5 是否仍暴露 `ctx.session.compact`，沙箱调它观察 hook 是否 fire |
+| B14 | 2.4.5 的事件流名字集合（`session.idle` 等是否改名） | 沙箱插件订阅 `ctx.event.subscribe()`，打印 type 名与计数 30 秒（失败前的事件很少）；真实回合补全 |
+| B19 | keyed session instructions（`ctx.session.instructions.entry.put/list/remove`）在 2.4.5 可用且可读回 | 沙箱插件 put → list → remove，只记键名、字节数、是否抛；零 token |
+| C8 | `read` 附件口径：PNG/JPEG/GIF/WebP 通过、PDF 取决于模型、其他二进制报错 | 官方 `[D]` 已定工具层；真机各读一次小 PNG 与 PDF，分别记录工具层与模型层的错误文本 |
+| C10 | `ctx.storage` 与 `ctx.rpc`（goal）在 2.4.5 的命名空间与能力 | 沙箱插件 `Object.keys` 两个域 + 一次 set/get + `ctx.rpc(opencode.goal)` 的 `get`，只记键名与是否抛，不落值 |

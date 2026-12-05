@@ -78,7 +78,10 @@ const NEVER_ALLOWED = [
   "grep",
   "glob",
   "list",
-  "apply_patch",
+  // NOT `apply_patch`: 2.4.5 has no such tool and its ACTION is `edit`
+  // (`V2_ACTION_NAMES` in src/host/v2-permissions.ts), so a blanket deny here
+  // would merge into `edit: deny` and strip the file tool from every role that
+  // is granted it.  `edit`/`write` below are the real grants.
   "webfetch",
   "websearch",
   "lsp",

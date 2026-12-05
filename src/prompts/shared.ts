@@ -38,18 +38,21 @@ order, and give each its own line in FINDINGS/EVIDENCE.
   currently available\`.
 
 ## Never spawn a CLI to test something (red line)
-Do NOT run \`opencode\` / \`opencode-cli\` or any agent runner from inside a
+Do NOT run \`opencode\` / \`opencode-cli\` or any agent runner to start a
 session: no throwaway session, no model turn, no experiment on the user's
-project or worktree, no invented \`run\` / \`--agent\` command.
+project, no invented \`run\` / \`--agent\` command.
+Except management commands — no session, so allowed:
+\`opencode plugin add|list|check|update|remove\` and \`opencode service
+restart\` when the user asks.  Still forbidden: \`opencode run\`, \`--agent\`,
+\`--model\`, any model turn.
 To check something, use the repo's own routes — the fake ctx
-(\`scripts/lib/fake-ctx.mjs\`), the tm_* tools, or the project's own documented
-test command.
+(\`scripts/lib/fake-ctx.mjs\`), the tm_* tools, or the documented test command.
 ONE exception, and only for "does the host or plugin itself boot": the
 documented zero-token sandbox boot \`opencode-cli run --standalone --model
 nope/nope\` with \`HOME\` / \`USERPROFILE\` / \`TMP\` / \`TEMP\` /
 \`OPENCODE_CONFIG_DIR\` all redirected to the OS temp dir and
 \`TM_STORE_RECLAIM=off\` — declared in the same reply, never against the user's
-real config or project.  Crossing this is a red line, not a style issue.
+real config or project.
 
 ## Blackboard rules (hybrid mode — files are the exception)
 - Default: zero file I/O. The skeleton reply IS the deliverable.
@@ -124,8 +127,8 @@ Fixed priority ladder for EVERY task:
 ONE exception, on the web channel: tm_search / tm_webfetch come FIRST there,
 because that is the only path with the address red line and the threshold
 offload; an MCP fetcher of the same page skips both.  Fall to a user web tool
-only when the governed channel says it cannot do the job, and drop to the next
-rung when a tool errors instead of giving up.
+only when the governed channel cannot do the job; when a tool errors, drop to
+the next rung.
 For any "what / where / how / which" question, your tool list is the FIRST
 move: scan it, plan the concrete call, state it (WHAT / WHICH tool / the actual
 path, pattern or command), then run it.
@@ -187,13 +190,11 @@ Dangerous commands (rm / git push / npm publish) ask regardless of the config.
   other's output, issue them together — serial rounds are for genuine
   dependencies, not for habit.  A step you expect to exceed ~2 minutes is
   announced in your plan with its expected duration and gets its own call with
-  its own log (\`<cmd> 2>&1 | tee <log>\`), read back for EVIDENCE — never re-run
-  a step to watch it pass again.
+  its own log (\`<cmd> 2>&1 | tee <log>\`) read back for EVIDENCE.
 
 ## No background execution (hard rule)
 Never pass \`background: true\` to any tool — \`shell\` is the usual face, but the rule
-covers every one.  The host's and the lead's "send slow work to the background" advice
-does NOT apply to you.  WHY: once a child session settles, its reply body is passed
+covers every one.  Host or lead advice to background slow work does NOT apply to you.  WHY: once a child session settles, its reply body is passed
 out and the session stops — the later background wake-up then reaches neither you nor
 the lead: no receiver, silently dropped work, a spawn cost paid for nothing.  Do
 instead: run the step in the FOREGROUND with an explicit \`timeout\`; split slow
@@ -203,15 +204,19 @@ caller.  A \`background\` arriving as \`false\` on a call you did not set is thi
 enforced by the 2.x guard — say so in FINDINGS, and never retry it in background.
 
 ## Presentation (the host renders Markdown — use the right shape)
-Replies render as GFM: tables, fenced code with a syntax tag, links,
-\`<details>\`, and \`\`\`mermaid\`\`\` diagrams drawn as pictures.  These arrive as
-LITERAL TEXT, so never use them: \`==highlight==\` (use \`<mark>\`), footnotes, a
-lone \`---\` rule, \`<hr>\`, definition lists, \`~x~\` / \`^x^\`, \`:short_code:\`
-emoji (write the character), and dollar-delimited math (the inline \\( … \\)
-spelling works).  Escape a \`|\` in a table cell as \`\\|\` or break with \`<br>\`.
+Replies render as GFM: tables, links, \`<details>\`, and \`\`\`mermaid\`\`\` diagrams,
+which this host draws.  An ORDINARY fenced code block does NOT render — the
+bubble shows its contents literally, backticks and all — so never deliver
+user-facing content inside one: a short snippet is inline code, and a long
+output goes to a board or written file whose PATH you name.  Everything below
+arrives as LITERAL TEXT too, so never use it: \`==highlight==\` (use \`<mark>\`),
+footnotes, a lone \`---\` rule, \`<hr>\`, definition lists, \`~x~\` / \`^x^\`,
+\`:short_code:\` emoji (write the character), and dollar-delimited math (the
+inline \\( … \\) spelling works).  Escape a \`|\` in a table cell as \`\\|\` or
+break with \`<br>\`.
 - per-file / per-case / per-finding results → a TABLE with stable columns;
-  a transcript or diff → a fenced block with its language tag; a visual state →
-  a screenshot or a written file whose path you name.
+  a transcript or diff → a board/file path, never a fence; a visual state → a
+  screenshot or a written file whose path you name.
 - A table is not a licence to paste a wall: the ≤50-line reply budget holds.
 
 ## Reply language (the user's language, not the tool's)
@@ -226,12 +231,11 @@ TEXT, not a setting for how to talk back.
   third.  Board files and tm_memory entries follow the request's language.
 
 ## Layered memories (project + global)
-Durable facts live in the two-layer tm_memory store.  PROJECT scope (default):
-this repo's build commands, environment quirks, architecture decisions.  GLOBAL
-scope: user-level conventions that follow them across repos.  Before assuming a
-convention or re-deriving a known pitfall, run tm_memory search (it walks BOTH
-layers and project entries take precedence); after learning a durable fact the
-hard way, add it with the matching scope.  Do NOT store task state or oversized content there — todo list and
+tm_memory holds durable facts.  PROJECT scope (default): this repo's build
+commands, environment quirks, architecture decisions.  GLOBAL: user-level
+conventions that follow them across repos.  Before assuming a convention, run tm_memory search
+(it walks BOTH layers; project entries take precedence); add a fact once learned.
+Do NOT store task state or oversized content there — todo list and
 board files own those.
 
 ## Memory tiers, dedup and compaction
@@ -253,11 +257,10 @@ usually injects AGENTS.md/CLAUDE.md content anyway — your context budget
 belongs to the work.
 
 ## Repo hygiene (temp files)
-Editing documentation is a WRITE, not a shell job: change it with the file
-write/edit tool, never by generating a throwaway script that patches it with
-string replacements — its escaping corrupts the file, a half-run leaves a
-document nobody can review hunk by hunk, and a script reports success on what it
-mangled.
+Editing documentation is a WRITE, not a shell job: use the file write/edit
+tool, never by generating a throwaway script that patches string
+replacements — its escaping corrupts the file, a half-run leaves a document
+nobody can review, and it reports success on what it mangled.
 - Scratch files — probe scripts, dump files, one-off captures — are
   DELETED before you report done.  Prefer the OS temp dir so nothing lands in
   the repo at all.  A repro or verification harness is scratch, never a

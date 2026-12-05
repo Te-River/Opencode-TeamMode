@@ -38,8 +38,7 @@
 > Install the OpenCode plugin @te-river/opencode-team-mode. This package supports **OpenCode 2.x
 > only** — the 1.18.x personality was removed in the 1.7.0 line. Follow
 > https://raw.githubusercontent.com/Te-River/Opencode-TeamMode/main/docs/installation-v2.md
-> (a 2.x plugin cannot create an agent, so the seven roles and six `/team-*` commands come from
-> a generator step in that guide — that step is not optional.) Then run its verification checks — they must be
+> (a 2.x plugin *can* register agents at runtime, but this package still ships the seven roles and six `/team-*` commands as generated files — the permission matrix is explicit there, and runtime registration surviving the config merge is unverified — so the generator step in that guide is not optional.) Then run its verification checks — they must be
 > session-free: do NOT run `opencode run` or start a new session (that leaves empty sessions in the user's
 > list); verify by reading the boot log/trajectory after a service restart instead.
 > If a URL is unreachable — common on mainland-China networks — retry with the mirror prefix
@@ -52,17 +51,24 @@
 > **The upgrade path:** already installed and want the latest release? Paste this to any coding agent:
 >
 > ```text
-> Upgrade the OpenCode plugin @te-river/opencode-team-mode to the latest release (OpenCode 2.x only).
+> Upgrade the OpenCode plugin @te-river/opencode-team-mode (OpenCode 2.x only).
+> The config entry is @te-river/opencode-team-mode@latest, so the host checks for and hot-reloads a newer
+> version at startup and every 24 h (a version that fails to load leaves the old one running and installed);
+> opencode plugin update "@te-river/opencode-team-mode@latest" also upgrades it by hand.
+> The prompts and permission triples live in the generated role files, so after any release that changed them
+> you MUST re-run node <pkg>/scripts/gen-v2-config.mjs to regenerate the seven roles and six /team-* commands.
+> The installer (scripts/install.ps1 / install.sh) still does the whole job and is the only path that carries
+> migrations: it replaces (never appends) the plugin entry, rewrites + reads back default_agent, and regenerates
+> the role files.
+> Finish with opencode service restart (do not use opencode reload), then verify with
+> opencode plugin check "@te-river/opencode-team-mode@latest" (the config string, not the bare name),
+> opencode plugin list --builtin (the installed copy), and the boot log's loading plugin … entrypoint= line
+> (the version actually running). "No plugin updates available" from plugin update is not proof that nothing
+> updated. default_agent must still be Team, not silently fallen back to build. Verification must be
+> session-free: do NOT run `opencode run` or start a new session (that leaves empty sessions in the user's
+> list); verify by reading the boot log/trajectory after the restart instead.
 > Follow the "Updating" section of
 > https://raw.githubusercontent.com/Te-River/Opencode-TeamMode/main/docs/installation-v2.md
-> Prefer re-running the installer (scripts/install.ps1 / install.sh) — the only path that carries migrations:
-> it replaces (never appends) the plugin entry, rewrites + reads back default_agent, and regenerates the role files.
-> If you upgrade by hand, you MUST re-run node <pkg>/scripts/gen-v2-config.mjs to regenerate the seven roles and
-> six /team-* commands (the role files carry the prompts, which a release may have changed).
-> Finish with opencode service restart to pick up the new version (do not use opencode reload) and the guide's
-> verification checks: default_agent must still be Team, not silently fallen back to build. Verification must be
-> session-free: do NOT run `opencode run` or start a new session (that leaves empty sessions in the user's list);
-> verify by reading the boot log/trajectory after the restart instead.
 > If a URL is unreachable, retry with the mirror prefix https://ghproxy.net/ + the same path. If npm is slow or
 > blocked, run npm config set registry https://registry.npmmirror.com. If the version did not change after npm
 > install, a caret range + lockfile is likely pinning the old copy — install the exact published version.
@@ -93,7 +99,7 @@ Under the table sits the workflow discipline: deterministic routing, a ≤30-lin
 **1 · Install.** Paste the [TL;DR](#tldr--skip-the-docs) block, run an installer, or follow [docs/installation-v2.md](./docs/installation-v2.md) by hand. Two things decide whether it works:
 
 - The key is **`plugins` (plural)**, and a 2.x entry is a string or `{ "package": …, "options": { … } }`. Entries across config files are **applied lowest→highest rather than replacing one another**, so keep exactly one Team entry — writing ours into both `opencode.json` and `opencode.jsonc` loads the plugin twice.
-- A 2.x plugin **cannot create an agent**, so `node <pkg>/scripts/gen-v2-config.mjs` writes the seven roles and six `/team-*` commands into the config directory. The installer does this; doing it by hand means doing this.
+- A 2.x plugin **can** register agents at runtime (`ctx.agent.transform`; `editor.update` is an upsert, and 2.4.5 measured create → `ctx.agent.get` read-back), but this package still ships the seven roles and six `/team-*` commands as generated files: their permission matrix is explicit and reviewable there, and whether a runtime-registered agent survives the config-directory merge into the real request is unverified. `node <pkg>/scripts/gen-v2-config.mjs` writes them into the config directory. The installer does this; doing it by hand means doing this.
 
 Then restart with `opencode service restart` (or quit Desktop from the tray, not just the window). A restart is safe mid-session: the conversation survives, only an in-flight tool call is aborted.
 
@@ -109,7 +115,7 @@ Updates: **re-run the installer** (it regenerates the role/command files). On 2.
 All of it is outside this repo; the installer prints what it changed and reads the value back:
 
 - **Config entry** → `~/.config/opencode/opencode.jsonc` (created if missing; our entry is reclaimed from `opencode.json` — the two files merge, so exactly one Team entry is kept) — until you delete the line.
-- **Seven roles + six commands** → `~/.config/opencode/agents/*.md` and `~/.config/opencode/commands/*.md`, generated from the installed package (a 2.x plugin cannot create an agent, so this step is not optional).
+- **Seven roles + six commands** → `~/.config/opencode/agents/*.md` and `~/.config/opencode/commands/*.md`, generated from the installed package (a 2.x plugin could register them at runtime, but the files are the contract — explicit permissions, and runtime registration's survival through the config merge is unverified — so this step is not optional).
 - **Default agent** → `default_agent: "Team"` written last, after the role files exist, and read back from disk.
 - **Not touched:** the host's npm cache and `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS` — 2.x runs background sub-agents natively (host **2.3.0** made background the default, and the installer's 2.x path never sets the flag), so no env flag is needed on the tested **2.4.x** host line.
 - **Undo:** delete the `plugins` line (optionally the generated `agents/` / `commands/` files) and restart.
@@ -362,7 +368,7 @@ No DLLs harmed. Nothing was ever written to your working tree.
 [Apache License 2.0](./LICENSE)
 
 - [npm](https://www.npmjs.com/package/@te-river/opencode-team-mode) — `@te-river/opencode-team-mode`
-- [Install guide (**OpenCode 2.x**)](./docs/installation-v2.md) — the supported path; a 2.x plugin cannot create an agent, so the seven roles and six commands are generated into the config directory
+- [Install guide (**OpenCode 2.x**)](./docs/installation-v2.md) — the supported path; the seven roles and six commands are generated into the config directory (the plugin can register agents at runtime, but the files are the contract: explicit permissions, and runtime registration surviving the config merge is unverified)
 - [Install guide (1.18.x)](./docs/installation.md) — **historical only**: that personality was removed in the 1.7.0 line
 - [OpenCode](https://opencode.ai) · [docs](https://opencode.ai/docs) · [plugin API](https://opencode.ai/docs/plugins)
 - Module map, per-layer seams and every measured host fact: [AGENTS.md](./AGENTS.md); dated evidence behind each v2 claim: [docs/v2-port-notes.md](./docs/v2-port-notes.md)

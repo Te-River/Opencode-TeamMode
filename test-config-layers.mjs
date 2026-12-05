@@ -413,12 +413,23 @@ const eq = (a, b, msg) => assert.strictEqual(a, b, msg)
 // ---------------------------------------------------------------------------
 {
   // The registry count is pinned here: the 6 prune keys left with the
-  // context-prune feature (65 → 59), and host 2.4.4's namespace gate added
-  // `hostNamespaceGate` back (59 → 60). A silent re-add must fail loudly, and so
-  // must a new key nobody counted — the ALL-KEYS loop below covers its template.
-  assert.equal(CONFIG_KEYS.length, 60, "the registry carries 60 keys (59 after the prune removal + hostNamespaceGate from the 2.4.4 gate)")
+  // context-prune feature (65 → 59), host 2.4.4's namespace gate added
+  // `hostNamespaceGate` back (59 → 60), and the nested-CLI refusal at the host's
+  // shell-creation seam added `nestedCliGuard` (60 → 61). A silent re-add must
+  // fail loudly, and so must a new key nobody counted — the ALL-KEYS loop below
+  // covers its template.
+  assert.equal(CONFIG_KEYS.length, 61, "the registry carries 61 keys (59 after the prune removal + hostNamespaceGate from the 2.4.4 gate + nestedCliGuard from the shell create.before guard)")
   assert.ok(CONFIG_KEYS.some((k) => k.key === "hostNamespaceGate" && k.default === "on" && k.type === "string"), "hostNamespaceGate is registered as an on/off knob, default on")
   assert.ok(!CONFIG_KEYS.some((k) => k.redLine && k.key === "hostNamespaceGate"), "…and it is NOT a red line (a project may not flip the gate off, but the global layer can — the red-line table stays the five documented knobs)")
+  // The nested-CLI guard's knob: default ON (a session must not silently lose the
+  // refusal), an on/off enum (so a typo cannot read as "off"), and NOT a red line
+  // (a project may set it; the user exit is a config decision, not a lock).
+  const cliSpec = CONFIG_KEYS.find((k) => k.key === "nestedCliGuard")
+  assert.ok(cliSpec, "nestedCliGuard is registered")
+  assert.equal(cliSpec.type, "string", "nestedCliGuard is a string knob")
+  assert.equal(cliSpec.default, "on", "…defaulting to on — an unconfigured install keeps the refusal")
+  assert.deepEqual(cliSpec.enum, ["on", "off"], "…with an on/off enum, so an unrecognised value cannot pass as a mode")
+  assert.ok(!cliSpec.redLine && !RED_LINE_EXEMPT_KEYS.includes("nestedCliGuard"), "…and it is NOT a red-line key (the five-knob exempt table is untouched)")
   const text = renderConfigTemplate()
   // The template is INERT: every key is a COMMENT, so the file sets nothing.
   const parsed = parseJsonc(text)

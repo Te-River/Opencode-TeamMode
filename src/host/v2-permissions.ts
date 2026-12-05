@@ -29,15 +29,34 @@ export interface PermissionTriple {
   effect: PermissionEffect
 }
 
+/** Two matrix keys mapped onto ONE v2 action with different effects. */
+export interface PermissionConflict {
+  action: string
+  /** The colliding effects, in the order the matrix declared them. */
+  effects: PermissionEffect[]
+  kept: PermissionEffect
+}
+
 const EFFECTS = new Set<string>(["allow", "deny", "ask"])
 
+/** Deny beats ask beats allow when two matrix keys become one action. */
+const EFFECT_RANK: Readonly<Record<PermissionEffect, number>> = { allow: 0, ask: 1, deny: 2 }
+
 /**
- * The matrix names three built-in tools differently from the host's v2 tool
- * ids.  Measured against the live v2 surface (probed `session.context.tools`:
- * edit glob grep question read shell skill subagent webfetch websearch write,
- * plus patch/browser_*):
+ * The matrix names some built-in tools differently from the host's v2 ACTION
+ * names.  Measured on 2.4.5 (2026-12-05, real session): a `write` TOOL call
+ * reached `permission.evaluate` as `action:"edit"` — the counters carried
+ * `edit=18` and never `write`, `probe_actions` likewise — and the official
+ * 2.4.5 action list is shell/edit/subagent/read/glob/grep/webfetch/websearch/
+ * skill/question/execute: NO `write`, NO `patch` (`edit` covers both tool ids).
  *
- *   bash → shell · task → subagent · apply_patch → patch
+ *   bash → shell · task → subagent · write → edit · apply_patch → edit
+ *
+ * Aliases therefore collide (edit + write both target `edit`), and a rule
+ * emitted under `write`/`patch` would be a DEAD rule the host never evaluates.
+ * The translation emits ONE triple per action — the strictest effect wins
+ * (deny > ask > allow) and the collision is returned in `conflicts`, so a
+ * differing effect is named rather than silently decided by declaration order.
  *
  * A name with no v2 counterpart (`list`, `todowrite`, `lsp`) is NOT emitted as
  * a phantom rule — the caller gets it back in `unmapped` so the boot log can
@@ -47,7 +66,8 @@ const EFFECTS = new Set<string>(["allow", "deny", "ask"])
 export const V2_ACTION_NAMES: Readonly<Record<string, string>> = {
   bash: "shell",
   task: "subagent",
-  apply_patch: "patch",
+  write: "edit",
+  apply_patch: "edit",
 }
 
 /**
@@ -245,10 +265,28 @@ export interface TranslateOptions {
 export function triplesFromAgentPermission(
   permission: Record<string, unknown> | undefined | null,
   options: TranslateOptions = {},
-): { triples: PermissionTriple[]; unmapped: string[] } {
+): { triples: PermissionTriple[]; unmapped: string[]; conflicts: PermissionConflict[] } {
   const triples: PermissionTriple[] = []
   const unmapped: string[] = []
-  if (!permission || typeof permission !== "object") return { triples, unmapped }
+  const conflicts: PermissionConflict[] = []
+  // One triple per action: `edit` and `write` (and `apply_patch`) all map onto
+  // `edit`, and two triples for one action would leave the outcome to rule
+  // ordering — the host may keep either, and neither is a stated rule.
+  const byAction = new Map<string, PermissionTriple>()
+  const emit = (action: string, effect: PermissionEffect): void => {
+    const prior = byAction.get(action)
+    if (!prior) {
+      const triple: PermissionTriple = { action, resource: "*", effect }
+      byAction.set(action, triple)
+      triples.push(triple)
+      return
+    }
+    if (prior.effect === effect) return
+    const kept = EFFECT_RANK[effect] > EFFECT_RANK[prior.effect] ? effect : prior.effect
+    conflicts.push({ action, effects: [prior.effect, effect], kept })
+    prior.effect = kept
+  }
+  if (!permission || typeof permission !== "object") return { triples, unmapped, conflicts }
   for (const [matrixAction, value] of Object.entries(permission)) {
     if (!matrixAction) continue
     // A trailing `*` is a PATTERN, not an action.  Declaring it as a triple would
@@ -284,7 +322,7 @@ export function triplesFromAgentPermission(
       // removes a catalog the assembled request never contained.  The matrix now
       // names that action directly (`browser`), so the deny reaches the host's
       // own evaluator, which is the only lever that speaks their language.
-      triples.push({ action, resource: "*", effect })
+      emit(action, effect)
       continue
     }
     if (value && typeof value === "object" && !Array.isArray(value)) {
@@ -298,16 +336,14 @@ export function triplesFromAgentPermission(
         : effects.includes("deny")
           ? "deny"
           : effects[0] ?? "ask"
-      triples.push({ action, resource: "*", effect })
+      emit(action, effect)
     }
   }
   if (options.agentName) {
     const ledgerEffect = isLeadAgent(options.agentName) ? "allow" : "deny"
-    if (!triples.some((x) => x.action === "tm_ledger")) {
-      triples.push({ action: "tm_ledger", resource: "*", effect: ledgerEffect })
-    }
+    if (!byAction.has("tm_ledger")) emit("tm_ledger", ledgerEffect)
   }
-  return { triples, unmapped }
+  return { triples, unmapped, conflicts }
 }
 
 /**
