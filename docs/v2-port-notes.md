@@ -959,3 +959,20 @@ PNG / JPEG / GIF / WebP / PDF（≤20 MiB）；其他二进制失败；**PDF 还
 | B19 | keyed session instructions（`ctx.session.instructions.entry.put/list/remove`）在 2.4.5 可用且可读回 | 沙箱插件 put → list → remove，只记键名、字节数、是否抛；零 token |
 | C8 | `read` 附件口径：PNG/JPEG/GIF/WebP 通过、PDF 取决于模型、其他二进制报错 | 官方 `[D]` 已定工具层；真机各读一次小 PNG 与 PDF，分别记录工具层与模型层的错误文本 |
 | C10 | `ctx.storage` 与 `ctx.rpc`（goal）在 2.4.5 的命名空间与能力 | 沙箱插件 `Object.keys` 两个域 + 一次 set/get + `ctx.rpc(opencode.goal)` 的 `get`，只记键名与是否抛，不落值 |
+
+## 2026-12-10 — host 2.5.1：`read` 开始接受音频/视频（Gemini 原生 API 限定）
+
+- **宿主**：`opencode-cli.version = 2.5.1`（mtime 2026-12-10 03:34）。
+- **官方 changelog v2.4.6（Dec 8）原文**：`Audio and video file reading — Read supported audio and
+  video files directly with the read tool on Gemini native APIs (generate-content and
+  interactions), with dedicated rolling media budgets and compaction size estimates. #68384 #68388`
+- **2.5.1 实测**（真实 `read`，仓库内临时 3,244 B 正弦 WAV、内容可解码）：工具层返回
+  `Audio read successfully`；紧接着模型层报
+  `ERROR: Cannot read "…tone.wav" (this model does not support audio input). Inform the user.`
+  ⇒ **工具接受音频，能否"听"取决于模型是否支持音频输入**——与 PDF 完全同一模式。
+- **两条路径不要混**：`read`（工具）与"提示词附件"是分开的。`/docs/attachments#Formats` 仍是
+  文本 / 目录 / PNG/JPEG/GIF/WebP / PDF，并明说
+  `AVIF, BMP, audio, video, and other binary prompt attachments are not included in the model request.`
+- **同轮记录的 v2.5.0 / 2.5.1 无关变化**：远程 MCP 共享单连接（`pool: false` 可退）、Copilot Auto 三档、
+  Home 跨服务器按标题搜索、blob hash 迁移在下次启动重试、Windows `.cmd`/`.bat` 参数含换行时跨平台修复、
+  撤销回退位置修正。
