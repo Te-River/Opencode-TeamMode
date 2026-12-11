@@ -109,13 +109,15 @@ difference between "the host has it" and "we left it in the request" is visible.
 
 Every design choice is evaluated in LLM round-trips and in tokens-per-request, both
 measured rather than adjectived: the role prompt is priced through our own
-`estimateTokens` on `agents[role].prompt` alone — **measured 2026-12-05 (after the
-prompt-slimming rewrite): Team 8 695, researcher 5 425, tester 4 904, reviewer 4 999,
-implementer 4 836, computerUser 4 579, architect 4 529 — total 37 967, down from 48 224,
-−21.3%**. The previous set — **measured 2026-11-04: lead 9 663, researcher 7 225,
-tester 6 583, reviewer 6 450, implementer 6 287, computerUser 6 030, architect 5 980** —
-stays here as history, not as a live budget. The lead sits **5 tokens under its self-set
-8 700 ceiling**, so any further sentence added to `src/prompts/lead.ts` must be paid for by
+`estimateTokens` on `agents[role].prompt` alone — **measured 2026-12-11 (after the skills
+extraction): Team 8 193, architect 3 834, implementer 4 141, reviewer 4 304, tester 4 208,
+researcher 4 729, computerUser 3 884 — total 33 293**, down from 37 967. The previous set —
+**measured 2026-12-05: Team 8 695, researcher 5 425, tester 4 904, reviewer 4 999,
+implementer 4 836, computerUser 4 579, architect 4 529** (itself 48 224 → 37 967, −21.3%;
+2026-11-04: lead 9 663, researcher 7 225, tester 6 583, reviewer 6 450, implementer 6 287,
+computerUser 6 030, architect 5 980) — stays here as history, not as a live budget. The
+lead sits **7 tokens under its self-set 8 200 ceiling**, so any further sentence added to
+`src/prompts/lead.ts` must be paid for by
 compressing that same file in the same change. (The SHARED_RULES family of rules is the
 only class that moves all six specialists at
 once — the per-role table lives here, not in the prompt) — while the older figures recorded in `docs/v2-port-notes.md`
@@ -359,6 +361,26 @@ re-deriving any of this, and append findings there (dated, with an evidence tag)
   the host's measured 4000-char cap (`var xy=4000`) is refused before ANY call. A host boot
   that finds an `active` goal pauses it with `reason` "The server restarted while the goal
   was active" — host behaviour, not a tool bug. Pinned by `test-v2-adapter` group 4b.
+- **Two skills carry the procedure; the prompts keep one pointer (2026-12-11).**
+  `skills/team-workflow/SKILL.md` (delivery: Code Mode batching, presentation, repo hygiene,
+  `tm_memory` tiers, board writes) and `skills/team-goals/SKILL.md` (host goal read/write plus
+  the segmented goal Phase 1..N) ship in the package and are projected by `gen-v2-config.mjs`
+  into `<config>/skills/<id>/SKILL.md`. Frontmatter is `name` + `description`, and the host
+  advertises only ID/name/description each step — a skill without a description is never
+  advertised — so the description carries content AND trigger in one line
+  (`<content>. Load it when: <trigger>.`) and **≤200 chars is a hard cap** (measured 194 / 199).
+  The prompts keep ONE pointer each (`src/prompts/shared.ts:78`, `src/prompts/lead.ts:15`) with
+  on-demand semantics: load before the first board write or memory add, before setting or
+  replacing a goal — never for its own sake. Permission: action `skill`, resource = skill ID,
+  last match wins; we emit ONLY `{"team-*":"allow"}` and never a `*` rule, so a user's own
+  skills produce no rule of ours and land on the host default (no match = ask); a `*` deny base
+  is forbidden because deny HIDES a skill. `mergeTriples` still merges by ACTION (the path that
+  reclaims an old `skill:*:deny`), and the cost is stated: a `skill` rule the user hand-added to
+  a **Team role file** is reclaimed on regeneration (host default ask; the user's own agents are
+  untouched). Segmented goals: the detail lives in `team-goals` (`tm_goal set` + `replace:true`
+  per phase, replacing only our own mirrored objective — byte-identical to the ledger — never
+  the user's; `phase N` recorded in the ledger, a one-line "entering Phase N" reply, the final
+  phase restating the total GOAL), while `lead.ts` carries only the rule.
 - **The plugin writes no `temperature` at all** (removed 2026-10-18). It used to fill `0.2` in
   the request layer whenever the assembled request carried none — which broke every provider
   that rejects the field outright, and no agent-config `temperature` field reaches the runner
@@ -649,6 +671,7 @@ unlinked.
 | File | Role |
 |---|---|
 | `src/agents.ts` + `src/prompts/` | Agent definitions (structure: roles, modes, colors, temperatures, tool-whitelist matrix incl. tm_ptc_run all-allow + tm_board_write in TM_TOOLS so all seven roles carry the board writer (the three without any file tool included: it is board-scoped, never an overwrite, never outside `<board-root>` + tm_webfetch/tm_search/tm_browser lead+researcher grants + tester browser-only grant (governed UI verification — the tester prompt carries a dedicated "UI verification (tm_browser)" section; open web stays with the two roles) + lead-only task/todowrite/question grants (T3 task-reclaim: architect & reviewer DROPPED `task` -- only the lead dispatches, no sub-agent spawns a sub-agent) backing the TodoList/blocking-question prompt mandates + lead DELEGATION prompt section (the host's `task` is the only sub-agent channel, background-vs-sync is a rule, and a wait must be announced before it blocks; pinned by test-blackboard) + lead GOAL DIRECTIVE (state `GOAL:` in the user's terms + checkable `ACCEPTANCE:` criteria at Step 0; the run ends when the criteria are met, not when it is convenient — the only legitimate stops are "blocked on the user, naming the criterion" or "provably unachievable, naming the attempts"; reframing a partial result as the deliverable is called out; the goal may be neither shrunk nor grown unilaterally; user-stated boundaries outrank the goal) + LEDGER rule (every new ask becomes a list item BEFORE the work; an interruption is an insertion, not a replacement; `blocked` is a state, not an exit; on resume/compaction re-read the list first) + TRUNCATION rule (a user stop is a scope change, not permission to abandon work in flight: issue no NEW work, never cancel a child mid-write — cancel is for a runaway child only — land first, skip verification, and hand over in the fixed four sections 已落盘 / 未开始 / 验证 / 提交与发布 with no fifth; user decision 2026-10-22) — the prompt strings live verbatim in `src/prompts/lead.ts`, `src/prompts/specialists.ts`, `src/prompts/shared.ts` (REPLY_CONTRACT + SHARED_RULES) — pinned by test-blackboard.mjs |
+| `skills/` | The two on-demand skills (`team-workflow/SKILL.md`, `team-goals/SKILL.md`) — frontmatter `name` + `description` (≤200 chars, trigger-bearing: the host advertises only ID/name/description each step), projected by `gen-v2-config.mjs` to `<config>/skills/<id>/SKILL.md` (marker, idempotent, refuses to overwrite a foreign file) and shipped via `package.json` `files`; prompts keep one pointer (`shared.ts:78`, `lead.ts:15`), never the detail. `skill` permission = resource skill ID, last match wins; we emit only `{"team-*":"allow"}` and no `*` rule (a `*` deny would HIDE every skill; merge is by action, so a hand-added `skill` rule on a Team role file is reclaimed on regeneration — host default ask) |
 | `src/commands.ts` | Slash command templates (`/team-plan`, `/team-run`, etc.) |
 | `src/blackboard.ts` | Shared blackboard + TTL auto-cleanup sweeper |
 | `src/envprotect.ts` + `src/envprotect/` | R6 env protection -- facade re-export + 5 modules: `patterns.ts` (the `R6_ENV_BASH_ASK` / `R2_DANGER_BASH_ASK` ask sets, `bashAskPatterns(mode, envFace)` dead-popup guard, mode parsing), `bash-classify.ts` (bash/PS env commands incl. pathed `/usr/bin/env` + `cmd /c` heads, `$env:`/`${VAR}`/`$ALLCAPS` expansion, env-file tokens), `path-classify.ts` (env-file paths), `gate-predicates.ts` (`isAskGatedEnvCommand()` BYTE-EXACT glob = dialog guaranteed -> defers, loose/armed categorize keeps hard throw; per-session scope via `deferToApproval(sessionID)`), `hook.ts` (`categorizePermission()` real `permission.asked` shape: tool in `permission`, `patterns[]`/`metadata.command` inference; tool routing; audit log); tm_* tools alias onto this surface (anti-backdoor, never deferred); the session-wide env-approved pass ("always") NEVER covers env-FILE reads (no dialog ever backs them -- they keep hard-throwing) |

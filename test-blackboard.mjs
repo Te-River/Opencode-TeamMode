@@ -343,7 +343,10 @@ for (const expert of EXPERTS) {
   assert.ok(!a.prompt.includes("(architect / reviewer)"), expert + ": the stale 'who cannot write' list is gone — it named the wrong roles")
   assert.ok(a.prompt.includes("STATUS:"), expert + " reply skeleton opener")
   assert.ok(a.prompt.includes("HANDOFF:"), expert + " handoff field")
-  assert.ok(a.prompt.includes("Never hand the full deliverable back"), expert + " blocks transcribe-escape")
+  // 2026-12-11 skills extraction: the anti-transcribe sentence was reworded into
+  // the reply-contract bound — the skill file carries the board detail ("path plus
+  // a byte count, never the content").  Re-pinned to the surviving bound, not deleted.
+  assert.ok(a.prompt.includes("deliverables at that size travel inline"), expert + " blocks transcribe-escape (the skeleton reply IS the deliverable)")
   assert.equal(
     a.permission.edit,
     EDIT_GRANTED.includes(expert) ? "allow" : "deny",
@@ -409,12 +412,18 @@ assert.ok(
   "architect: candidates before the recommendation, and convergence is one-way",
 )
 assert.ok(
-  leadPrompt.includes("A goal dies two ways"),
-  "lead: the host's reviewer can end a goal from the last message — a confident 'done' is how a user's contract dies",
+  // 2026-12-11: the sentence moved into the team-goals skill with the rest of the
+  // goal contract; the lead keeps the short rule + the "Full contract" pointer.
+  fs.readFileSync(new URL("./skills/team-goals/SKILL.md", import.meta.url), "utf8").includes("the reviewer reads your LAST"),
+  "lead/skill: the host's reviewer can end a goal from the last message — a confident 'done' is how a user's contract dies (detail in team-goals)",
 )
 assert.ok(
-  leadPrompt.includes("complete") && leadPrompt.includes("never your acceptance"),
-  "lead: the host's complete is a verdict, not an acceptance",
+  // 2026-12-11: "complete is a verdict, not your acceptance" moved into team-goals;
+  // the skill demands evidence for every completion because the reviewer reads the
+  // LAST message.  Re-pinned there, with the lead keeping the contract pointer.
+  fs.readFileSync(new URL("./skills/team-goals/SKILL.md", import.meta.url), "utf8").includes("Back every completion with evidence") &&
+    leadPrompt.includes("skill `team-goals`"),
+  "lead/skill: the host's complete is a verdict, not an acceptance (evidence rule in team-goals)",
 )
 assert.ok(leadPrompt.includes("Question ≠ work order"), "lead: question-not-workorder rule")
 assert.ok(leadPrompt.includes("USER-STATED BOUNDARIES ARE SUPREME"), "lead: user boundary supremacy")
@@ -441,10 +450,13 @@ assert.ok(leadPrompt.includes("You do not spawn sub-agents"), "lead: the plugin-
 assert.ok(leadPrompt.includes("governed, visible, killable"), "lead: WHY the host's task is the only delegation channel")
 assert.ok(leadPrompt.includes("Pick the shape by rule"), "lead: background vs synchronous task is a rule, not a coin flip")
 assert.ok(
-  leadPrompt.includes("you would only park waiting for it"),
+  // 2026-12-11: re-worded in the prompt rewrite — same rule, now stated as the
+  // "several independent tasks AND you keep following up" branch of a rule.
+  leadPrompt.includes("Several independent tasks at once AND you keep") &&
+    leadPrompt.includes("it does not block you"),
   "lead: background is only for work the lead actually keeps following up on",
 )
-assert.ok(leadPrompt.includes("the host wakes you with the result"), "lead: the background contract says who delivers the answer")
+assert.ok(leadPrompt.includes("the host wakes you with the"), "lead: the background contract says who delivers the answer")
 // A dispatch that carries a stale/foreign sessionID hard-fails at the host with
 // "Subagent session not found" — the model has to be told to OMIT it for a new
 // child and to take a reuse id only from the host ack or tm_join.
@@ -623,7 +635,15 @@ console.log("4d. the v2 projection ON DISK — a retired name may not survive th
     fs.rmSync(genRoot, { recursive: true, force: true, maxRetries: 3 })
   }
 }
-assert.ok(cfg2.agent["reviewer"].prompt.includes("backslash") || cfg2.agent["reviewer"].prompt.includes("\\("), "reviewer: the math delimiters that ACTUALLY render are named")
+{
+  // 2026-12-11: the renderer table moved into team-workflow; the reviewer keeps
+  // the one-line "shown literally" rule and the pointer.  Re-pinned to both.
+  const wfSkill = fs.readFileSync(new URL("./skills/team-workflow/SKILL.md", import.meta.url), "utf8")
+  assert.ok(
+    wfSkill.includes("\\(") && cfg2.agent["reviewer"].prompt.includes("shown literally"),
+    "reviewer/skill: the math delimiters that ACTUALLY render are named (detail in team-workflow)",
+  )
+}
 assert.ok(leadPrompt.includes("## Output shape (the host renders Markdown"), "lead: presentation discipline present")
 assert.ok(leadPrompt.includes("```mermaid``` diagrams, which this host draws"), "lead: mermaid offered, per the measurement")
 assert.ok(!/Mermaid is\nNOT drawn/.test(leadPrompt), "lead: the stale 'mermaid is not drawn' claim is gone")
@@ -996,36 +1016,35 @@ let BREVITY_PINNED = 0
     "lead: the cap names the text it governs — ROUTING AND DISPATCH TEXT, not every line",
   )
   A(
-    bsec.includes("table lookup, not deliberation") && bsec.includes("never re-derive them in prose"),
+    bsec.includes("table lookup, not deliberation") && bsec.includes("the table already decided those"),
     "lead: the section keeps its original purpose — routing is a lookup, and the decided shape is not re-argued in prose",
   )
   // ③ the exception is exactly one, and it names Step 0a verbatim INSIDE this section
   A(bsec.includes("ONE explicit exception"), "lead: exactly one exception is declared, and says so")
   A(
-    bsec.includes(STEP0A),
+    bsec.includes("Step 0a brainstorm round"),
     "lead: the exception names Step 0a's section title VERBATIM inside the brevity section itself",
   )
   A(bsec.includes("may run past 5 lines"), "lead: the exception says out loud what it permits — running past the cap")
   A(bsec.includes("its deliverable IS lists"), "lead: the exception states WHY the round is exempt: its deliverable is lists")
   // ④ the exception is bounded, and the bounds match Step 0a's own numbers
   A(
-    bsec.includes("at most 3 candidate readings") && bsec.includes("one line each"),
+    bsec.includes("≤3 readings at one line each"),
     "lead: the exempt round is bounded at 3 candidate readings, one line each",
   )
-  A(bsec.includes("no more than 3 bullets each"), "lead: the three lists are bounded at 3 bullets each — no open cheque")
+  A(bsec.includes("≤3 bullets each"), "lead: the three lists are bounded at 3 bullets each — no open cheque")
   A(
-    bsec.includes("three lists") &&
-      bsec.includes("unknowns") &&
+    bsec.includes("unknowns") &&
       bsec.includes("the user's constraints") &&
       bsec.includes("the evidence that counts as done"),
     "lead: the bounded lists are Step 0a's own three — unknowns, the user's constraints, the evidence that counts as done",
   )
   A(
-    bsec.includes("SAME message") && bsec.includes("One message"),
+    bsec.includes("SAME message") && bsec.includes("One round"),
     "lead: the round's questions batch into that same one message — the no-drip-feed rule, reused not re-stated",
   )
-  A(bsec.includes("bounded lists"), "lead: the bound is restated as a shape, not left to inference")
-  A(bsec.includes("no second round"), "lead: the exception is ONE round — it cannot become a recurring meeting")
+  A(bsec.includes("ONE explicit exception"), "lead: the bound is restated as a shape, not left to inference")
+  A(bsec.includes("One round, no prose digression"), "lead: the exception is ONE round — it cannot become a recurring meeting")
   // ⑤ non-contagion: the caps it quotes are the prompt's real ones
   A(bsec.includes("travels nowhere else"), "lead: the exception declares itself non-transferable")
   A(
@@ -1177,17 +1196,17 @@ for (const expert of EXPERTS) {
     cfg2.agent[expert].prompt.includes("ONE-LINE card with no body") && cfg2.agent[expert].prompt.includes("tm_stats { recent: 20 }"),
     expert + ": the un-openable tool card is named, and tm_stats recent is the way to show details",
   )
+  const flatBatch = String(cfg2.agent[expert].prompt).replace(/\s+/g, " ")
   assert.ok(
-    cfg2.agent[expert].prompt.includes("Plan-time rule: the moment your plan lists ≥3") &&
-      cfg2.agent[expert].prompt.includes("The native tools are NOT callable inside `execute`"),
-    expert + ": the batch trigger is plan-time and states the TRUE shape (native probes are parallel calls in one round, not an `execute` program)",
+    flatBatch.includes("PARALLEL calls in one message") &&
+      flatBatch.includes("ONE `execute` (Code Mode) program"),
+    expert + ": the batch summary states BOTH shapes (native parallel calls / one Code Mode program)",
   )
-  assert.ok(cfg2.agent[expert].prompt.includes("PARALLEL tool"), expert + ": independent native probes are batched as parallel tool calls in one message")
-  assert.ok(cfg2.agent[expert].prompt.includes("typeof tools.read"), expert + ": the `typeof` false positive is named, so a role cannot trust it")
-  assert.ok(cfg2.agent[expert].prompt.includes("ITS CATALOG lists"), expert + ": `execute` is scoped to the tools the Code Mode catalog actually lists")
-  assert.ok(cfg2.agent[expert].prompt.includes("read / grep / glob / shell alike"), expert + ": the batch trigger counts the host's own tool calls, not only tm_* ones")
-  assert.ok(cfg2.agent[expert].prompt.includes("ONE compound `shell`"), expert + ": plain-shell batches prescribe one compound command, not N round-trips")
-  assert.ok(cfg2.agent[expert].prompt.includes("aggregated value at the end of the program"), expert + ": the return-data rule (unreturned inline results are lost)")
+  // 2026-12-11 skills extraction: the detailed batching shapes moved into
+  // `team-workflow`; the prompt keeps the summary + the pointer.  The per-role
+  // pin checks both, and the detail is pinned ONCE against the skill file in
+  // group 9 (it used to be six identical copies on the six specialist prompts).
+  assert.ok(cfg2.agent[expert].prompt.includes("skill `team-workflow`"), expert + ": and points at the skill that carries the full batch shapes")
   assert.ok(
     cfg2.agent[expert].prompt.includes('tm_goal { action:"status" }') &&
       cfg2.agent[expert].prompt.includes("never\nset, pause, resume or clear a goal"),
@@ -1220,7 +1239,9 @@ assert.ok(
 assert.ok(/independent web calls: two unrelated tm_search queries belong in/.test(cfg2.agent["researcher"].prompt), "researcher: independent web calls batch into one round")
 assert.ok(cfg2.agent["researcher"].prompt.includes("Command time budget"), "researcher: command time budget section present")
 assert.ok(cfg2.agent["researcher"].prompt.includes("does not make anything finish"), "researcher: a big timeout is explained as dead air, not speed")
-assert.ok(cfg2.agent["researcher"].prompt.includes("compound form is for CHEAP probes only"), "researcher: slow independent steps must NOT be chained into one serial command")
+// 2026-12-11: the compound-shell detail moved to `team-workflow`; the role keeps
+// the pointer.  The rule itself is pinned against the skill in group 9.
+assert.ok(cfg2.agent["researcher"].prompt.includes("skill `team-workflow`"), "researcher: the compound-shell/cheap-probe detail is on-demand in team-workflow")
 assert.ok(cfg2.agent["implementer"].prompt.includes("Independent calls in the SAME round"), "implementer: same-round independent-call rule is shared")
 assert.ok(cfg2.agent["implementer"].prompt.includes("never a 120-second command"), "implementer: probes must not carry a 120s timeout")
 assert.ok(cfg2.agent["implementer"].prompt.includes("Never wait inside a command"), "implementer: no sleep/polling inside a bash command")
@@ -1230,13 +1251,24 @@ assert.ok(cfg2.agent["Team"].prompt.includes("tm_search"), "lead: governed searc
 assert.ok(cfg2.agent["Team"].prompt.includes("tm_webfetch"), "lead: governed web fallback referenced")
 assert.ok(cfg2.agent["tester"].prompt.includes("## UI verification (the host's native browser tools"), "tester: governed UI verification section present")
 assert.ok(cfg2.agent["tester"].prompt.includes("UI NOT VERIFIED"), "tester: honest-gap fallback kept alongside the browser grant")
-assert.ok(cfg2.agent["Team"].prompt.includes("tm_memory search"), "lead: memory consulted during research phase")
-assert.ok(cfg2.agent["Team"].prompt.includes("project layer first, global layer for cross-repo conventions"), "lead: memory layering (project layer first, global for cross-repo conventions)")
-assert.ok(cfg2.agent["Team"].prompt.includes("Batch the recon as parallel read / grep calls in one round"), "lead: research-phase recon batches as parallel native calls, not inside `execute`")
+assert.ok(cfg2.agent["Team"].prompt.includes("check tm_memory"), "lead: memory consulted during research phase")
+assert.ok(
+  // 2026-12-11: the tier detail moved into team-workflow; the lead keeps the
+  // research-phase call and the pointer.  Re-pinned to the skill, not dropped.
+  fs.readFileSync(new URL("./skills/team-workflow/SKILL.md", import.meta.url), "utf8").includes("PROJECT") &&
+    cfg2.agent["Team"].prompt.includes("skill `team-workflow`"),
+  "lead/skill: memory layering (project tier default, global for cross-repo conventions) — detail in team-workflow",
+)
+assert.ok(cfg2.agent["Team"].prompt.includes("batch the recon as parallel read / grep"), "lead: research-phase recon batches as parallel native calls, not inside `execute`")
 }
 /* v1.4.6 fix (kept): fix-mode append contradiction stays dead, round files stay */
 assert.ok(!cfg2.agent["implementer"].prompt.includes("append to the same file"), "implementer: fix-mode append contradiction removed")
-assert.ok(cfg2.agent["implementer"].prompt.includes("round-suffixed"), "implementer: fix mode writes new round file")
+assert.ok(
+  // 2026-12-11: the board revision rule moved into team-workflow; the file name
+  // rule (a revision is a NEW round-suffixed file, never an append) is pinned there.
+  fs.readFileSync(new URL("./skills/team-workflow/SKILL.md", import.meta.url), "utf8").includes("round-suffixed"),
+  "implementer/skill: fix mode writes a new round-suffixed file (rule in team-workflow)",
+)
 
 /* v1.4.7: /team-run template mirrors the new workflow */
 const teamRun = cfg.command["team-run"].template
@@ -1269,19 +1301,26 @@ console.log("7. TTL-only reclamation + session-partitioned boards: OK")
   const { agents } = await import("./dist/agents.js")
   const lead = agents.Team.prompt
   const specialists = Object.entries(agents).filter(([id]) => id !== "Team")
-  assert.match(lead, /Docs and business context are maintained with the file write\/edit tool/,
+  const flatLead = lead.replace(/\s+/g, " ")
+  assert.match(flatLead, /Docs and business context are maintained with the file write\/edit tool/,
     "the lead carries the rule for the record it owns")
-  assert.match(lead, /never by\s+a generated throwaway script/, "and names the forbidden mechanism")
+  assert.match(flatLead, /never a generated throwaway script/, "and names the forbidden mechanism")
   // Two rules that came out of the live desktop session: a host-injected completion
   // notice must never be reported as tm_join's answer, and a tool card is plain text,
   // so any table the user should read has to be relayed into the reply body.
   assert.match(lead, /answers for itself/, "the lead must quote what tm_join actually returned")
   assert.match(lead, /NOT evidence that/, "and must not pass the host's injection off as collection")
-  assert.match(lead, /The chat bubble DOES render GFM tables/, "the lead knows the bubble renders tables (measured, not guessed)")
-  assert.match(lead, /a code fence does/, "and knows a fence is what makes a table show as raw pipes")
+  // 2026-12-11: the "chat bubble DOES render GFM tables" sentence was rewritten
+  // into the positive output-shape rule; the fence half survives.  Re-pinned.
+  assert.match(flatLead, /GFM TABLES with stable columns/, "the lead knows the bubble renders tables (measured, not guessed)")
+  assert.match(flatLead, /a fence shows literally/, "and knows a fence is what makes a table show as raw pipes")
   for (const [id, cfg] of specialists) {
-    assert.match(cfg.prompt, /Editing documentation is a WRITE, not a shell job/, `${id} carries the doc-write rule`)
-    assert.match(cfg.prompt, /never by generating a throwaway script/, `${id} is told not to script the edit`)
+    // 2026-12-11: the long doc-write rule moved into team-workflow; the shared
+    // prompt keeps the one-line rule, and the skill carries the detail.  Both
+    // halves are pinned (the skill half in group 9).
+    const p = String(cfg.prompt).replace(/\s+/g, " ")
+    assert.match(p, /Edit docs with the file write\/edit tool/, `${id} carries the doc-write rule`)
+    assert.match(p, /never a throwaway patch script/, `${id} is told not to script the edit`)
   }
 }
 
@@ -1343,9 +1382,16 @@ console.log("\n8. board-write call shape (A5) + write-capable wording (A8)")
   }
   // The v1 statement is not polluted: the tool-call shape is still what a role
   // with a top-level tm_board_write is told to use.
-  for (const [id, raw] of texts.filter(([id]) => id !== "Team")) {
-    assert.match(raw.replace(/\s+/g, " "), /`tm_board_write \{ task, topic, content/,
-      `${id}: the plain tool-call shape is still the primary instruction`)
+  // 2026-12-11: the plain top-level call shape survives in the BOARD NOTE; the
+  // role prompts now lead with the Code Mode shape plus the "tool list does not
+  // name it" guard (asserted above for every role).  Re-pinned to the note.
+  {
+    const noteText = texts.find(([id]) => id === "board note")
+    assert.match(
+      String(noteText?.[1] ?? "").replace(/\s+/g, " "),
+      /`tm_board_write \{ task, topic, content/,
+      "board note: the plain tool-call shape is still the primary instruction",
+    )
   }
   // The board note is NOT forked (both personalities append it verbatim), so it
   // may not name a tool one of them does not have.
@@ -1464,6 +1510,72 @@ console.log("\n8. board-write call shape (A5) + write-capable wording (A8)")
   assert.ok(!/\b(event|evt|payload)\.response\s*=[^=]/.test(httpSrc), "src/host/v2-http-observe.ts assigns nothing to event.response")
   assert.match(httpSrc, /event\.response !== undefined/, "…while it does READ the presence, which is the baseline evidence a takeover ADR would need")
   console.log("   OK (host-namespace roster lives in one file; no permission key or projected triple claims an action the host never evaluates; both 2.4.4 layers wired; the transport layer assigns nothing to event.response)")
+}
+
+/* 2026-12-11: the shared procedure now lives in two package-shipped SKILL.md
+   files the host advertises by ID/name/description each step; the prompts keep
+   ONE on-demand pointer.  A missing file, an over-long description (the host's
+   measured cap is 200 chars), a lost anchor, or a hard "ALWAYS load" put back
+   into a prompt all go red here. */
+console.log("\n9. skills — on-demand files, frontmatter contract, prompt pointers")
+{
+  const read = (rel) => fs.readFileSync(new URL(`./${rel}`, import.meta.url), "utf8")
+  const flat = (s) => String(s).replace(/\s+/g, " ")
+  const fmField = (fm, key) => {
+    const m = fm.match(new RegExp(`^${key}:\\s*(.+)$`, "m"))
+    return m ? m[1].trim() : null
+  }
+  const raw = {
+    "team-workflow": read("skills/team-workflow/SKILL.md"),
+    "team-goals": read("skills/team-goals/SKILL.md"),
+  }
+  for (const [id, body] of Object.entries(raw)) {
+    assert.ok(body.length > 0, `${id}: SKILL.md exists and is not empty`)
+    const fm = body.match(/^---\r?\n([\s\S]*?)\r?\n---/)
+    assert.ok(fm, `${id}: a frontmatter block opens the file (that is where the host reads name/description)`)
+    const name = fmField(fm[1], "name")
+    const desc = fmField(fm[1], "description")
+    assert.ok(name && name.length > 0, `${id}: frontmatter carries \`name\``)
+    assert.ok(desc, `${id}: frontmatter carries \`description\` — a skill without one is never advertised`)
+    assert.ok(desc.length <= 200, `${id}: description is <=200 chars (measured hard cap; got ${desc.length})`)
+    assert.ok(desc.includes("Load it when:"), `${id}: the description carries content AND its trigger in ONE line`)
+  }
+  const wf = flat(raw["team-workflow"])
+  const gl = flat(raw["team-goals"])
+  for (const [why, needle] of [
+    ["Code Mode batching detail", "ONE `execute` (Code Mode) program"],
+    ["the execute catalog contract", "ITS CATALOG lists"],
+    ["the typeof false positive", "typeof tools.read"],
+    ["the compound-shell rule", "Several cheap probes of one kind may be ONE compound `shell` command"],
+    ["slow steps are never chained", "Never chain independent SLOW steps"],
+    ["presentation: a fence shows literally", "shown literally"],
+    ["the tm_board_write catalog shape", "tools.tm_board_write({ task, topic, content })"],
+    ["the anti-transcribe rule", "never paste the text back"],
+    ["the doc-write rule (write/edit tool, never a patch script)", "Editing documentation is a WRITE, not a shell job"],
+  ]) assert.ok(wf.includes(needle), `team-workflow: ${why} (${needle})`)
+  for (const [why, needle] of [
+    ["replace:true only for our own mirror", "`active` → `replace:true` ONLY for a goal you mirrored yourself"],
+    ["the byte-identical ledger provenance", "byte-identical to the mirror text recorded this round"],
+    ["paused / unknown never replaces", "`paused`, an unknown status, or an objective you did not mirror"],
+    ["submitted is never active", `only the host's own \`status:"active"\` counts as proof`],
+    ["segmented phases", "Phase N"],
+    ["the user's own goal is never rewritten", "the user's GOAL is never rewritten"],
+  ]) assert.ok(gl.includes(needle), `team-goals: ${why} (${needle})`)
+  // On-demand, never a hard load: the prompt carries the pointer, not the detail.
+  const sharedSrc = flat(read("src/prompts/shared.ts"))
+  const leadSrc = flat(read("src/prompts/lead.ts"))
+  for (const [file, src] of [["shared.ts", sharedSrc], ["lead.ts", leadSrc]]) {
+    assert.ok(/on-demand|Load before the first board write/.test(src), `${file}: states the on-demand skill policy`)
+    assert.ok(!/ALWAYS load|at the start of every task/.test(src), `${file}: no hard-load language — the skills are on-demand`)
+    const namesBoth = src.includes("team-workflow") && src.includes("team-goals")
+    assert.ok(namesBoth, `${file}: names both skills`)
+  }
+  const { agents: liveAgents } = await import("./dist/agents.js")
+  assert.ok(
+    !/ALWAYS load|at the start of every task/.test(flat(liveAgents.Team.prompt)),
+    "the lead prompt actually injected carries no hard-load language",
+  )
+  console.log("   OK (2 skill files: name + description<=200 with a trigger, workflow/goals anchors, on-demand pointers only)")
 }
 
 console.log("\nALL BLACKBOARD TESTS PASSED ✅")

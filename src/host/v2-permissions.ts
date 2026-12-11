@@ -8,11 +8,19 @@
  * matches our whole tool family.  v2 takes only flat triples, so:
  *
  *  - a plain `tool: "allow"|"deny"|"ask"` becomes `{action: tool, resource:"*", effect}`;
- *  - an escalation object becomes ONE `ask` triple for that action — the object
- *    existed only to force a dialog, and `ask` is the effect that does it.  The
- *    per-pattern precision comes back in #94, where the `evaluate` hook can
- *    classify the actual command line (probed: `action:"shell"` carries the
- *    whole command in `resources[0]`).
+ *  - a pattern->effect object emits ONE triple PER PATTERN with the pattern as
+ *    the resource, in declaration order.  On 2.5.1 `skill`'s RESOURCE is the
+ *    skill ID and the host takes the LAST matching rule, so collapsing a map to
+ *    one `resource:"*"` triple would turn the matrix's `{"team-*":"allow"}`
+ *    into "allow every skill, including the user's".  A one-entry `{"*":"ask"}`
+ *    map (the bash/R6 escalation) still projects to exactly one `ask` triple.
+ *
+ * 2.5.1 `skill` contract (verified): action `skill`, resource = skill ID, last
+ * matching rule wins, and a `deny` makes the skill disappear from the model's
+ * visible list (hiding, not refusing a call).  The matrix names only our own
+ * `team-*`; a user's skill gets NO rule from us and falls to the host default
+ * (no match = ask), the same "we do not touch actions we never mention" rule
+ * this layer follows everywhere.
  *
  * Anything whose effect is not one of the host's three literals is DROPPED
  * rather than guessed at: a rule the host cannot parse is worse than no rule,
@@ -54,9 +62,10 @@ const EFFECT_RANK: Readonly<Record<PermissionEffect, number>> = { allow: 0, ask:
  *
  * Aliases therefore collide (edit + write both target `edit`), and a rule
  * emitted under `write`/`patch` would be a DEAD rule the host never evaluates.
- * The translation emits ONE triple per action — the strictest effect wins
- * (deny > ask > allow) and the collision is returned in `conflicts`, so a
- * differing effect is named rather than silently decided by declaration order.
+ * The translation emits ONE triple per (action, resource) — the aliases share
+ * `resource:"*"`, so for them the strictest effect wins (deny > ask > allow)
+ * and the collision is returned in `conflicts`, where it is reported by
+ * action, never silently decided by declaration order.
  *
  * A name with no v2 counterpart (`list`, `todowrite`, `lsp`) is NOT emitted as
  * a phantom rule — the caller gets it back in `unmapped` so the boot log can
@@ -269,15 +278,21 @@ export function triplesFromAgentPermission(
   const triples: PermissionTriple[] = []
   const unmapped: string[] = []
   const conflicts: PermissionConflict[] = []
-  // One triple per action: `edit` and `write` (and `apply_patch`) all map onto
-  // `edit`, and two triples for one action would leave the outcome to rule
-  // ordering — the host may keep either, and neither is a stated rule.
-  const byAction = new Map<string, PermissionTriple>()
-  const emit = (action: string, effect: PermissionEffect): void => {
-    const prior = byAction.get(action)
+  // One triple per (action, resource): `edit` and `write` (and `apply_patch`)
+  // all map onto `(edit, "*")`, and two triples for one key would leave the
+  // outcome to rule ordering — the host may keep either, and neither is a
+  // stated rule.  Pattern-map resources are separate keys on purpose: on 2.5.1
+  // they are per-skill rules whose declaration order IS the host's
+  // last-match-wins rule, so they are preserved, never merged away.
+  const byKey = new Map<string, PermissionTriple>()
+  const seenActions = new Set<string>()
+  const emit = (action: string, resource: string, effect: PermissionEffect): void => {
+    seenActions.add(action)
+    const key = `${action}\u0000${resource}`
+    const prior = byKey.get(key)
     if (!prior) {
-      const triple: PermissionTriple = { action, resource: "*", effect }
-      byAction.set(action, triple)
+      const triple: PermissionTriple = { action, resource, effect }
+      byKey.set(key, triple)
       triples.push(triple)
       return
     }
@@ -322,26 +337,22 @@ export function triplesFromAgentPermission(
       // removes a catalog the assembled request never contained.  The matrix now
       // names that action directly (`browser`), so the deny reaches the host's
       // own evaluator, which is the only lever that speaks their language.
-      emit(action, effect)
+      emit(action, "*", effect)
       continue
     }
     if (value && typeof value === "object" && !Array.isArray(value)) {
-      // pattern -> effect map: one dialog-forcing rule, and `ask` wins over
-      // `allow` because that is what the object was for.
-      const effects = Object.values(value)
-        .map(normalizeEffect)
-        .filter((e): e is PermissionEffect => e !== null)
-      const effect: PermissionEffect = effects.includes("ask")
-        ? "ask"
-        : effects.includes("deny")
-          ? "deny"
-          : effects[0] ?? "ask"
-      emit(action, effect)
+      // pattern -> effect map: ONE triple per pattern (resource = pattern) in
+      // declaration order — the host applies the LAST match, so the order is
+      // load-bearing.  An unparseable effect keeps the object's original
+      // fail-closed meaning (`ask`) rather than silently dropping the pattern.
+      for (const [pattern, raw] of Object.entries(value)) {
+        emit(action, pattern || "*", normalizeEffect(raw) ?? "ask")
+      }
     }
   }
   if (options.agentName) {
     const ledgerEffect = isLeadAgent(options.agentName) ? "allow" : "deny"
-    if (!byAction.has("tm_ledger")) emit("tm_ledger", ledgerEffect)
+    if (!seenActions.has("tm_ledger")) emit("tm_ledger", "*", ledgerEffect)
   }
   return { triples, unmapped, conflicts }
 }

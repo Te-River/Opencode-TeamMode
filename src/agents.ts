@@ -85,7 +85,6 @@ const NEVER_ALLOWED = [
   "webfetch",
   "websearch",
   "lsp",
-  "skill",
   "question",
 ] as const
 
@@ -145,6 +144,13 @@ const whitelist = (
   }
   for (const tool of TM_TOOLS) permission[tool] = "allow"
   permission["tm_*"] = "allow"
+  // SKILLS (host 2.5.x): action `skill`, RESOURCE = skill ID, LAST matching
+  // rule wins, and `deny` HIDES the skill from the model's visible list.  Every
+  // role gets exactly ONE rule, scoped to our own `team-*` namespace.  NOT
+  // `"*": "deny"`: a user's skill (e.g. `bailian-*`) produces NO rule from us
+  // and falls to the host default (no match = ask) — the same "we do not touch
+  // actions we never mention" rule the permission layer follows everywhere.
+  permission["skill"] = { "team-*": "allow" }
   // Governed web channels (tm_webfetch / tm_search) — default DENY for every
   // agent; the explicit keys override the tm_* wildcard.  applyNetworkPermission
   // grants the FULL set to the lead + researcher, and the host's native browser
