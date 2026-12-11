@@ -32,12 +32,30 @@
 
 ## 太长不看
 
+**最短路径，不用 agent。** `<pkg>` = 已安装的那份 `~/.config/opencode/node_modules/@te-river/opencode-team-mode`（Windows `%USERPROFILE%\.config\opencode\node_modules\…`）；键名是 **`plugins`**，宿主启动时自己装包——不用先 `npm install`。
+
+```bash
+opencode plugin add "@te-river/opencode-team-mode@latest"
+node <pkg>/scripts/gen-v2-config.mjs   # 7 角色 + 6 命令 + 2 技能
+opencode service restart               # 不要用 `opencode reload`（#57719）；再写 "default_agent": "Team"（见下面第二步）
+```
+
+更新就是同样三条命令，把 `plugin add` 换成 `plugin update`；只有 CHANGELOG 说提示词、权限三元组或技能有变时，才重跑生成器：
+
+```bash
+opencode plugin update "@te-river/opencode-team-mode@latest"
+node <pkg>/scripts/gen-v2-config.mjs   # 仅当提示词 / 三元组 / 技能有变
+opencode service restart
+```
+
+验证不创建会话（绝不跑 `opencode run`）：`opencode plugin list --builtin`（本地已安装的副本）、`opencode plugin check "@te-river/opencode-team-mode@latest"`（配置解析到哪一版——用配置原串，不是裸包名）、boot 日志里的 `loading plugin … entrypoint=` 行与 `v2-boot` 行（`tools_registered: 9`）、以及 `~/.config/opencode/skills` 下的 `team-workflow` + `team-goals`。`plugin update` 打印的 `No plugin updates available` / `Transport: timed out` **不算失败**——判据是 `--builtin` 列表加缓存目录。
+
 > **懒人路径：** 把下面这段话粘给任意编码 agent，让它替你装：
 >
 > ```text
 > 安装 OpenCode 插件 @te-river/opencode-team-mode：本包**只支持 OpenCode 2.x**——1.18.x 人格已在 1.7.0 线里整体移除。
 > 按 https://raw.githubusercontent.com/Te-River/Opencode-TeamMode/main/docs/installation-v2.md 操作
-> （2.x 的插件其实能在 setup 里注册 agent，但本包仍以生成的角色/命令文件为准——权限矩阵只有写在文件里才是显式的，而 runtime 注册能否活过配置目录合并尚未验证——所以那份指南里的生成步骤不能省）。然后跑一遍该指南里的验证检查——验证必须零会话：不要执行 opencode run、不要开新会话（那会给用户留下一堆空会话），改用重启服务后读 boot 日志/trajectory 的方式核对。
+> （2.x 的插件其实能在 setup 里注册 agent，但本包仍以生成的角色/命令/技能文件为准——权限矩阵只有写在文件里才是显式的，而 runtime 注册能否活过配置目录合并尚未验证——所以那份指南里的生成步骤不能省）。然后跑一遍该指南里的验证检查——验证必须零会话：不要执行 opencode run、不要开新会话（那会给用户留下一堆空会话），改用重启服务后读 boot 日志/trajectory 的方式核对。
 > URL 打不开（国内网络常见）就在同一路径前加镜像前缀 https://ghproxy.net/；npm 慢或不通就先
 > `npm config set registry https://registry.npmmirror.com`。
 > ```
@@ -50,8 +68,8 @@
 > 升级 OpenCode 插件 @te-river/opencode-team-mode（只支持 OpenCode 2.x）。
 > 配置条目是 @te-river/opencode-team-mode@latest，所以宿主会在启动时和每 24 小时检查并热重载新版本
 > （新版本加载失败时旧版继续运行、保留安装）；也可手动执行 opencode plugin update "@te-river/opencode-team-mode@latest"。
-> 提示词和权限三元组住在生成出来的角色文件里，所以任何改过它们的版本都必须重跑
-> node <pkg>/scripts/gen-v2-config.mjs 重新生成七个角色和六条 /team-* 命令。
+> 提示词、权限三元组和技能住在生成出来的文件里，所以任何改过它们的版本都必须重跑
+> node <pkg>/scripts/gen-v2-config.mjs 重新生成七个角色、六条 /team-* 命令和两个技能。
 > 安装器 scripts/install.ps1 / install.sh 仍会做完整套，并且是唯一带迁移的路径：替换而非追加插件条目、
 > 重写并回读 default_agent、顺带重新生成角色文件。
 > 最后 opencode service restart 让新版本生效（勿用 opencode reload），然后验证：
@@ -89,7 +107,7 @@
 **第一步 · 安装。** 用[太长不看](#太长不看)那段话、跑安装脚本，或者照 [docs/installation-v2.md](./docs/installation-v2.md) 手动来。成败只取决于两件事：
 
 - 键名是 **`plugins`（复数）**，2.x 的条目是字符串或 `{ "package": …, "options": { … } }`。多个配置文件里的条目是**由低到高叠加、不是互相替换**，所以 Team 只能有一条——同时写进 `opencode.json` 和 `opencode.jsonc` 就是加载两遍。
-- 2.x 的插件**可以在 setup 里注册 agent**（`ctx.agent.transform`，`editor.update` 是 upsert；2.4.5 实测创建后 `ctx.agent.get` 能读回），但本包仍以生成文件为准：角色的权限矩阵只有写在文件里才是显式、可评审的，而 runtime 注册的 agent 能否活过配置目录合并、进入真实请求尚未验证。所以 `node <pkg>/scripts/gen-v2-config.mjs` 负责把七个角色和六条 `/team-*` 命令写进配置目录。安装器替你做这一步；手动装就等于自己做这一步。
+- 2.x 的插件**可以在 setup 里注册 agent**（`ctx.agent.transform`，`editor.update` 是 upsert；2.4.5 实测创建后 `ctx.agent.get` 能读回），但本包仍以生成文件为准：角色的权限矩阵只有写在文件里才是显式、可评审的，而 runtime 注册的 agent 能否活过配置目录合并、进入真实请求尚未验证。所以 `node <pkg>/scripts/gen-v2-config.mjs` 负责把七个角色、六条 `/team-*` 命令和两个技能（`team-workflow`、`team-goals`）写进配置目录（`agents/`、`commands/`、`skills/<id>/SKILL.md`）。安装器替你做这一步；手动装就等于自己做这一步。
 
 然后 `opencode service restart` 重启（桌面版从托盘退出，光关窗口不算）。会话中途重启是安全的：对话还在，只有正在跑的那次工具调用会被中断、需要重发。
 
@@ -97,11 +115,11 @@
 
 **第三步 · 提问。** `/team-run <任务>`，或者 `@team <任务>`。需要 ≥2 次派工时，你会先拿到一份 ≤30 行的计划，它等你批准。
 
-**更新。** 代码自己跟 `@latest` 走——宿主启动时以及每 24 小时检查一次，装上新版并热重载（新版加载失败则旧版继续运行）。提示词和权限三元组是生成文件，所以改过它们的版本要重跑生成器：
+**更新。** 代码自己跟 `@latest` 走——宿主启动时以及每 24 小时检查一次，装上新版并热重载（新版加载失败则旧版继续运行）。提示词、权限三元组和两个技能是生成文件，所以改过它们的版本要重跑生成器：
 
 ```bash
 opencode plugin update "@te-river/opencode-team-mode@latest"
-node <pkg>/scripts/gen-v2-config.mjs   # 只有 CHANGELOG 说提示词/三元组变了才需要
+node <pkg>/scripts/gen-v2-config.mjs   # 只有 CHANGELOG 说提示词 / 三元组 / 技能变了才需要
 opencode service restart
 ```
 
@@ -113,10 +131,10 @@ opencode service restart
 改动全在仓库之外；安装器会打印改了什么，并把值读回来：
 
 - **配置条目** → `~/.config/opencode/opencode.jsonc`（不存在就创建；我们会把 Team 条目从 `opencode.json` 收回——两个文件会合并，所以只保留一个 Team 条目）——直到你删掉那一行。
-- **七个角色 + 六条命令** → `~/.config/opencode/agents/*.md` 和 `~/.config/opencode/commands/*.md`，由已安装的包生成（插件能在 runtime 注册 agent，但契约是这些文件：权限显式可评审，且 runtime 注册能否活过配置合并尚未验证——所以这一步不是可选的）。
+- **七个角色 + 六条命令 + 两个技能** → `~/.config/opencode/agents/*.md`、`~/.config/opencode/commands/*.md` 和 `~/.config/opencode/skills/<id>/SKILL.md`，由已安装的包生成（插件能在 runtime 注册 agent，但契约是这些文件：权限显式可评审，且 runtime 注册能否活过配置合并尚未验证——所以这一步不是可选的）。
 - **默认角色** → 在角色文件落盘之后才写 `default_agent: "Team"`，并从磁盘读回。
 - **不会碰：** 宿主的 npm 缓存和 `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS`——2.x 原生支持后台子代理（宿主 **2.3.0** 起后台就是默认，安装器的 2.x 路径从不设这个旗标），**2.4.x** 宿主线上不需要任何环境变量。
-- **撤销：** 删掉 `plugins` 那一行（可选：删掉生成的 `agents/` / `commands/` 文件）再重启。
+- **撤销：** 删掉 `plugins` 那一行（可选：删掉生成的 `agents/` / `commands/` / `skills/` 文件）再重启。
 
 </details>
 
@@ -351,7 +369,7 @@ command；完全零重启做不到——宿主只在启动时读 MCP 连接，�
 [Apache License 2.0](./LICENSE)
 
 - [npm 包](https://www.npmjs.com/package/@te-river/opencode-team-mode) — `@te-river/opencode-team-mode`
-- [安装指南（**OpenCode 2.x**）](./docs/installation-v2.md) — 受支持的装法；七个角色和六条命令要生成到配置目录（插件能在 runtime 注册 agent，但契约是这些文件：权限显式，且 runtime 注册能否活过配置合并尚未验证）
+- [安装指南（**OpenCode 2.x**）](./docs/installation-v2.md) — 受支持的装法；七个角色、六条命令和两个技能要生成到配置目录（插件能在 runtime 注册 agent，但契约是这些文件：权限显式，且 runtime 注册能否活过配置合并尚未验证）；该页顶部有可直接复制的安装 / 更新 / 验证 TL;DR
 - [安装指南（1.18.x）](./docs/installation.md) — **仅历史**：那个人格已在 1.7.0 线里移除
 - [OpenCode](https://opencode.ai) · [文档](https://opencode.ai/docs) · [插件 API](https://opencode.ai/docs/plugins)
 - 模块地图、每层接缝和所有实测到的宿主事实：[AGENTS.md](./AGENTS.md)；每条 v2 论断背后的带日期证据：[docs/v2-port-notes.md](./docs/v2-port-notes.md)

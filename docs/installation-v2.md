@@ -32,14 +32,52 @@ opencode --version        # 2.x → this page ;  1.18.x → installation.md, whi
 
 ## Part A — English
 
-### The official CLI (main path), or the installer
+### TL;DR — install · update · verify
 
-The host's own CLI is the main path: four commands, and it is the flow the host itself
-documents (Step 1 has the copyable block). `scripts/install.sh` / `scripts\install.ps1`
-are the **automation / repair path** — they detect the host major version and run the same
-three steps end to end on 2.x (plugin entry → generate roles and commands → `default_agent`
-last, with a read-back from disk), which is what you want for a migration or a config that
-was hand-edited. Two things about them are said rather than implied:
+**Install** (three commands; `<pkg>` = the installed copy,
+`~/.config/opencode/node_modules/@te-river/opencode-team-mode`, on Windows
+`%USERPROFILE%\.config\opencode\node_modules\…`; the key is `plugins` and the host
+installs the package itself):
+
+```bash
+opencode plugin add "@te-river/opencode-team-mode@latest"
+node <pkg>/scripts/gen-v2-config.mjs   # 7 roles + 6 commands + 2 skills → ~/.config/opencode
+opencode service restart               # not `opencode reload` (#57719); then "default_agent": "Team" (Step 3)
+```
+
+**Update** — re-run the generator only when the CHANGELOG says prompts, permission triples
+or skills changed:
+
+```bash
+opencode plugin update "@te-river/opencode-team-mode@latest"
+node <pkg>/scripts/gen-v2-config.mjs   # only when prompts / triples / skills changed
+opencode service restart
+```
+
+**Verify** — four session-free checks, none creates a session (never `opencode run`):
+① `opencode plugin list --builtin` — the installed copy the restarted host runs;
+② `opencode plugin check "@te-river/opencode-team-mode@latest"` — what the config resolves
+to (the exact config string, not the bare name); ③ the boot log's `msg="loading plugin" …
+entrypoint=…` line plus our `v2-boot` row (`plugin_version`, `tools_registered: 9`);
+④ `ls ~/.config/opencode/skills` shows `team-workflow` and `team-goals` (one `SKILL.md` each).
+
+`plugin update` printing `No plugin updates available` or `Transport: timed out` is **not**
+a failure — the verdict is ① and the newest
+`~/.cache/opencode/npm/@te-river/opencode-team-mode@latest/<timestamp>/` directory. Long
+form: Steps 1–4 below; symptoms: the troubleshooting table.
+
+### The official CLI is the main path
+
+The three commands above are the flow the host itself documents (Step 1 has the copyable
+block). Stop there unless something goes wrong.
+
+#### Background — the installer (automation / repair path)
+
+`scripts/install.sh` / `scripts\install.ps1` are **not** part of the main path: they are the
+automation / repair path. They detect the host major version and run the same three steps end
+to end on 2.x (plugin entry → generate roles and commands → `default_agent` last, with a
+read-back from disk) — use them for a migration or a config that was hand-edited. Two things
+about them are said rather than implied:
 
 - the version probe also asks the **desktop app** (`resources/opencode-cli.version`,
   then the bundled `opencode-cli.exe --version`), because the desktop install does not
@@ -571,8 +609,9 @@ Removing the entry is only the first of three things; leaving the other two behi
    string your config holds; `plugin list` should stop showing it). For a local directory entry
    there is nothing to remove — delete that `plugins` item by hand, since `plugin remove` takes
    no path target.
-2. Delete the generated files: `~/.config/opencode/agents/{Team,architect,implementer,reviewer,tester,researcher,computerUser}.md`
-   and `~/.config/opencode/commands/team-*.md`. Only files carrying our marker were written
+2. Delete the generated files: `~/.config/opencode/agents/{Team,architect,implementer,reviewer,tester,researcher,computerUser}.md`,
+   `~/.config/opencode/commands/team-*.md` and `~/.config/opencode/skills/{team-workflow,team-goals}/SKILL.md`.
+   Only files carrying our marker were written
    by the generator — anything else you wrote yourself is yours.
 3. Remove `"default_agent": "Team"` if you set it. A default naming an agent that no longer
    exists is not an error: the host silently falls back to `build`, and every new session stops
@@ -606,10 +645,44 @@ On the desktop, **Settings › Extensions › Plugins** can switch a plugin's de
 
 ## Part B — 中文
 
-### 官方 CLI（主路径），或者安装器
+### 最短路径 —— 安装 · 更新 · 验证
 
-宿主自带的 CLI 就是主路径：四条命令，也是宿主自己的官方流程（第 1 步有可直接复制的代码块）。
-`scripts/install.sh` / `scripts\install.ps1` 是**自动化 / 修复路径**：它们探测宿主主版本，并在 2.x 上把同样三步全做完（插件条目 → 生成角色与命令 → 最后写 `default_agent`，并从磁盘读回校验）——迁移、或配置被手改过之后，用它们最省事。关于安装器，两件事直说而不含糊：
+**安装**（三条命令；`<pkg>` = 已安装的那份，POSIX 是
+`~/.config/opencode/node_modules/@te-river/opencode-team-mode`，Windows 是
+`%USERPROFILE%\.config\opencode\node_modules\…`；键名是 `plugins`，宿主启动时自己装包）：
+
+```bash
+opencode plugin add "@te-river/opencode-team-mode@latest"
+node <pkg>/scripts/gen-v2-config.mjs   # 7 角色 + 6 命令 + 2 技能 → ~/.config/opencode
+opencode service restart               # 不要用 `opencode reload`（#57719）；再写 "default_agent": "Team"（第 3 步）
+```
+
+**更新**——只有 CHANGELOG 说提示词、权限三元组或技能有变时，才重跑生成器：
+
+```bash
+opencode plugin update "@te-river/opencode-team-mode@latest"
+node <pkg>/scripts/gen-v2-config.mjs   # 仅当提示词 / 三元组 / 技能有变
+opencode service restart
+```
+
+**验证**——四条检查全部零会话，不创建任何会话（绝不跑 `opencode run`）：
+① `opencode plugin list --builtin`——已安装、重启后在跑的版本；
+② `opencode plugin check "@te-river/opencode-team-mode@latest"`——配置最终解析到哪一版
+（用配置原串，不是裸包名）；③ 重启后的 boot 日志 `msg="loading plugin" … entrypoint=…` 行，
+以及我们的 `v2-boot` 行（`plugin_version`、`tools_registered: 9`）；
+④ `ls ~/.config/opencode/skills` 里能看到 `team-workflow` 和 `team-goals`（各有一个 `SKILL.md`）。
+
+`plugin update` 打印 `No plugin updates available` / `Transport: timed out` **不算失败**——判据是 ① 加上
+`~/.cache/opencode/npm/@te-river/opencode-team-mode@latest/<时间戳>/` 下最新的目录。长叙述见下面第 1–4 步；
+症状查故障排查表。
+
+### 官方 CLI 是主路径
+
+上面三条命令就是宿主自己的官方流程（第 1 步有可直接复制的代码块）。一切顺利就到此为止。
+
+#### 背景 —— 安装器（自动化 / 修复路径）
+
+`scripts/install.sh` / `scripts\install.ps1` **不在**主路径上：它们是自动化 / 修复路径。它们探测宿主主版本，并在 2.x 上把同样三步全做完（插件条目 → 生成角色与命令 → 最后写 `default_agent`，并从磁盘读回校验）——迁移、或配置被手改过之后，用它们最省事。关于安装器，两件事直说而不含糊：
 
 - 版本探测也会去问**桌面端**（`resources/opencode-cli.version`，再试自带的 `opencode-cli.exe --version`），因为桌面安装不把 `opencode` 放进 `PATH`——在这种机器上，只探 PATH 会得到"没找到"，而 2.0.16 正在跑；
 - 这条 v2 分支**已经在活体 2.0.18 宿主上端到端跑过**（两个前端都跑了，`HOME` 与 `USERPROFILE` 重定向）：Team 只有**一条** `loading plugin`、零加载失败、`v2-boot tools_registered:9`、每个配置文件里别人家的条目原样保留、旧的 `.json` 之后仍能被严格 `JSON.parse`。是"跑"而不是"读"抓出并修好了两个缺陷：`ours()` 认不出工作树路径的写法（下一次运行就会加出**第二条**条目——恰好是这个函数存在的理由），以及 PowerShell 的 `Copy-Item <src>\* <dst>` 在目标目录尚不存在时会中途抛错，留下半份包。下面的手动步骤是参照：安装器在你那台宿主上表现不对，就按它们做，并回报是哪一步说了什么。
@@ -1035,8 +1108,8 @@ env 文件的**路径**红线不被它关掉——`.env` / shell rc 家族在任
 1. 去掉条目：`opencode plugin remove "@te-river/opencode-team-mode@latest"`（写你配置里的原串；
    `opencode plugin list` 应该不再显示它）。若装的是本地目录条目，`plugin remove` 不接受路径，
    请手工删掉 `plugins` 里的那一项。
-2. 删掉生成的文件：`~/.config/opencode/agents/{Team,architect,implementer,reviewer,tester,researcher,computerUser}.md`
-   和 `~/.config/opencode/commands/team-*.md`。只有带我们标记的文件是生成器写的，你自己写的
+2. 删掉生成的文件：`~/.config/opencode/agents/{Team,architect,implementer,reviewer,tester,researcher,computerUser}.md`、
+   `~/.config/opencode/commands/team-*.md` 和 `~/.config/opencode/skills/{team-workflow,team-goals}/SKILL.md`。只有带我们标记的文件是生成器写的，你自己写的
    东西它从不碰。
 3. 如果设过 `"default_agent": "Team"`，一并删掉。默认值指向一个不存在的角色**不算错误**：
    宿主会静默退回 `build`，此后每个新会话都不再是 Team，而现场没有任何解释。
