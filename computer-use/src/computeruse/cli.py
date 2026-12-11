@@ -28,6 +28,7 @@ import argparse
 import json
 import platform
 import sys
+import time
 
 from . import SERVER_NAME, __version__
 
@@ -39,7 +40,224 @@ def _versions() -> dict:
     return {"python": platform.python_version(), "mss": getattr(mss, "__version__", "unknown"), "pillow": pillow_version}
 
 
-def run_selftest(capture_probe: bool = False) -> tuple[dict, int]:
+def _probe_na(reason: str, started: dict, **extra) -> dict:
+    """A probe that cannot decide says so; it never guesses `true`."""
+    result = {
+        "verdict": "n/a",
+        "decision": "n/a",
+        "reason": reason,
+        "excluded_from_capture": None,
+        "positive_control": False,
+        "enabled": bool(started.get("enabled")),
+        "running": bool(started.get("running")),
+        "mode": started.get("mode"),
+        "capture_mode": started.get("capture_mode"),
+        "capture_excluded": started.get("capture_excluded"),
+        "affinity": started.get("affinity"),
+        "monitor": started.get("monitor"),
+        "work_area": started.get("work_area"),
+        "overlaps_taskbar": started.get("overlaps_taskbar"),
+        "taskbar_band_touched": started.get("taskbar_band_touched"),
+        "frame_mode": started.get("frame_mode"),
+        "taskbar_edge_px": started.get("taskbar_edge_px"),
+        "taskbar_state": started.get("taskbar_state"),
+        "visible": bool(started.get("visible")),
+        "paint_error": started.get("paint_error"),
+        "window_count": started.get("window_count"),
+        "ambient_windows": started.get("ambient_windows"),
+        "ambient_alpha_max": started.get("ambient_alpha_max"),
+        "ambient_fps": started.get("ambient_fps"),
+        "taskbar_lit": None,
+        "ai_view_blue_pixels": None,
+        "user_view_blue_pixels": None,
+        "band_seen": None,
+        "band_excluded": None,
+        "error": started.get("error"),
+    }
+    result.update(extra)
+    return result
+
+
+def _set_display_affinity(hwnd: int, value: int) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+    user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+    return bool(user32.SetWindowDisplayAffinity(int(hwnd), int(value)))
+
+
+def _rect_text(rect) -> str:
+    return ",".join(str(int(v)) for v in rect) if rect else "None"
+
+
+def run_indicator_probe(mode=None, sound=None) -> dict:
+    """Show the indicator frame for ~1.5 s and MEASURE whether it can be captured.
+
+    The decision has a positive control, because "the excluded frame shows no
+    band" is also what a window that never painted looks like:
+
+    1. the frame must be visible and ``paint_error`` must be null;
+    2. in affinity mode EVERY window's affinity is temporarily turned OFF and the
+       frame must then CONTAIN the band (otherwise the probe cannot see it at all);
+    3. the affinity is restored (or, in hide mode, ``suspend_capture`` is used)
+       and the next frame must NOT contain it.
+
+    Only then is the answer ``true``; a visible leak is ``false``; anything the
+    probe could not prove is ``n/a`` with its reason (exit 2).  The band diff is
+    measured over the **rcWork** band inside the full-monitor frame.
+    """
+    from . import capture, dpi
+    from .indicator import (
+        EDGE_PX,
+        WDA_EXCLUDEFROMCAPTURE,
+        Indicator,
+        blue_introduced,
+        blue_stable_introduced,
+        monitor_geometry_at,
+        probe_band_present,
+        probe_decision,
+        rect_band_diff,
+        taskbar_bands,
+    )
+
+    dpi.ensure_dpi_aware()
+    indicator = Indicator(mode=mode, sound=sound, panic_state=lambda: "ai")
+    started = indicator.start()
+    if not started.get("enabled") or not started.get("running"):
+        reason = started.get("error") or (
+            "indicator disabled" if not started.get("enabled") else "indicator thread did not start"
+        )
+        indicator.stop()
+        return _probe_na(reason, started)
+
+    geometry = monitor_geometry_at()
+    if geometry is None:
+        indicator.stop()
+        return _probe_na("no-monitor", started)
+
+    monitor, work = geometry["monitor"], geometry["work"]
+    region = [monitor[0], monitor[1], monitor[2], monitor[3]]
+    started_at = time.monotonic()
+    seen = excluded = None
+    suspend_ok = None
+    restored = None
+    try:
+        before = capture.grab(region=region)
+        indicator.pulse((work[0] + work[2]) // 2, (work[1] + work[3]) // 2)
+        time.sleep(0.45)  # fade-in is <= 150 ms; sample once the breathing frame is up
+        shown = indicator.snapshot()
+        if not shown.get("visible"):
+            return _probe_na("not-visible", shown)
+        if shown.get("paint_error"):
+            return _probe_na(f"paint-error: {shown['paint_error']}", shown)
+        capture_mode = shown.get("capture_mode")
+
+        if capture_mode == "affinity":
+            handles = indicator.window_handles
+            if not handles:
+                return _probe_na("no-hwnd", shown)
+            try:
+                for hwnd in handles:
+                    _set_display_affinity(hwnd, 0)  # positive control: let the frame see it
+                time.sleep(0.05)
+                seen = capture.grab(region=region)
+            finally:
+                restored = all(
+                    [_set_display_affinity(hwnd, WDA_EXCLUDEFROMCAPTURE) for hwnd in handles]
+                )
+            if not restored:
+                return _probe_na("affinity-restore-failed", shown)
+            time.sleep(0.05)
+            excluded = capture.grab(region=region)
+            time.sleep(0.05)
+            excluded_again = capture.grab(region=region)
+        elif capture_mode == "hide":
+            seen = capture.grab(region=region)  # no affinity: the live frame is the control
+            suspend_ok = indicator.suspend_capture()
+            try:
+                excluded = capture.grab(region=region)
+                time.sleep(0.05)
+                excluded_again = capture.grab(region=region)
+            finally:
+                indicator.resume_capture()
+        else:
+            return _probe_na(f"capture-mode={capture_mode}", shown)
+
+        frame_band = [0, 0, before.width, before.height]
+        seen_diff = rect_band_diff(before.raw, seen.raw, before.width, before.height, frame_band, EDGE_PX)
+        excluded_diff = rect_band_diff(
+            before.raw, excluded.raw, before.width, before.height, frame_band, EDGE_PX
+        )
+        seen_visible = probe_band_present(seen_diff)
+        excluded_visible = probe_band_present(excluded_diff, control=seen_diff)
+        decision = probe_decision(seen_diff, excluded_diff, suspend_ok)
+        ai_blue = blue_stable_introduced(
+            before.raw, excluded.raw, excluded_again.raw, before.width, before.height
+        )
+        user_blue = blue_introduced(before.raw, seen.raw, before.width, before.height)
+        taskbar_blue = 0
+        for band in taskbar_bands(monitor, work):
+            offset = (
+                band[0] - monitor[0],
+                band[1] - monitor[1],
+                band[2] - monitor[0],
+                band[3] - monitor[1],
+            )
+            taskbar_blue += blue_introduced(before.raw, seen.raw, before.width, before.height, offset)
+        result = dict(shown)
+        result.update(
+            {
+                "excluded_from_capture": (not excluded_visible) if seen_visible else None,
+                "positive_control": seen_visible,
+                "band_seen": seen_diff,
+                "band_excluded": excluded_diff,
+                "suspend_ok": suspend_ok,
+                "affinity_restored": restored,
+                "ai_view_blue_pixels": ai_blue,
+                "user_view_blue_pixels": user_blue,
+                "taskbar_lit": bool(taskbar_blue > 0),
+                "error": shown.get("error"),
+            }
+        )
+        if decision == "not-painted":
+            result.update(
+                verdict="n/a",
+                reason="positive-control-not-painted",
+                excluded_from_capture=None,
+            )
+        elif decision == "suspend-timeout":
+            # The hide fallback failed to take the frame down, so the same failure
+            # in server._shot would let the band into a screenshot.  That is a
+            # false exclusion even if this particular frame looks clean.
+            result.update(verdict="false", reason="suspend-timeout")
+        elif decision == "leaked":
+            result.update(verdict="false", reason="border-was-captured")
+        else:
+            result.update(verdict="true", reason=None)
+        if ai_blue > 0:
+            # The AI view must contain ZERO of our overlay.  A frame that still
+            # shows a stable blue blob is a leak even when the border diff looked
+            # quiet, so `true` may never be printed over it.
+            result.update(verdict="false", reason="ai-view-contaminated", excluded_from_capture=False)
+        result["decision"] = decision
+        return result
+    except Exception as exc:
+        return _probe_na(f"{type(exc).__name__}: {exc}", started)
+    finally:
+        remaining = 1.5 - (time.monotonic() - started_at)
+        if remaining > 0:
+            time.sleep(remaining)  # keep the frame up for ~1.5 s in total
+        indicator.stop()
+
+
+def run_selftest(
+    capture_probe: bool = False,
+    indicator_probe: bool = False,
+    indicator_mode: str | None = None,
+    indicator_sound: str | None = None,
+) -> tuple[dict, int]:
     from . import capture, dpi
 
     report = dpi.dpi_report()
@@ -56,6 +274,7 @@ def run_selftest(capture_probe: bool = False) -> tuple[dict, int]:
         "virtual_screen": None,
         "monitors": None,
         "capture": None,
+        "indicator": None,
     }
     exit_code = 0 if report["dpi_aware"] else 1
     try:
@@ -69,6 +288,22 @@ def run_selftest(capture_probe: bool = False) -> tuple[dict, int]:
             payload["capture"] = capture.probe()["capture"]
         except Exception as exc:
             payload["capture"] = {"error": f"{type(exc).__name__}: {exc}"}
+            exit_code = 1
+    if indicator_probe:
+        try:
+            payload["indicator"] = run_indicator_probe(mode=indicator_mode, sound=indicator_sound)
+        except Exception as exc:
+            payload["indicator"] = {
+                "verdict": "n/a",
+                "reason": f"probe-threw: {type(exc).__name__}: {exc}",
+                "excluded_from_capture": None,
+                "enabled": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        verdict = payload["indicator"].get("verdict")
+        if verdict == "n/a":
+            exit_code = 2
+        elif verdict != "true":
             exit_code = 1
     return payload, exit_code
 
@@ -95,32 +330,121 @@ def _print_selftest_text(payload: dict) -> None:
             print(f"capture: FAILED {cap['error']}")
         else:
             print(f"capture: {cap['width']}x{cap['height']} sha1={cap['sha1']} bytes={cap['bytes']}")
+    if payload.get("indicator") is not None:
+        ind = payload["indicator"]
+        verdict = ind.get("verdict") or ("true" if ind.get("excluded_from_capture") else "n/a")
+        print(
+            f"indicator_capture_excluded: {verdict} mode={ind.get('capture_mode')} "
+            f"affinity={ind.get('affinity')} capture_excluded={ind.get('capture_excluded')} "
+            f"monitor={_rect_text(ind.get('monitor'))} work_area={_rect_text(ind.get('work_area'))} "
+            f"frame_mode={ind.get('frame_mode')} taskbar_edge_px={ind.get('taskbar_edge_px')} "
+            f"overlaps_taskbar={str(bool(ind.get('overlaps_taskbar'))).lower()} "
+            f"taskbar_band_touched={ind.get('taskbar_band_touched')} "
+            f"taskbar_state={ind.get('taskbar_state')} "
+            f"window_count={ind.get('window_count')} ambient_windows={ind.get('ambient_windows')} "
+            f"ambient_alpha_max={ind.get('ambient_alpha_max')} ambient_fps={ind.get('ambient_fps')} "
+            f"taskbar_lit={str(bool(ind.get('taskbar_lit'))).lower()} "
+            f"ai_view_blue_pixels={ind.get('ai_view_blue_pixels')} "
+            f"user_view_blue_pixels={ind.get('user_view_blue_pixels')}"
+        )
+        if ind.get("reason"):
+            print(f"indicator_probe_reason: {ind['reason']}")
+        if ind.get("error"):
+            print(f"indicator_error: {ind['error']}")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="computeruse",
-        description="Computer-use MCP server for OpenCode Team Mode (7 tools, before/after change verdicts).",
+        description="Computer-use MCP server for OpenCode Team Mode (11 tools, before/after change verdicts).",
     )
     parser.add_argument("--budget", type=int, default=200, help="mutating actions allowed per process (default 200)")
     parser.add_argument("--audit-ttl-days", type=int, default=7, help="days of audit rows/frames to keep (default 7)")
     parser.add_argument("--audit-dir", default=None, help="override the audit root (default %%LOCALAPPDATA%%/te-river/computeruse/audit)")
     parser.add_argument("--selftest", action="store_true", help="print DPI + virtual screen and exit")
     parser.add_argument("--capture-probe", action="store_true", help="with --selftest: also grab one frame and print its sha1")
+    parser.add_argument("--indicator-probe", action="store_true",
+                        help="with --selftest: show the indicator edge for ~1.5s and print whether mss captures it")
+    parser.add_argument("--indicator-preview", action="store_true",
+                        help="export cu-indicator-preview-user.png / user-12.png (two edge-wave phases), ai.png (zero-blue AI view), ambient-00/12.png (continuous work+taskbar field) to %%TEMP%% and exit")
+    parser.add_argument("--indicator", choices=["auto", "on", "off"], default=None,
+                        help="desktop operation indicator: auto (default; on for a Windows interactive desktop), on, off")
+    parser.add_argument("--indicator-sound", choices=["both", "start", "off"], default=None,
+                        help="indicator tones: both (default), start, off")
     parser.add_argument("--json", action="store_true", help="with --selftest: print JSON instead of key: value lines")
     parser.add_argument("--version", action="store_true", help="print the package version and exit")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    # The probe lights the real screen and needs the selftest's harness; alone it
+    # used to fall through into the stdio server and block a terminal with no
+    # explanation.  argparse exits 2 and prints the reason.
+    if args.indicator_probe and not args.selftest:
+        parser.error("--indicator-probe requires --selftest")
 
     if args.version:
         print(f"{SERVER_NAME} {__version__}")
         return 0
 
+    if args.indicator_preview:
+        from .indicator import export_previews
+
+        info = export_previews()
+        user = info["user"]
+        print(
+            f"indicator_preview_user: {user['path']} monitor={_rect_text(user['monitor'])} "
+            f"work_area={_rect_text(user['work_area'])} frame_mode={user.get('frame_mode')} "
+            f"taskbar_edge_px={user.get('taskbar_edge_px')} "
+            f"overlaps_taskbar={str(bool(user['overlaps_taskbar'])).lower()} "
+            f"taskbar_band_touched={user.get('taskbar_band_touched')} "
+            f"taskbar_state={user.get('taskbar_state')} "
+            f"window_count={user.get('window_count')} "
+            f"ambient_windows={user.get('ambient_windows')} "
+            f"taskbar_lit={str(bool(user.get('taskbar_lit'))).lower()} "
+            f"user_view_blue_pixels={user.get('user_view_blue_pixels')} "
+            f"ambient_boundary_delta={user.get('ambient_boundary_delta')}"
+        )
+        print(
+            f"indicator_preview_user_late: {user['user_late_path']} "
+            f"changed={user.get('user_late_changed')} "
+            f"edge_alpha={user['edge']['edge_alpha']} "
+            f"edge_late_alpha={user['edge_late']['edge_alpha']} "
+            f"edge_peak_shift={user.get('edge_peak_shift')} "
+            f"reach_10={user['edge']['reach_10']} "
+            f"reach_10_late={user['edge_late']['reach_10']}"
+        )
+        print(
+            f"indicator_preview_ai: {info['ai']['path']} "
+            f"ai_view_blue_pixels={info['ai']['ai_view_blue_pixels']}"
+        )
+        for frame in info["ambient"]:
+            print(
+                f"indicator_ambient: index={frame['index']:02d} t={frame['t']:.2f} "
+                f"path={frame['path']} blue_pixels={frame['blue_pixels']} "
+                f"changed_vs_t0={frame['changed_vs_t0']}"
+            )
+        for frame in info["flow"]:
+            edge = frame.get("edge") or {}
+            print(
+                f"indicator_flow: phase={frame['phase']:.3f} path={frame['path']} "
+                f"blue_pixels={frame['blue_pixels']} blue_delta={frame['blue_delta']} "
+                f"changed_vs_frame0={frame['changed_vs_frame0']} "
+                f"edge_alpha={edge.get('edge_alpha')} "
+                f"edge_peak={edge.get('edge_peak')} reach_10={edge.get('reach_10')}"
+            )
+        return 0
+
     if args.selftest:
-        payload, code = run_selftest(capture_probe=args.capture_probe)
+        payload, code = run_selftest(
+            capture_probe=args.capture_probe,
+            indicator_probe=args.indicator_probe,
+            indicator_mode=args.indicator,
+            indicator_sound=args.indicator_sound,
+        )
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
@@ -140,7 +464,13 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         pass
 
-    server = ComputerUseServer(budget=args.budget, ttl_days=args.audit_ttl_days, audit_root=args.audit_dir)
+    server = ComputerUseServer(
+        budget=args.budget,
+        ttl_days=args.audit_ttl_days,
+        audit_root=args.audit_dir,
+        indicator_mode=args.indicator,
+        indicator_sound=args.indicator_sound,
+    )
     try:
         server.start()
         return serve(server, stdout=protocol_out)

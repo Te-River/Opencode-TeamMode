@@ -61,7 +61,7 @@ def patch_shot(monkeypatch, server, colour=(10, 20, 30)):
     image = Image.new("RGB", SHOT_SIZE, colour)
 
     def shot(region=None, display=None):
-        return _frame(), image.copy()
+        return _frame(), image.copy(), True, None
 
     monkeypatch.setattr(server, "_shot", shot)
 
@@ -90,6 +90,45 @@ def rows_of(server):
 
 def envelope_of(result):
     return json.loads(result["content"][0]["text"])
+
+
+def test_redact_args_fingerprints_a_top_level_title():
+    safe = cu_server.audit_mod.redact_args("focus_window", {"title": "S3CRET-plan.docx", "hwnd": 5})
+    assert "title" not in safe
+    assert safe["title_len"] == len("S3CRET-plan.docx")
+    assert safe["title_sha1_8"] == hashlib.sha1("S3CRET-plan.docx".encode("utf-8")).hexdigest()[:8]
+    assert safe["hwnd"] == 5
+
+
+def test_focus_window_row_never_carries_the_live_title(tmp_path, monkeypatch):
+    title = f"S3CRET-plan.docx - 记事本"
+    server = make_server(tmp_path)
+    patch_desktop(monkeypatch, title)
+    patch_shot(monkeypatch, server)
+    monkeypatch.setattr(cu_server.input_mod, "focus_window", lambda hwnd: True)
+    envelope = envelope_of(server.call_tool("focus_window", {"title": title, "settle_ms": 0}))
+    rows, raw = rows_of(server)
+    assert len(rows) == 1
+    assert "S3CRET" not in raw
+    assert rows[0]["args_echo"]["title_len"] == len(title)
+    assert rows[0]["args_echo"]["title_sha1_8"] == hashlib.sha1(title.encode("utf-8")).hexdigest()[:8]
+    # The reply keeps the live title: the model needs it to retry.
+    assert envelope["args_echo"]["title"] == title
+
+
+def test_focus_window_refusal_row_is_also_fingerprinted(tmp_path, monkeypatch):
+    title = "S3CRET-plan.docx - 记事本"
+    server = make_server(tmp_path)
+    patch_desktop(monkeypatch, title)
+    patch_shot(monkeypatch, server)
+    server.panic.state = "user"
+    envelope = envelope_of(server.call_tool("focus_window", {"title": title}))
+    rows, raw = rows_of(server)
+    assert envelope["refused"] == "user-took-control"
+    assert len(rows) == 1
+    assert "S3CRET" not in raw
+    assert rows[0]["args_echo"]["title_len"] == len(title)
+    assert rows[0]["args_echo"]["title_sha1_8"] == hashlib.sha1(title.encode("utf-8")).hexdigest()[:8]
 
 
 # --------------------------------------------------------------------------

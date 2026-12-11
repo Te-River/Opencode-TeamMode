@@ -160,7 +160,7 @@ Slash commands map onto the same specialists: `/team-plan` (Architect), `/team-i
 - **`envProtect: "off"` no longer lifts the env-file path red line** (`65f738f` + `3df9c2e`). `off` now governs only R6's fine-grained ask face + extra-deny; the `.env` / shell-rc family stays denied under every value, for `read` / `write` / `edit` / `glob` / `grep` and for env-file-bearing input fields — and the shipped refusal text says so verbatim. Releases before 1.9.8 let `off` short-circuit the path faces: that was a bug, now fixed.
 - **A computer-use upgrade takes one restart — and one restart is the floor** (`b3393a3`). Each version installs into its own versioned directory, so no running file is replaced and the install completes while OpenCode is up; the one restart is only what lets the host load the new MCP command. The 1.9.7 and earlier installers did the in-place `uv tool install --force` two-pass dance (history).
 - **The plugin no longer gates the host's built-in browser.** The 2026-11-07 user decision deleted `v2-browser-gate.ts` whole. **Accepted and stated consequence:** a role offered the `browser_*` catalog can reach cloud-metadata and private-space addresses through the browser — no interception, and no dialog (2.x gives a plugin none). What stays: `tm_webfetch` / `tm_search`'s own address red lines, the permission matrix's role visibility, and snapshot capping-keeping-addressing in `v2-offload`.
-- **computer-use 0.0.7 is released** — `CU_AUDIT_MAX_BYTES` (default 64 MiB — the total-size cap on the audit trail, `0` = no cap) and `CU_IMAGE_BUDGET_BYTES` (default 4 MiB — the per-process budget for JPEGs allowed to ride replies) plus repeat-frame dedup are shipped capabilities now.
+- **computer-use 0.0.8 is released** — the desktop indicator (a 30px edge wave around the whole screen, one continuous plasma sliced into work+taskbar windows, no marquee, the taskbar tinted but still visible, and **zero indicator pixels in AI captures**) plus the **11-tool** surface (`list_windows` / `focus_window` / `move` / `wait` added; 7 mutating / 4 read-only) and the 0.0.7 budget knobs (`CU_AUDIT_MAX_BYTES`, `CU_IMAGE_BUDGET_BYTES`).
 
 **v2 registers nine governed tools:** `tm_fetch`, `tm_webfetch`, `tm_search`, `tm_memory`, `tm_join`, `tm_stats`, `tm_board_write`, `tm_ledger`, `tm_goal`.
 
@@ -208,7 +208,7 @@ Sub-agents cannot message each other live, so coordination is a **structured rep
 ## 🖱️ Optional: computer use (real desktop)
 
 An **optional** MCP server (`computeruse`, off by default, shipped as its own
-[release asset](https://github.com/Te-River/Opencode-TeamMode/releases/tag/computeruse-v0.0.7))
+[release asset](https://github.com/Te-River/Opencode-TeamMode/releases/tag/computeruse-v0.0.8))
 that lets `Team` (the lead) and the **ComputerUser** specialist take screenshots and drive the
 mouse/keyboard. `researcher`, `tester`, `architect`, `implementer` and `reviewer` are turned away
 at **three** layers — because the first one we built turned out to be a no-op on a live host:
@@ -219,7 +219,7 @@ role carried on the event); ③ the outer program text, matching `computer[\s._-
 gate, **not** a sandbox.
 
 **Window scope is the point.** Every tool takes `window: "<title substring>"`: `screenshot`
-crops to that window and never steals focus, while the five mutating tools focus it, act, and put
+crops to that window and never steals focus, while the seven mutating tools focus it, act, and put
 *your* previous foreground window back afterwards. Without it a call means "whatever happens to
 be on top" — which is how a feature like this loses a user's trust in one click.
 
@@ -258,7 +258,7 @@ while OpenCode is up. That one restart is only what lets the host load the new c
 fully zero-restart upgrade is impossible — the host reads its MCP connections at startup, and this
 installer never kills a process.
 
-**computer-use 0.0.7 (released)** adds two user-visible knobs — 0.0.6 does not have them: `CU_AUDIT_MAX_BYTES` (default 64 MiB — the total-size cap on
+**computer-use 0.0.8 (released)** brings the desktop indicator and the 11-tool surface (7 mutating / 4 read-only), while the 0.0.7 budget knobs remain: `CU_AUDIT_MAX_BYTES` (default 64 MiB — the total-size cap on
 the audit trail, `0` = no cap) and `CU_IMAGE_BUDGET_BYTES` (default 4 MiB — the per-process budget
 for JPEGs allowed to ride replies; an image left out of a reply is not a blank screen and not
 "nothing changed").

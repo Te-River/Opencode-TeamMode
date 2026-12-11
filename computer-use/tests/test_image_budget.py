@@ -61,7 +61,7 @@ class Screen:
             raw=raw, width=width, height=height, left=left, top=top,
             sha1=hashlib.sha1(raw).hexdigest(),
         )
-        return frame, image.copy()
+        return frame, image.copy(), True, None
 
     def install(self, monkeypatch, server):
         monkeypatch.setattr(server, "_shot", self.shot)

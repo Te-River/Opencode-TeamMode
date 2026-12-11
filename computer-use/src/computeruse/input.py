@@ -37,6 +37,7 @@ MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x01000
 MOUSEEVENTF_ABSOLUTE = 0x8000
 MOUSEEVENTF_VIRTUALDESK = 0x4000
 
@@ -218,30 +219,59 @@ _BUTTONS = {
     "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
 }
 
+# Modifier key-down/up use the same KEYEVENTF path as press(); the left-hand
+# VK is enough for ctrl/shift/alt (the OS merges it into the generic key) and
+# 0x5B is the left Windows key.
+_MODIFIER_VKS = {"ctrl": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B}
+
+
+def _modifier_vks(modifiers) -> list[int]:
+    out: list[int] = []
+    for name in modifiers or []:
+        key = str(name).strip().lower()
+        vk = _MODIFIER_VKS.get(key)
+        if vk is None:
+            raise ValueError(f"unknown modifier: {name!r}")
+        if vk not in out:
+            out.append(vk)
+    return out
+
 
 def move_to(x: int, y: int) -> None:
     _send(_abs_move(int(x), int(y)))
 
 
-def click(x: int, y: int, button: str = "left", clicks: int = 1) -> None:
+def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers=None) -> None:
     down, up = _BUTTONS[button]
-    events = [_abs_move(int(x), int(y))]
-    for _ in range(max(1, int(clicks))):
-        events.append(_mouse_event(down))
-        events.append(_mouse_event(up))
-    _send(*events)
+    mods = _modifier_vks(modifiers)
+    try:
+        if mods:
+            _send(*[_key_event(vk) for vk in mods])
+        events = [_abs_move(int(x), int(y))]
+        for _ in range(max(1, int(clicks))):
+            events.append(_mouse_event(down))
+            events.append(_mouse_event(up))
+        _send(*events)
+    finally:
+        # A held modifier must be released even if the click send throws, or the
+        # user's next keystroke becomes a shortcut nobody asked for.
+        if mods:
+            _send(*[_key_event(vk, up=True) for vk in reversed(mods)])
 
 
-def scroll(x: int, y: int, delta: int) -> None:
-    # WHEEL_DELTA is 120 per notch; positive is away from the user (up).
-    _send(_abs_move(int(x), int(y)), _mouse_event(MOUSEEVENTF_WHEEL, data=int(delta)))
+def scroll(x: int, y: int, delta: int, horizontal: bool = False) -> None:
+    # WHEEL_DELTA is 120 per notch; vertical positive is away from the user (up),
+    # horizontal positive is to the right (MOUSEEVENTF_HWHEEL).
+    flag = MOUSEEVENTF_HWHEEL if horizontal else MOUSEEVENTF_WHEEL
+    _send(_abs_move(int(x), int(y)), _mouse_event(flag, data=int(delta)))
 
 
-def drag(from_xy: tuple[int, int], to_xy: tuple[int, int], duration_ms: int = 300) -> None:
+def drag(from_xy: tuple[int, int], to_xy: tuple[int, int], duration_ms: int = 300, button: str = "left") -> None:
+    down, up = _BUTTONS[button]
     x0, y0 = int(from_xy[0]), int(from_xy[1])
     x1, y1 = int(to_xy[0]), int(to_xy[1])
     steps = max(4, min(60, int(duration_ms) // 15))
-    _send(_abs_move(x0, y0), _mouse_event(MOUSEEVENTF_LEFTDOWN))
+    _send(_abs_move(x0, y0), _mouse_event(down))
     try:
         for i in range(1, steps + 1):
             t = i / steps
@@ -251,7 +281,7 @@ def drag(from_xy: tuple[int, int], to_xy: tuple[int, int], duration_ms: int = 30
         # The release must happen even if a move throws, or the desktop is left
         # with the button held down and the user's next click does something
         # nobody asked for.
-        _send(_abs_move(x1, y1), _mouse_event(MOUSEEVENTF_LEFTUP))
+        _send(_abs_move(x1, y1), _mouse_event(up))
 
 
 # --- keyboard -------------------------------------------------------------
@@ -535,40 +565,54 @@ def describe_window(hwnd: int) -> dict | None:
     }
 
 
-def find_windows(pattern: str, limit: int = 8) -> list[dict]:
-    """Visible top-level windows whose title contains `pattern` (case-insensitive).
+def _window_area(win: dict) -> int:
+    rect = win.get("rect") or [0, 0, 0, 0]
+    return max(0, int(rect[2]) - int(rect[0])) * max(0, int(rect[3]) - int(rect[1]))
 
-    Biggest first: a dialog's owner is usually the whole app window, and the
-    dialog is what the caller means.  Bounded at 64 candidates because an
-    unbounded EnumWindows on a busy desktop is a lot of GetWindowText calls.
-    """
+
+def _visible_windows(cap: int = 64, needle: str | None = None) -> list[dict]:
+    """Visible top-level windows, biggest first; the one enumeration behind both
+    `find_windows` (filtered, cap = matches) and `visible_windows` (unfiltered,
+    cap = windows).  Scanning continues until `cap` candidates match, exactly like
+    the old find_windows cap."""
     user32, _ = _libs()
-    needle = (pattern or "").strip().lower()
-    if not needle:
-        return []
     found: list[dict] = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def _visit(hwnd, _lparam):
-        if len(found) >= 64:
+        if len(found) >= cap:
             return False
         try:
             if user32.IsWindowVisible(hwnd):
                 info = describe_window(int(hwnd))
-                if info and needle in (info.get("title") or "").lower() and info.get("rect"):
-                    found.append(info)
+                if info and info.get("rect"):
+                    if needle is None or needle in (info.get("title") or "").lower():
+                        found.append(info)
         except Exception:
             pass  # one odd window must not abort the enumeration
         return True
 
     user32.EnumWindows(_visit, 0)
+    found.sort(key=_window_area, reverse=True)
+    return found
 
-    def _area(w: dict) -> int:
-        r = w.get("rect") or [0, 0, 0, 0]
-        return max(0, int(r[2]) - int(r[0])) * max(0, int(r[3]) - int(r[1]))
 
-    found.sort(key=_area, reverse=True)
-    return found[:limit]
+def visible_windows(limit: int = 20) -> list[dict]:
+    """Every visible top-level window (no title filter), biggest first."""
+    return _visible_windows(64)[: max(0, int(limit))]
+
+
+def find_windows(pattern: str, limit: int = 8) -> list[dict]:
+    """Visible top-level windows whose title contains `pattern` (case-insensitive).
+
+    Biggest first: a dialog's owner is usually the whole app window, and the
+    dialog is what the caller means.  Bounded at 64 matches because an unbounded
+    EnumWindows on a busy desktop is a lot of GetWindowText calls.
+    """
+    needle = (pattern or "").strip().lower()
+    if not needle:
+        return []
+    return _visible_windows(64, needle)[:limit]
 
 
 def foreground_window() -> dict | None:
@@ -590,7 +634,7 @@ def cursor_pos() -> dict:
 
 
 def focus_window(hwnd: int) -> bool:
-    """Bring `hwnd` to the foreground. A helper, not one of the seven tools.
+    """Bring `hwnd` to the foreground. A helper, not one of the MCP tools.
 
     SetForegroundWindow is refused for a process that is not already the
     foreground process, so the calling thread attaches to the current

@@ -355,7 +355,7 @@ installing the plugin has no business picking desktop-control instructions up on
 (and `opencode.json`, and the project's `opencode.json(c)` if there is one) and look for
 `mcp.computeruse` **or** `mcp.servers.computeruse` — **either one means the user already
 decided**, so both count as "already configured". Only `mcp.computeruse` is the shape the host
-was **measured** to load on 2.2.1 (`mcp connected server=computeruse tools=2`), and it is the
+was **measured** to load on 2.2.1 (`mcp connected server=computeruse …`), and it is the
 only one we ever write; the other is checked so a hand-written legacy entry is never re-asked.
 Also check for the decline marker `<config dir>/team-mode.computeruse-declined`.
 
@@ -868,7 +868,7 @@ opencode plugin list --builtin                                # 本地装的是�
 `opencode.json`，有项目配置时也读项目的 `opencode.json(c)`），查 `mcp.computeruse` **或**
 `mcp.servers.computeruse`——**任一处存在就说明用户已经决定过**，所以两处都算"已配置"。
 只有 `mcp.computeruse` 是 2.2.1 上**实测**能被宿主加载的形状
-（`mcp connected server=computeruse tools=2`），我们也只写这一处；另一处查它，只是为了让
+（`mcp connected server=computeruse …`），我们也只写这一处；另一处查它，只是为了让
 手写的旧条目不会被重复追问。再查拒绝标记
 `<配置目录>/team-mode.computeruse-declined`。
 

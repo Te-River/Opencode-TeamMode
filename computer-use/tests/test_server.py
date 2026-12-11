@@ -8,6 +8,8 @@ import pytest
 from computeruse import SERVER_NAME
 from computeruse.server import (
     MUTATING,
+    NO_FOCUS,
+    READ_ONLY,
     TOOL_SPECS,
     ComputerUseServer,
     ToolFailure,
@@ -22,15 +24,21 @@ def server(tmp_path):
 
 # --- the surface itself ---------------------------------------------------
 
-def test_exactly_seven_tools_with_the_designed_names():
+def test_exactly_eleven_tools_with_the_designed_names():
     names = [t["name"] for t in TOOL_SPECS]
-    assert names == ["screenshot", "click", "type_text", "key", "scroll", "drag", "control_status"]
-    assert len(names) == 7
+    assert names == [
+        "screenshot", "click", "type_text", "key", "scroll", "drag",
+        "list_windows", "focus_window", "move", "wait", "control_status",
+    ]
+    assert len(names) == 11
 
 
 def test_every_mutating_tool_is_in_the_budget_set():
-    assert MUTATING == {"click", "type_text", "key", "scroll", "drag"}
-    assert set(t["name"] for t in TOOL_SPECS) - MUTATING == {"screenshot", "control_status"}
+    assert MUTATING == {"click", "type_text", "key", "scroll", "drag", "focus_window", "move"}
+    assert READ_ONLY == {"screenshot", "control_status", "list_windows", "wait"}
+    assert not (MUTATING & READ_ONLY)
+    assert MUTATING | READ_ONLY == {t["name"] for t in TOOL_SPECS}
+    assert NO_FOCUS == {"screenshot", "control_status", "list_windows", "wait", "move"}
 
 
 def test_every_schema_rejects_extra_fields():
@@ -47,7 +55,7 @@ def test_type_text_and_key_require_expect_title():
 
 def test_tools_list_is_static_and_ready_on_the_first_call(tmp_path):
     response = server(tmp_path).handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    assert len(response["result"]["tools"]) == 7
+    assert len(response["result"]["tools"]) == 11
 
 
 # --- validation -----------------------------------------------------------
@@ -146,7 +154,7 @@ def test_serve_answers_line_delimited_requests(tmp_path):
     assert len(lines) == 2  # the notification produced no line
     replies = [json.loads(line) for line in lines]
     assert [r["id"] for r in replies] == [1, 2]
-    assert len(replies[1]["result"]["tools"]) == 7
+    assert len(replies[1]["result"]["tools"]) == 11
 
 
 def test_serve_survives_a_malformed_line(tmp_path):

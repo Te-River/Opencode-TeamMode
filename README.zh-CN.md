@@ -150,7 +150,7 @@ opencode service restart
 - **`envProtect: "off"` 不再抬 env 文件路径红线**（`65f738f` + `3df9c2e`）。`off` 如今只管 R6 的细粒度 ask 面 + extra-deny；`.env` / shell rc 家族在任何取值下照旧拒，覆盖 `read` / `write` / `edit` / `glob` / `grep` 与带 env 文件路径的输入字段——发布出去的拒绝语原话写明了这个范围。1.9.8 之前的发布版里 `off` 会把路径面一并短路：那是缺陷，现已修复。
 - **computer-use 升级只要一次重启——一次就是下限**（`b3393a3`）。每个版本装进自己的带版本目录，不替换任何正在运行的文件，安装可以在 OpenCode 开着时做完；那一次重启只是让宿主加载新的 MCP command。1.9.7 及更早的安装器走的是原地 `uv tool install --force` 的两趟程序（历史）。
 - **插件不再对宿主内置浏览器设任何墙。** 2026-11-07 用户决定把 `v2-browser-gate.ts` 整层删除。**已接受并写明的后果**：被提供 `browser_*` 目录的角色经浏览器可达云元数据与私网地址——插件既不拦截、也不弹窗（2.x 本来就没有对话框）。保留的东西：`tm_webfetch` / `tm_search` 自己的地址红线、权限矩阵的角色可见性、`v2-offload` 保留寻址行的快照截断。
-- **computer-use 0.0.7 已发布**——`CU_AUDIT_MAX_BYTES`（默认 64 MiB——审计轨的总量上限，`0` = 不设上限）与 `CU_IMAGE_BUDGET_BYTES`（默认 4 MiB——本进程允许随回复附出的 JPEG 总预算）连同重复帧去重，从此是已发布能力。
+- **computer-use 0.0.8 已发布**——桌面指示器（整屏 30px 边缘波光、同一连续等离子场按 work+taskbar 切片、无跑马灯、任务栏被染色但始终可见、**AI 截图零蓝光**）加上 **11 工具面**（新增 `list_windows` / `focus_window` / `move` / `wait`；7 个变动 / 4 个只读）与 0.0.7 的两个预算旋钮（`CU_AUDIT_MAX_BYTES`、`CU_IMAGE_BUDGET_BYTES`）。
 
 **v2 注册九个受治理工具：** `tm_fetch`、`tm_webfetch`、`tm_search`、`tm_memory`、`tm_join`、`tm_stats`、`tm_board_write`、`tm_ledger`、`tm_goal`。
 
@@ -198,7 +198,7 @@ opencode service restart
 ## 🖱️ 可选：计算机使用（真实桌面）
 
 一个**可选**的 MCP 服务器（`computeruse`，默认不装，作为独立的
-[Release 资产](https://github.com/Te-River/Opencode-TeamMode/releases/tag/computeruse-v0.0.7) 发布）：
+[Release 资产](https://github.com/Te-River/Opencode-TeamMode/releases/tag/computeruse-v0.0.8) 发布）：
 让 `Team`（主代理）和 **ComputerUser** 专家能截屏并用鼠标键盘操作。`researcher`、`tester`、
 `architect`、`implementer`、`reviewer` 在**三层**被挡住——因为第一层在真机上被证明是空操作：
 ① `permission.evaluate`，宿主**确实**会对 MCP 工具触发（`action=computeruse_control_status`，
@@ -206,7 +206,7 @@ opencode service restart
 角色在事件上）；③ 外层程序文本，匹配 `computer[\s._-]?use`——这是文本门禁，**不是沙箱**。
 
 **窗口作用域才是关键。** 每个工具都接受 `window: "<标题子串>"`：`screenshot` 裁剪到该窗口且
-**完全不抢焦点**，五个变更类工具先把该窗口提到前台、执行、再**把你原来的前台窗口还原**。不传它，
+**完全不抢焦点**，七个变更类工具先把该窗口提到前台、执行、再**把你原来的前台窗口还原**。不传它，
 一次调用就是在"最上面那个窗口"上动手——这个功能就是这样在一次点击里失去用户信任的。
 
 保护了什么、没保护什么：
@@ -235,7 +235,7 @@ opencode service restart
 文件都不会被替换：安装这一步本身就能在 OpenCode 开着的时候做完。那一次重启只是为了让宿主加载新的
 command；完全零重启做不到——宿主只在启动时读 MCP 连接，而本安装器从不杀进程。
 
-已发布的 **computer-use 0.0.7** 带来两个用户可见旋钮——0.0.6 里没有它们：`CU_AUDIT_MAX_BYTES`（默认 64 MiB——审计轨的总量上限，`0` = 不设上限）
+已发布的 **computer-use 0.0.8** 带来桌面指示器与 11 工具面（7 变动 / 4 只读），0.0.7 的两个旋钮继续有效：`CU_AUDIT_MAX_BYTES`（默认 64 MiB——审计轨的总量上限，`0` = 不设上限）
 与 `CU_IMAGE_BUDGET_BYTES`（默认 4 MiB——本进程允许随回复附出的 JPEG 总预算；一张图没附出，既不等于屏幕是
 空的，也不等于画面没变化）。
 

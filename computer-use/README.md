@@ -1,18 +1,19 @@
 # computeruse — 计算机使用 MCP 服务器
 
-一个独立的 Python 子包，向 OpenCode 宿主的 MCP 通道提供 **7 个工具**：截图、点击、输入文本、按键、滚轮、拖拽、状态。
+一个独立的 Python 子包，向 OpenCode 宿主的 MCP 通道提供 **11 个工具**：截图、点击、输入文本、按键、滚轮、拖拽、列窗口、聚焦窗口、移动指针、等待、状态。
 
 ```
 computer-use/
   pyproject.toml            包名 computeruse-mcp，入口 computeruse = computeruse.cli:main
-  src/computeruse/server.py MCP stdio 服务；7 个工具的 schema 与分发；唯一的返回组装点
+  src/computeruse/server.py MCP stdio 服务；11 个工具的 schema 与分发；唯一的返回组装点
   src/computeruse/dpi.py    进程级 PER_MONITOR_AWARE_V2，必须在首次抓屏前执行
   src/computeruse/capture.py mss 抓屏；虚拟屏幕矩形（原点可为负）；sha1 对 raw 字节算
   src/computeruse/diff.py   changed_pixels_pct + 噪声地板 + verdict
   src/computeruse/input.py  ctypes SendInput；绝对坐标归一化；焦点/窗口探测
   src/computeruse/safety.py 动作预算、急停热键、完整性级别与安全桌面探测
   src/computeruse/audit.py  actions.jsonl + 前后帧 + TTL 清扫
-  src/computeruse/cli.py    --budget / --audit-ttl-days / --audit-dir / --selftest
+  src/computeruse/indicator.py 桌面操作指示器：整屏连续波光切片、任务栏染色、截图排除
+  src/computeruse/cli.py    --budget / --audit-ttl-days / --audit-dir / --selftest / --indicator*
   scripts/build-wheel.ps1   发版用：uv build + 打印 wheel 的 sha256
   tests/                    单测（diff / 坐标 / 预算 / 审计 / 工具面与 JSON-RPC），外加两条真实窗口回归：记事本打字、以及"窗口标题不得落盘"。只有真实窗口那条需要前台窗口——抢不到就 skip，且点击注入被打桩，不动用户鼠标
 ```
@@ -34,9 +35,9 @@ computer-use/
 | `--budget <int>` 必须被接受，默认 **200**，`--help` 里要说明 | `cli.build_parser()`；`--budget` 直达 `safety.ActionBudget` | 子进程 `--budget 7` 后 `control_status.budget.limit == 7`；不传则为 200 |
 | **未知参数明确报错退出**，不得静默吞掉 | argparse 默认行为：`unrecognized arguments: …` 写 **stderr**，`exit 2`，stdout 零字节 | 拼错一个开关却"看起来装好了"是这条契约专门要防的失败形状，所以选报错而不是忽略 |
 | **stdio 上只有 JSON-RPC** | `main()` 先取走真正的 stdout buffer，再把 `sys.stdout` 指向 stderr，**然后**才 `server.start()`；所有日志写 stderr，payload 落审计目录 | 一行 unparsable 就会让宿主断连；测试断言 stdout 每行都能 `json.loads`、且不含日志前缀 `[computeruse]` |
-| `tools/list` 第一次调用就要正确 | `TOOL_SPECS` 是静态表，不依赖任何初始化 | 宿主启动即调用 `tools/list`；测试断言 7 个名字的顺序 |
+| `tools/list` 第一次调用就要正确 | `TOOL_SPECS` 是静态表，不依赖任何初始化 | 宿主启动即调用 `tools/list`；测试断言 11 个名字的顺序 |
 
-其余可调开关：`--audit-ttl-days <int>`（默认 7）、`--audit-dir <path>`、`--selftest`、`--capture-probe`、`--json`、`--version`。
+其余可调开关：`--audit-ttl-days <int>`（默认 7）、`--audit-dir <path>`、`--selftest`、`--capture-probe`、`--json`、`--version`、`--indicator auto|on|off`、`--indicator-sound both|start|off`、`--indicator-probe`、`--indicator-preview`。
 `--help` / `--version` / `--selftest` 是**人/安装器**用的模式，它们退回到普通 stdout 然后退出，不进入服务模式。
 
 ## 坐标契约（最重要的一条）
@@ -77,9 +78,9 @@ computer-use/
 
 ## 安全层（宿主给不了，只能活在这里）
 
-- **动作预算**：默认 200 次/进程（`--budget`）。只统计 5 个会动屏幕的工具；`screenshot` / `control_status` 不计。计数在**注入前**自增，用满即耗尽态，后续每个变动工具返回 `refused:"budget-exhausted"`，只读工具仍可用。**没有 reset 参数**——预算的意义就是"人类要回来一次"。恢复只能重启服务器或改 `--budget` 后重跑安装器。
+- **动作预算**：默认 200 次/进程（`--budget`）。只统计 **7 个变动工具**（`click` / `type_text` / `key` / `scroll` / `drag` / `focus_window` / `move`）；4 个只读工具（`screenshot` / `list_windows` / `wait` / `control_status`）不计。计数在**注入前**自增，用满即耗尽态，后续每个变动工具返回 `refused:"budget-exhausted"`，只读工具仍可用。**没有 reset 参数**——预算的意义就是"人类要回来一次"。恢复只能重启服务器或改 `--budget` 后重跑安装器。
   - 顺序刻意的：所有拒绝（急停 / 安全桌面 / 提权 / 焦点）都在扣预算**之前**判定，所以一次被拒不是一次消费。
-- **审计轨**：`%LOCALAPPDATA%\te-river\computeruse\audit\<yyyy-mm-dd>\<sid8>\`，`actions.jsonl` **一行一动作**：5 个变动工具 + `screenshot`；被拒绝的调用也写一行（`action_id: null`）；`control_status` 不写（它只读状态，不产生状态）。另有 `frames/`（变动工具每动作前后两张 JPEG q60、宽 960）与 `shots/`（显式截图的全尺寸 PNG）。
+- **审计轨**：`%LOCALAPPDATA%\te-river\computeruse\audit\<yyyy-mm-dd>\<sid8>\`，`actions.jsonl` **一行一动作**：7 个变动工具 + `screenshot`；被拒绝的调用也写一行（`action_id: null`）；`control_status` / `list_windows` / `wait` 不写（它们只读状态）。另有 `frames/`（变动工具每动作前后两张 JPEG q60、宽 960）与 `shots/`（显式截图的全尺寸 PNG）。
   - **凡是能承载用户内容的标识符，只记 `len` + `sha1_8`，永不记文本**：`type_text` 的正文（`text_len` / `text_sha1_8`）、审计行里的焦点窗口标题（`title_len` / `title_sha1_8`）、以及调用方给的 `expect_title`（`expect_title_len` / `expect_title_sha1_8`）。理由不是洁癖：**标题就是内容**——往记事本里打完 `S3CRET-…` 之后标题变成 `*S3CRET-….txt - 记事本`（浏览器标签页、终端标题同理），只脱敏 `type_text` 那一行，下一条 `click` 的 `focus.title` 就会把正文原样抄进审计轨。`redact_args()` / `redact_focus()` 是这两条规则的唯一实现，有单测钉住（且幂等——重复脱敏曾把 `text_len` 清成 0）。
   - **`screenshot` 那一行不带图、也不带绝对路径**：只有 `sha1`、宽高、`rect`、`display`、`scale` / `dpi`、相对审计目录的文件名（`shots/a0007.png`）以及指纹化的活动窗口。路径能点名用户的文档，审计轨不该成为那个面。它的回复里也带 `audit:{row,file}`（与变动信封一致——审计写失败必须在回复里可见）。
   - TTL 默认 **7 天**（`--audit-ttl-days`），服务器**启动时与退出时**各清扫一次，只删名字能解析成 `YYYY-MM-DD` 的目录。`control_status` 报告 `audit_bytes` 与 `last_sweep`。
@@ -127,6 +128,34 @@ computer-use/
 - **Win11 记事本的 `WM_GETTEXT`/`WM_SETTEXT`/`WM_GETTEXTLENGTH` 不可用**：把字面串写进去再读回来，尾部会多出乱码（`豀刘Ĳ`），长度也对不上。唯一可靠的读回是 `EM_SETSEL`+`WM_COPY`+剪贴板（测试用的就是这个）或存盘文件。**任何拿 `WM_GETTEXT` 量这个控件的行为都会得到假结论**——本轮第一次测量就栽在这里。
 - **噪声地板看不到慢周期动画**。基线是连拍两帧，周期约 530 ms 的光标闪烁采样不到；实测一次"什么都没干的 Shift 按键"读到 0.04–0.06 %，高于当次基线推出的判定线。`no-observable-change` 是**证据**而不是证明：还要配一张截图。窗口标题的"已修改"星号、悬停动画同理。
 - **一次动作 3 次抓屏**（第一帧、基线帧、结果帧）是刻意的：两次抓屏量不出噪声，一次抓屏没法判断变化。
+
+## 桌面操作指示器（谁在动你的鼠标）
+
+每次注入前，屏幕边缘亮起 **30px 折角包边的蓝色波光**（整屏四周闭合，任务栏区域内只保留贴任务栏边缘的 3px 细光）+ 底部状态条「● Computer Use 正在操作 · <热键> 停止」；人类按下急停热键后显示琥珀色「已暂停：你已接管（再按 <热键> 交还）」并淡出。窗口是
+`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`：
+点击穿透、不进 Alt-Tab、不抢焦点。一次动作后 `CU_INDICATOR_IDLE_S`（默认 8 秒，clamp 3..60）无新动作就淡出；起止音由 `CU_INDICATOR_SOUND` 控制（运行时生成 WAV，`stop` 删除）。
+
+**v4 视觉**：全屏是一块**连续的等离子场**（低分辨率、seed+t 纯函数），按窗口坐标切成 `ambient_work`（工作区）与 `ambient_taskbar_<n>`（每条 rcWork 排除的任务栏条带）——同一时刻是同一张图的相邻切片，所以接缝两侧 alpha 差 ≤2/255（probe/preview 都打印 `ambient_boundary_delta`）。窗口集合是 **7 个**（5 个边框/状态条 + 2 个 ambient 切片；本机任务栏 60px）；常规布局**没有覆盖整个 monitor 的窗口**，自动隐藏任务栏（rcWork==monitor）时才退化为单窗口满屏。图案是**由外向内**的驻波：边缘局部亮度沿周长以 4.5/6/9s 慢正弦呼吸、到达光晕随局部亮度向内推进（reach 8→30px），**没有沿边跑的彗星/跑马灯**；中心保持低透明度。任务栏被同一场染色但**仍然可见、不被隐藏或顶掉**（`Shell_TrayWnd` 始终 visible、rect 与 SPI_GETWORKAREA 不变）。
+
+**指示器绝不进截图**，这是硬要求，两条路径都会实际实现并在 `control_status.indicator` 里如实报告：
+
+- `capture_mode="affinity"`：对**每一个** 7 窗口 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` + `GetWindowDisplayAffinity` 读回；只有全部读回 `WDA_EXCLUDEFROMCAPTURE` 才是 affinity 模式。读回值不是调用成功的假设。
+- `capture_mode="hide"`：任一读回不是 `true`（含 `unknown`）时自动回退；`screenshot`/动作前后帧抓屏期间窗口真的隐藏，Event 同步等待上限 50ms。ambient 渲染在独立渲染线程，窗口线程只做 memmove+`UpdateLayeredWindow`，所以 7 窗在跑时 suspend 也能 50ms 内确认。
+- 动作信封的 `verdict` 还有第三裁决 `capture-contaminated`：抓帧期间无法确认指示器已排出（hide 失败/超时）时，不把画面当证据，也不谎称 `changed`，而是明确说“这一帧被指示器污染”。
+- 取舍：`WDA_EXCLUDEFROMCAPTURE` 对**用户自己的**截图/录屏同样生效——人类也看不到那圈光。这是为了 AI 截图零污染付的代价，写在这里而不是留给用户猜。
+
+开关（CLI flag 覆盖同名的环境变量）：
+
+| 环境变量 | 取值 | 默认 | 含义 |
+|---|---|---|---|
+| `CU_INDICATOR` | `auto` / `on` / `off` | `auto` | `auto` = Windows 交互桌面才开；`off` 零 Win32 调用、零线程 |
+| `CU_INDICATOR_SOUND` | `both` / `start` / `off` | `both` | 起 660→880Hz 各 60ms，止 520Hz 50ms；WAV 运行时生成在 `%TEMP%`，`stop` 时删除 |
+| `CU_INDICATOR_IDLE_S` | 3..60 | `8` | 无新动作多久后淡出 |
+
+验收入口：`computeruse --selftest --indicator-probe` 会让边亮 1.5 秒，用 mss 前后各截一帧，打印一行
+`indicator_capture_excluded: true|false|n/a mode=… affinity=… window_count=… ai_view_blue_pixels=… user_view_blue_pixels=…`；
+**exit 0** = `true`（affinity 读回成立且 AI 视图蓝像素 0）/ **1** = `false`（泄漏）/ **2** = `n/a`（没有可判定的桌面或链路）。`ai_view_blue_pixels=0` 是“我们的 overlay 没有进 AI 截图”的量化证据，`user_view_blue_pixels>0` 是“它确实画出来了”的正对照。
+`computeruse --indicator-preview` 把 `cu-indicator-preview-user.png`（两个相位）、`...-ai.png`（同一时刻 AI 视图，零蓝）、`...-ambient-00/12.png` 与三张 flow 相位图写到 `%TEMP%` 并打印路径/尺寸/蓝像素统计。
 
 ## 自检与安装（安装器调用）
 

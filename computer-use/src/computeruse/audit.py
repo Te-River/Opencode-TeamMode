@@ -116,15 +116,15 @@ def fingerprint(value) -> dict:
 
 # Tool arguments whose value can be user content.  `expect_title` is the
 # caller's copy of a window title, so it is exactly as sensitive as one.
-TITLE_FIELDS = ("expect_title",)
+TITLE_FIELDS = ("expect_title", "title")
 _HIDDEN_FIELDS = ("text",) + TITLE_FIELDS
 
 
 def redact_args(action: str, args: dict) -> dict:
     """The audit-safe echo of a tool's arguments.
 
-    `type_text` loses its body entirely and any `expect_title` loses its text
-    (see `TITLE_FIELDS`); everything else is kept (truncated) so a human
+    `type_text` loses its body entirely and any `expect_title` / `title` loses its
+    text (see `TITLE_FIELDS`); everything else is kept (truncated) so a human
     reviewer can reproduce the action.
 
     Idempotent: callers pass an already-redacted echo in some paths, and

@@ -5,6 +5,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning is semver (the 1.4.x train shipped under working labels; the
 registry saw 1.5.0 as the install-script fix release).
 
+## [computer-use 0.0.8] - 2026-12-11
+
+### Added
+
+- **computer-use 0.0.8**（独立版本线，随 `computeruse-v0.0.8` 发布）：桌面操作指示器 v4——整屏连续等离子场按 `rcWork` + 任务栏条带切片（同一场相邻像素，接缝 ≤2/255）、30px 折角包边、由外向内驻波（4.5/6/9s 局部呼吸、无跑马灯、reach 随亮度 8→30px）、任务栏被染色但 `Shell_TrayWnd` 始终可见、7 窗口（5 边框/状态条 + 2 ambient）、pill 与起止音。
+- **computer-use 工具面 7 → 11**：新增 `list_windows` / `focus_window` / `move` / `wait`；预算口径明确为 7 个变动工具 + 4 个只读工具。
+- **AI 截图零污染的量化证据**：`--selftest --indicator-probe` 打印 `ai_view_blue_pixels`（必须 0）与 `user_view_blue_pixels`（>0 正对照）；`--indicator-preview` 导出 user 双相位 / AI / ambient 预览。
+
+### Fixed
+
+- **指示器 hide 回退延迟**：ambient 渲染移入独立渲染线程，窗口线程只 memmove+`UpdateLayeredWindow`；7 窗全开时连续 suspend 10/10 在 50ms 内确认，`_shot` 30/30 clean 且 `capture_timeouts` 增量 0。
+- **跑马灯**：`strip_intensity` 改为“时间脉动 × 固定空间波纹”的驻波，36 相位扫描每相位 ≥2 个局部峰、全局峰只做局部涨落。
+- **审计/截图安全**：活动窗口标题只记长度 + sha1 指纹；`capture-contaminated` 第三裁决；suspend 竞态由渲染线程修复覆盖。
+
 ## [1.11.1] - 2026-12-11
 
 ### Added

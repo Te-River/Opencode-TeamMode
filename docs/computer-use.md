@@ -13,11 +13,32 @@
 |---|---|
 | Package | `computeruse-mcp` (Python), released as a **GitHub Release asset**, never on npm |
 | Tag / asset | `computeruse-v<ver>` / `computeruse_mcp-<ver>-py3-none-any.whl` |
-| Current | **0.0.7** —— 已发布（tag `computeruse-v0.0.7`）。下面 **Budgets / 预算与回收旋钮** 那节的两个环境变量自 0.0.7 起随包发布；装在 0.0.6 上的进程读不到它们——0.0.6 里没有（历史） |
+| Current | **0.0.8** —— 已发布（tag `computeruse-v0.0.8`）。0.0.7 的历史叙述保留在下面 **Budgets / 预算与回收旋钮** 一节（那两个环境变量自 0.0.7 起随包发布；0.0.6 及更早没有） |
 | MCP server name | `computeruse` (one lowercase token — the host's action prefix stays stable) |
-| Tools | `screenshot` `click` `type_text` `key` `scroll` `drag` `control_status` |
+| Tools | **11**: `screenshot` `click` `type_text` `key` `scroll` `drag` `list_windows` `focus_window` `move` `wait` `control_status` |
+| Budget split | **7 mutating** (`click` `type_text` `key` `scroll` `drag` `focus_window` `move`) count against the action budget; **4 read-only** (`screenshot` `list_windows` `wait` `control_status`) do not |
 | Allowed roles | `Team` (lead) · `ComputerUser` — the dedicated specialist. `researcher` and `tester` are **not** allowed |
 | Runtime | Python 3.12 + `uv` (`mss`, `Pillow`, `ctypes.SendInput`) |
+
+---
+
+## Tools / 工具面（11）
+
+| tool | budget | arguments | notes |
+|---|---|---|---|
+| `screenshot` | read-only | `display`, `region`, `include_image` (default false), `max_width` (1280), `window` | crops to a window without focusing; returns PNG path + sha1 + active window |
+| `click` | mutating | `x`, `y`, `button`, `clicks`, `modifiers`, `settle_ms`, `window` | returns before/after sha1 + verdict |
+| `type_text` | mutating | `text`, `expect_title` (required), `interval_ms`, `window` | focus mismatch types nothing; the text is never echoed |
+| `key` | mutating | `keys`, `expect_title` (required), `repeat`, `window` | shortcuts such as `ctrl+s` |
+| `scroll` | mutating | `x`, `y`, `delta` (120 = one notch), `horizontal`, `settle_ms`, `window` | vertical positive scrolls up |
+| `drag` | mutating | `from`, `to`, `button`, `duration_ms`, `settle_ms`, `window` | the button is released in a `finally` |
+| `list_windows` | read-only | `pattern`, `limit` (8), `window` (extra title filter) | never focuses; call it before guessing a title |
+| `focus_window` | mutating | `title` (required), `settle_ms`, `window` (used as the title if omitted) | answers `focus_before`/`focus_after` |
+| `move` | mutating | `x`, `y` | hover only, never a click; ignores `window` |
+| `wait` | read-only | `ms` **or** `window` + `timeout_ms` + `foreground` | polls every 150 ms for a window to appear |
+| `control_status` | read-only | none | the authoritative budget/panic/indicator reading |
+
+Every tool also accepts the generic `window: "<title substring>"` (see the next section).
 
 ---
 
@@ -65,6 +86,57 @@ to the largest title match — an app window beats its own dialog.
 
 不传 `window:` 就还是在「最上面那个窗口」上动手，这正是这个角色不打扰用户的关键。
 没有匹配不是崩溃：`window-not-found` 会点名你给的那个子串，并让你先截图看 `active_window`。
+
+---
+
+## Indicator / 桌面操作指示器（0.0.8）
+
+每次注入前，屏幕四周亮起 **30px 折角包边的蓝色波光**（整屏闭合；任务栏区域内只保留贴任务栏边缘的 3px 细光）+ 底部状态条
+「● Computer Use 正在操作 · <热键> 停止」；人类按下急停热键后改为琥珀色「已暂停：你已接管（再按 <热键> 交还）」，随后淡出。
+一次动作后 `CU_INDICATOR_IDLE_S`（默认 8 s，clamp 3..60）无新动作即淡出；起止音由 `CU_INDICATOR_SOUND` 控制。
+
+**v4 design / v4 设计**
+
+- **One continuous plasma field, sliced into windows.** A low-res monitor field is generated from `seed + t` (pure), then cut by
+  window coordinates into `ambient_work` (rcWork) and one `ambient_taskbar_<n>` per rcWork-excluded band. The slices are adjacent
+  pixels of the SAME image, so the seam is continuous (`ambient_boundary_delta` ≤ 2/255).
+- **7 windows, no full-monitor window in the normal layout** (5 frame/status windows + 2 ambient slices; auto-hidden taskbar with
+  rcWork == monitor is the only case that degenerates to one full-screen window).
+- **Outward-in standing waves, no marquee.** Edge brightness breathes along the perimeter on 4.5/6/9 s slow sines; the glow's inward
+  reach (8→30 px) follows the local brightness. Lobes stay in place and pulse — there is no comet running around the frame and no
+  uniform blue wash: the centre stays nearly clear.
+- **Taskbar is tinted but stays visible.** The same field covers the taskbar band; `Shell_TrayWnd` remains visible and its rect plus
+  `SPI_GETWORKAREA` are unchanged. The indicator never hides or replaces the taskbar.
+- Layered/topmost/tool-window/no-activate/transparent: click-through, no Alt-Tab entry, no focus steal. The status pill is the
+  visible "who is driving" cue.
+
+**Screenshot zero-pollution / 截图零污染（hard requirement / 硬要求）**
+
+- `capture_mode="affinity"`: every one of the 7 windows gets `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` and a
+  `GetWindowDisplayAffinity` read-back; only an all-`WDA_EXCLUDEFROMCAPTURE` read-back selects this mode.
+- `capture_mode="hide"`: any read-back that is not `true` (including `unknown`) falls back to real hiding with a 50 ms
+  event wait. Ambient rendering runs on its own render thread, so the window thread answers `suspend` immediately even with all
+  7 windows up (measured: 10/10 suspends confirmed, max 32.9 ms; 30/30 `_shot` clean, timeout delta 0).
+- **Third verdict `capture-contaminated`**: if the indicator cannot be proven excluded during a grab (hide failed/timed out), the
+  frame is NOT used as evidence — the reply names contamination instead of claiming `changed`.
+- **Probe evidence**: `--selftest --indicator-probe` prints `capture_excluded` plus `ai_view_blue_pixels` (must be `0`: our overlay
+  did not enter the AI capture) and `user_view_blue_pixels` (>0: the overlay really painted). Exit codes: **0** = true /
+  **1** = false (leak) / **2** = n/a (no decidable desktop or seam).
+- **Trade-off, stated out loud**: `WDA_EXCLUDEFROMCAPTURE` also hides the indicator from the USER's own screenshots/recordings.
+  That is the price of zero blue in the AI view; the light stays visible on the physical screen.
+
+**CLI / previews**
+
+```powershell
+computeruse --indicator auto|on|off          # CLI overrides CU_INDICATOR
+computeruse --indicator-sound both|start|off # CLI overrides CU_INDICATOR_SOUND
+computeruse --selftest --indicator-probe     # ~1.5 s of light, AI/user view pixel counts, exit 0/1/2
+computeruse --indicator-preview              # writes user (two phases)/ai/ambient PNGs to %TEMP%, prints paths+sizes
+```
+
+`--indicator-preview` writes `cu-indicator-preview-user.png` and `cu-indicator-preview-user-12.png` (two edge-wave phases),
+`cu-indicator-preview-ai.png` (same moment through the AI capture: zero blue), `cu-indicator-ambient-00.png` /
+`cu-indicator-ambient-12.png` (two plasma moments) and three `cu-indicator-flow-*.png` phases.
 
 ---
 
@@ -163,7 +235,7 @@ writes a versioned directory in its place.
 
 ---
 
-## Budgets / 预算与回收旋钮（**已随 computer-use 0.0.7 发布**）
+## Budgets / 预算与回收旋钮（**历史：随 computer-use 0.0.7 引入；0.0.8 起仍有效**）
 
 两个环境变量，都在**生成侧**生效，都遵循"非法值回落默认而非关掉闸门"：
 
@@ -224,7 +296,7 @@ rm -f <config dir>/team-mode.computeruse-declined   # 4. only if you declined
 | Budget | 200 mutating actions per process; exhaustion refuses mutating calls and keeps read-only ones working |
 | Audit | `%LOCALAPPDATA%\te-river\computeruse\audit\<date>\<sid8>\actions.jsonl`, one row per action incl. `screenshot`; window titles and `expect_title` stored as length + sha1 **fingerprint**, never text; `type_text` records `text_len` + `text_sha1_8`; 7-day TTL |
 | Panic | a global hotkey toggles model ↔ human control; the ladder tries `Ctrl+Alt+Shift+F12`, then `F11`, then `F10` — `control_status` reports the one that **actually armed**, and `panic_armed:false` with an `error` means none did |
-| Verdict | every mutating tool returns `{before_sha1, after_sha1, changed_pixels_pct, verdict}`; `no-observable-change` means the screen did not move — it is an answer, not a failure |
+| Verdict | every mutating tool returns `{before_sha1, after_sha1, changed_pixels_pct, verdict}`; `verdict` is `changed`, `no-observable-change` (an answer, not a failure) or `capture-contaminated` (the indicator could not be excluded, so the frame is not evidence) |
 | DPI | the process is per-monitor-v2 aware; coordinates are capture pixels of the same space |
 
 ---
@@ -239,4 +311,4 @@ rm -f <config dir>/team-mode.computeruse-declined   # 4. only if you declined
 | `control_status.version` ≠ the release you installed | the host is still running the old process → restart once more |
 | `keep <dir> — 有进程从这个目录跑着` | 正常：旧版本还在宿主手里活着。回收从不杀进程；重启之后再来一趟（或直接删 `<releases>` 整棵树） |
 | `computeruse_absent: "declaration-unread"` | the config file could not be parsed; a UTF-8 BOM is handled, anything else is reported rather than guessed |
-| Tools missing from the Code Mode catalog while `mcp connected … tools=7` appears in the log | the request surface and the catalog are different layers — `tm_stats` names which one is empty |
+| Tools missing from the Code Mode catalog while `mcp connected … tools=11` appears in the log | the request surface and the catalog are different layers — `tm_stats` names which one is empty |
