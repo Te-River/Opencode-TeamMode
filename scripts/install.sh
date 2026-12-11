@@ -58,11 +58,11 @@ esac
 
 # ── the optional computer-use server (a GitHub Release ASSET, not an npm artifact) ──
 # Same two constants as install.ps1, and the same rule: the hash below is the released
-# 0.0.1 asset's, and a wheel whose hash does not match is never installed — an unverified
+# 0.0.9 asset's, and a wheel whose hash does not match is never installed — an unverified
 # binary is exactly what that constant exists to prevent. Publishing a new asset and
 # filling this in belong in the SAME commit; a stale hash fails closed.
-CU_VERSION="0.0.8"
-CU_WHEEL_SHA256="5dda2e80583272ef8ddc40b468de939276c09456541902c4d25c6d31141cd751"
+CU_VERSION="0.0.9"
+CU_WHEEL_SHA256="47a0e7d85a690ed14dc8e733edb2b065c114d8c6726a05c7cab6c2b6f3548251"
 CU_RELEASE_URL="https://github.com/Te-River/Opencode-TeamMode/releases/download/computeruse-v${CU_VERSION}/computeruse_mcp-${CU_VERSION}-py3-none-any.whl"
 
 echo ""

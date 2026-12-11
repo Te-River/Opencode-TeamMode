@@ -119,29 +119,26 @@ def test_indicator_flags_are_documented_in_help():
     assert "--indicator-preview" in out
 
 
-def test_indicator_preview_exports_user_ai_and_ambient_pngs(tmp_path):
+def test_indicator_preview_exports_aurora_pngs(tmp_path):
     proc = run_cli(["--indicator-preview"], env={"TEMP": str(tmp_path), "TMP": str(tmp_path)})
     assert proc.returncode == 0
     out = proc.stdout.decode("utf-8", "replace")
-    assert "indicator_preview_user:" in out
-    assert "indicator_preview_user_late:" in out
+    assert "indicator_preview_aurora_user:" in out
+    assert "indicator_preview_aurora_user_late:" in out
     assert "overlaps_taskbar=true" in out
-    assert ("taskbar_band_touched=ambient-full" in out and "taskbar_lit=true" in out) or (
-        "taskbar_band_touched=none" in out and "taskbar_lit=false" in out
-    )
-    assert "indicator_preview_ai:" in out
+    assert "frame_mode=aurora" in out
+    assert "window_count=4" in out or "window_count=3" in out
+    assert "taskbar_lit=true" in out or "taskbar_lit=false" in out
+    assert "indicator_preview_aurora_ai:" in out
     assert "ai_view_blue_pixels=0" in out
-    assert "indicator_ambient:" in out
-    assert "indicator_flow:" in out
+    assert "indicator_preview_codex_banner:" in out
+    assert "indicator_preview_codex_cursor:" in out
     names = {
-        "cu-indicator-preview-user.png",
-        "cu-indicator-preview-user-12.png",
-        "cu-indicator-preview-ai.png",
-        "cu-indicator-ambient-00.png",
-        "cu-indicator-ambient-12.png",
-        "cu-indicator-flow-00.png",
-        "cu-indicator-flow-12.png",
-        "cu-indicator-flow-24.png",
+        "cu-indicator-preview-aurora-user.png",
+        "cu-indicator-preview-aurora-user-12.png",
+        "cu-indicator-preview-aurora-ai.png",
+        "cu-indicator-preview-codex-banner.png",
+        "cu-indicator-preview-codex-cursor.png",
     }
     assert names <= set(os.listdir(tmp_path))
 

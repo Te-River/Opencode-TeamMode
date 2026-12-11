@@ -13,7 +13,7 @@
 |---|---|
 | Package | `computeruse-mcp` (Python), released as a **GitHub Release asset**, never on npm |
 | Tag / asset | `computeruse-v<ver>` / `computeruse_mcp-<ver>-py3-none-any.whl` |
-| Current | **0.0.8** —— 已发布（tag `computeruse-v0.0.8`）。0.0.7 的历史叙述保留在下面 **Budgets / 预算与回收旋钮** 一节（那两个环境变量自 0.0.7 起随包发布；0.0.6 及更早没有） |
+| Current | **0.0.9** —— 已发布（tag `computeruse-v0.0.9`；wheel 即 v6.1 指示器）。0.0.8 的 11 工具面与 0.0.7 的预算旋钮作为历史基线保留，0.0.7 的叙述在下面 **Budgets / 预算与回收旋钮** 一节（那两个环境变量自 0.0.7 起随包发布；0.0.6 及更早没有） |
 | MCP server name | `computeruse` (one lowercase token — the host's action prefix stays stable) |
 | Tools | **11**: `screenshot` `click` `type_text` `key` `scroll` `drag` `list_windows` `focus_window` `move` `wait` `control_status` |
 | Budget split | **7 mutating** (`click` `type_text` `key` `scroll` `drag` `focus_window` `move`) count against the action budget; **4 read-only** (`screenshot` `list_windows` `wait` `control_status`) do not |
@@ -89,34 +89,42 @@ to the largest title match — an app window beats its own dialog.
 
 ---
 
-## Indicator / 桌面操作指示器（0.0.8）
+## Indicator / 桌面操作指示器（source v6.1；0.0.9 wheel 即 v6.1）
 
-每次注入前，屏幕四周亮起 **30px 折角包边的蓝色波光**（整屏闭合；任务栏区域内只保留贴任务栏边缘的 3px 细光）+ 底部状态条
-「● Computer Use 正在操作 · <热键> 停止」；人类按下急停热键后改为琥珀色「已暂停：你已接管（再按 <热键> 交还）」，随后淡出。
+> This chapter describes the **v6.1 source** (faint aurora + 2 px gold edge + top banner + 84 px cursor glow).
+> The published `computeruse_v0.0.9` wheel carries v6.1; 0.0.8 carried v4 (hard 30 px edge + 7 windows).
+
+每次注入前，屏幕四周出现**极淡的极光 inner glow**（外缘极弱、向内 60–160px 柔和渐隐）+ 物理四边 **2px 暖金细线**；屏幕顶部居中显示深色 banner
+「● Computer Use 正在操作 · Esc 停止」；人类按 Esc 后改为琥珀点 +「● 已暂停：你已接管 · 再按 Esc 交还」；一个 84×84 蓝色 glow 跟随鼠标。
 一次动作后 `CU_INDICATOR_IDLE_S`（默认 8 s，clamp 3..60）无新动作即淡出；起止音由 `CU_INDICATOR_SOUND` 控制。
 
-**v4 design / v4 设计**
+**v6 design / v6 设计**
 
-- **One continuous plasma field, sliced into windows.** A low-res monitor field is generated from `seed + t` (pure), then cut by
-  window coordinates into `ambient_work` (rcWork) and one `ambient_taskbar_<n>` per rcWork-excluded band. The slices are adjacent
-  pixels of the SAME image, so the seam is continuous (`ambient_boundary_delta` ≤ 2/255).
-- **7 windows, no full-monitor window in the normal layout** (5 frame/status windows + 2 ambient slices; auto-hidden taskbar with
-  rcWork == monitor is the only case that degenerates to one full-screen window).
-- **Outward-in standing waves, no marquee.** Edge brightness breathes along the perimeter on 4.5/6/9 s slow sines; the glow's inward
-  reach (8→30 px) follows the local brightness. Lobes stay in place and pulse — there is no comet running around the frame and no
-  uniform blue wash: the centre stays nearly clear.
-- **Taskbar is tinted but stays visible.** The same field covers the taskbar band; `Shell_TrayWnd` remains visible and its rect plus
-  `SPI_GETWORKAREA` are unchanged. The indicator never hides or replaces the taskbar.
-- Layered/topmost/tool-window/no-activate/transparent: click-through, no Alt-Tab entry, no focus steal. The status pill is the
-  visible "who is driving" cue.
+- **4 windows:** `ambient_work` (rcWork), `ambient_taskbar` (the band), `banner` (top capsule), `cursor_glow` (84×84).
+  Both bloom windows are adjacent slices of ONE monitor-sized image generated from `seed + t`, so the seam is continuous
+  (`ambient_boundary_delta` ≤ 2/255). The normal layout never has a monitor-sized window.
+- **Very low aurora, 2 px gold edge.** Outer alpha ~0.24 fading inward:
+  `0.02 + 0.22 * (0.75·e^(−d/70) + 0.25·e^(−d/160))`, centre ~0.02. Palette stays
+  **#3B82F6 blue → #22D3EE cyan → #8B5CF6 violet**. A 2 px `#E6B450` line at alpha ~0.85 closes the physical monitor edges.
+  Animation targets **60 fps** (`CU_INDICATOR_FPS`, 24..60); snapshot/probe report
+  `ambient_fps_target/actual`, `frame_ms_avg/p95`, `dropped_frames`.
+- **Banner:** top-centre 360×36 dark capsule `#141518` alpha ~230, radius 12, 1 px white 0.10 border, no glow; 13 px
+  regular `msyh.ttc` white text, centred 7 px dot (#4C9AFF active / #F59E0B paused), **Esc** toggles control. The hook
+  never swallows a key: while visible each fresh Esc press toggles (take over / hand back while paused), auto-repeat does
+  not re-toggle, and `Ctrl+Alt+Shift+F12` remains as fallback.
+- **Cursor glow:** soft blue radial, centre alpha ~0.35, follows `GetCursorPos` at 60 fps; the real cursor is never changed.
+- **Standing-wave breathing, no marquee.** The plasma field localises the edge brightness; 36 sampled phases keep local lobes
+  and the global peak jumps between fixed lobes (it does not slide around the frame).
+- **Taskbar is tinted but stays visible.** `Shell_TrayWnd` remains visible; its rect and `SPI_GETWORKAREA` are unchanged.
+- Layered/topmost/tool-window/no-activate/transparent: click-through, no Alt-Tab entry, no focus steal.
 
 **Screenshot zero-pollution / 截图零污染（hard requirement / 硬要求）**
 
-- `capture_mode="affinity"`: every one of the 7 windows gets `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` and a
+- `capture_mode="affinity"`: every one of the 4 windows gets `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` and a
   `GetWindowDisplayAffinity` read-back; only an all-`WDA_EXCLUDEFROMCAPTURE` read-back selects this mode.
 - `capture_mode="hide"`: any read-back that is not `true` (including `unknown`) falls back to real hiding with a 50 ms
-  event wait. Ambient rendering runs on its own render thread, so the window thread answers `suspend` immediately even with all
-  7 windows up (measured: 10/10 suspends confirmed, max 32.9 ms; 30/30 `_shot` clean, timeout delta 0).
+  event wait. bloom rendering runs on its own render thread, so the window thread answers `suspend` immediately even with all
+  4 windows up (measured: 10/10 suspends confirmed; 30/30 `_shot` clean, timeout delta 0).
 - **Third verdict `capture-contaminated`**: if the indicator cannot be proven excluded during a grab (hide failed/timed out), the
   frame is NOT used as evidence — the reply names contamination instead of claiming `changed`.
 - **Probe evidence**: `--selftest --indicator-probe` prints `capture_excluded` plus `ai_view_blue_pixels` (must be `0`: our overlay
@@ -130,13 +138,14 @@ to the largest title match — an app window beats its own dialog.
 ```powershell
 computeruse --indicator auto|on|off          # CLI overrides CU_INDICATOR
 computeruse --indicator-sound both|start|off # CLI overrides CU_INDICATOR_SOUND
+CU_INDICATOR_FPS=60                          # 24..60; measured value wins over the target
 computeruse --selftest --indicator-probe     # ~1.5 s of light, AI/user view pixel counts, exit 0/1/2
-computeruse --indicator-preview              # writes user (two phases)/ai/ambient PNGs to %TEMP%, prints paths+sizes
+computeruse --indicator-preview              # writes aurora user (two phases)/ai PNGs to %TEMP%, prints paths+sizes
 ```
 
-`--indicator-preview` writes `cu-indicator-preview-user.png` and `cu-indicator-preview-user-12.png` (two edge-wave phases),
-`cu-indicator-preview-ai.png` (same moment through the AI capture: zero blue), `cu-indicator-ambient-00.png` /
-`cu-indicator-ambient-12.png` (two plasma moments) and three `cu-indicator-flow-*.png` phases.
+`--indicator-preview` writes `cu-indicator-preview-aurora-user.png` / `-aurora-user-12.png` (two phases, 1280×720 =
+1.5× downscale), `-aurora-ai.png` (zero blue), `-codex-banner.png` (720×110, 1:1) and `-codex-cursor.png`
+(168×168, 1:1). The printed `bloom_alpha` samples alpha at `0/20/40/80/120 px` from the rim.
 
 ---
 

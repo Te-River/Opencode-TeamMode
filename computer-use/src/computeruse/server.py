@@ -563,6 +563,7 @@ class ComputerUseServer:
             indicator = indicator_mod.Indicator(
                 panic_state=lambda: self.panic.snapshot()["state"],
                 panic_armed=lambda: self.panic.snapshot()["armed"],
+                panic_toggle=self.panic.toggle,
                 hotkey=lambda: self.panic.snapshot()["hotkey"],
                 mode=indicator_mode,
                 sound=indicator_sound,

@@ -91,6 +91,8 @@ def test_snapshot_carries_the_documented_contract():
         "target", "monitor", "work_area", "overlaps_taskbar", "frame_mode",
         "taskbar_edge_px", "taskbar_band_touched", "taskbar_state",
         "flow_phase", "ambient_windows", "ambient_alpha_max", "ambient_fps",
+        "ambient_fps_target", "ambient_fps_actual", "frame_ms_avg", "frame_ms_p95",
+        "dropped_frames",
         "taskbar_lit", "window_count", "error",
     }
     assert expected <= set(snap)
@@ -555,39 +557,31 @@ def test_watch_forces_amber_then_schedules_a_fade_on_release():
 # #61 visual refactor: work-area geometry, flow, preview export
 # =========================================================================
 
-def test_window_rects_cover_the_monitor_without_a_fullscreen_window():
+def test_window_rects_are_four_without_strips_or_fullscreen():
     monitor = (0, 0, 1920, 1080)
     work = (0, 0, 1920, 1020)
     rects = indicator_mod.window_rects(work, monitor=monitor)
-    ambient = indicator_mod.ambient_keys(rects)
-    assert set(rects) == set(indicator_mod.WINDOW_KEYS) | set(ambient)
-    assert len(ambient) == 2, "one work slice plus one taskbar-band slice"
+    assert set(rects) == set(indicator_mod.WINDOW_KEYS)
+    assert set(rects) == {
+        indicator_mod.AMBIENT_WORK_KEY,
+        indicator_mod.AMBIENT_TASKBAR_KEY,
+        indicator_mod.BANNER_KEY,
+        indicator_mod.CURSOR_GLOW_KEY,
+    }
+    assert not any(key in rects for key in ("top", "left", "right", "bottom", "pill"))
     assert rects[indicator_mod.AMBIENT_WORK_KEY] == work
-    assert rects["ambient_taskbar_0"] == (0, 1020, 1920, 1080), "the band slice covers the taskbar"
+    assert rects[indicator_mod.AMBIENT_TASKBAR_KEY] == (0, 1020, 1920, 1080)
     assert all(tuple(rect) != monitor for rect in rects.values()), "never a monitor-sized window"
-    assert rects["top"] == (0, 0, 1920, 30)
-    assert rects["left"] == (0, 30, 30, 1080)
-    assert rects["right"] == (1890, 30, 1920, 1080)
-    assert rects["bottom"] == (0, 1077, 1920, 1080)
-    assert rects["pill"][3] <= 1020, "the pill stays above the taskbar"
+    assert rects[indicator_mod.BANNER_KEY][1] <= 1020, "the banner is at the top"
+    cursor_rect = rects[indicator_mod.CURSOR_GLOW_KEY]
+    assert cursor_rect[2] - cursor_rect[0] == indicator_mod.CURSOR_SIZE
+    assert cursor_rect[3] - cursor_rect[1] == indicator_mod.CURSOR_SIZE
     assert indicator_mod.overlaps_taskbar(rects.values(), monitor, work) is True
     assert indicator_mod.taskbar_band_touched(rects, monitor, work) == "ambient-full"
-    assert indicator_mod.ambient_taskbar_keys(rects) == ["ambient_taskbar_0"]
+    assert indicator_mod.ambient_taskbar_keys(rects) == [indicator_mod.AMBIENT_TASKBAR_KEY]
 
 
-def test_taskbar_band_keeps_only_the_3px_edge_light():
-    monitor = (0, 0, 1920, 1080)
-    work = (0, 0, 1920, 1020)
-    rects = indicator_mod.window_rects(work, monitor=monitor)
-    left = rects["left"]
-    mask = indicator_mod.taskbar_mask(left, monitor, work, 3)
-    assert mask is not None
-    # The left strip starts at y=30; y=1040 is inside the taskbar band.
-    assert mask.getpixel((1, 1040 - 30)) == 255, "outer 3px edge light survives"
-    assert mask.getpixel((12, 1040 - 30)) == 0, "the rest of the band is transparent"
-
-
-def test_live_geometry_reports_the_edge_touch():
+def test_live_geometry_is_three_windows():
     if not indicator_mod.IS_WINDOWS:
         pytest.skip("Windows-only geometry")
     geometry = indicator_mod.monitor_geometry_at()
@@ -596,149 +590,144 @@ def test_live_geometry_reports_the_edge_touch():
     assert work[0] >= monitor[0] and work[1] >= monitor[1]
     assert work[2] <= monitor[2] and work[3] <= monitor[3]
     rects = indicator_mod.window_rects(work, monitor=monitor)
-    if work == monitor:  # auto-hidden taskbar: one full-screen ambient window is the only option
+    assert all(tuple(rect) != tuple(monitor) for rect in rects.values())
+    if work == monitor:  # auto-hidden taskbar: inset ambient_work, no taskbar window
         assert indicator_mod.overlaps_taskbar(rects.values(), monitor, work) is False
         assert indicator_mod.taskbar_band_touched(rects, monitor, work) == "none"
         assert indicator_mod.ambient_taskbar_keys(rects) == []
-        assert set(indicator_mod.ambient_keys(rects)) == {indicator_mod.AMBIENT_WORK_KEY}
     else:
         assert indicator_mod.overlaps_taskbar(rects.values(), monitor, work) is True
         assert indicator_mod.taskbar_band_touched(rects, monitor, work) == "ambient-full"
-        assert indicator_mod.ambient_taskbar_keys(rects), "the taskbar band gets its own ambient slice"
-        assert all(tuple(rect) != tuple(monitor) for rect in rects.values())
+        assert indicator_mod.ambient_taskbar_keys(rects), "the band gets its own bloom slice"
 
 
-def test_strip_intensity_is_standing_edge_waves_not_a_marquee():
-    assert indicator_mod.flow_phase(0.0) == 0.0
-    assert indicator_mod.flow_phase(indicator_mod.FLOW_PERIOD_S) == 0.0
-    length, perimeter = 1920, 6000
+def test_bloom_profile_is_smooth_and_monotonic():
+    samples = [indicator_mod.bloom_alpha(d) for d in (0, 20, 40, 80, 120, 200, 400)]
+    assert abs(samples[0] - 0.24) < 0.01, "edge alpha is ~0.24"
+    assert all(samples[index] > samples[index + 1] for index in range(len(samples) - 1))
+    assert all(samples[index] - samples[index + 1] < 0.055 for index in range(len(samples) - 1))
+    assert 0.01 <= samples[-1] <= 0.03, "the centre floor stays ~0.02"
+
+
+def test_aurora_perimeter_has_standing_lobes_across_36_phases():
+    monitor = (0, 0, 240, 135)
+    perimeter = 2 * (240 + 135)
+
+    def smooth(values, window=11):
+        out = []
+        for index in range(len(values)):
+            low = max(0, index - window)
+            high = min(len(values), index + window + 1)
+            out.append(sum(values[low:high]) / (high - low))
+        return out
+
     profiles = [
-        indicator_mod.strip_intensity(length, 0, perimeter, index / 36.0)
+        smooth(
+            indicator_mod.aurora_perimeter_profile(
+                monitor, index / 36.0 * indicator_mod.FLOW_PERIOD_S, 20261211
+            )
+        )
         for index in range(36)
     ]
     for index, profile in enumerate(profiles):
-        assert all(0.0 <= value <= 1.0 for value in profile)
         peaks = [
             position
-            for position in range(1, length - 1)
+            for position in range(1, len(profile) - 1)
             if profile[position] > profile[position - 1]
             and profile[position] >= profile[position + 1]
         ]
-        assert len(peaks) >= 2, f"phase {index / 36.0:.3f} has a single travelling head"
-    global_peaks = [max(range(length), key=profile.__getitem__) for profile in profiles]
-    assert max(global_peaks) - min(global_peaks) < length / 4, "the peak must stay local, not orbit"
-    assert abs(global_peaks[-1] - global_peaks[0]) < length / 8, "the peak must not walk away"
+        assert len(peaks) >= 2, f"phase {index / 36.0:.3f} has no local lobes"
+    global_peaks = [max(range(len(profile)), key=profile.__getitem__) for profile in profiles]
+    lobes = {position // 25 for position in global_peaks}
+    assert len(lobes) <= 6, "the peak jumps between fixed lobes, it does not slide"
     steps = [global_peaks[index + 1] - global_peaks[index] for index in range(35)]
     longest_run = max(
         len(list(group)) for _sign, group in itertools.groupby([step > 0 for step in steps])
     )
-    assert longest_run <= 6, f"the peak moves monotonically like a marquee: {global_peaks}"
-    fixed = global_peaks[0]
-    assert profiles[0][fixed] != profiles[9][fixed], "a fixed position still pulses over time"
+    assert longest_run <= 8, f"the peak walks monotonically like a marquee: {global_peaks}"
+    assert abs(global_peaks[-1] - global_peaks[0]) != perimeter / 2
 
 
-def test_flow_band_frames_differ_across_phases():
-    frames = [
-        indicator_mod._premultiplied_bgra(indicator_mod.render_band("top", 240, 20, 240, 120, phase=phase))
-        for phase in (0.0, 0.33, 0.66)
-    ]
-    assert frames[0] != frames[1]
-    assert frames[1] != frames[2]
-    assert frames[0] != frames[2]
+def test_aurora_alpha_band_and_two_phases_differ():
+    first = indicator_mod.ambient_rgba(96, 54, 0.0, 9)
+    later = indicator_mod.ambient_rgba(96, 54, 5.0, 9)
+    low, high = first.getchannel("A").getextrema()
+    assert low >= int(round(255 * indicator_mod.BLOOM_BASE_ALPHA)) - 8
+    assert high <= int(round(255 * indicator_mod.AMBIENT_ALPHA_MAX)) + 1
+    assert high > low, "the bloom must vary inside the clamp"
+    changed = sum(1 for a, b in zip(first.tobytes(), later.tobytes()) if a != b)
+    assert changed > 1000, "two moments must move the aurora"
+    colors = first.convert("RGB").getcolors(maxcolors=1 << 20) or []
+    assert len(colors) > 40, "the palette is a gradient, not one flat blue"
+    reds = [color[1][0] for color in colors]
+    greens = [color[1][1] for color in colors]
+    blues = [color[1][2] for color in colors]
+    assert max(reds) > 100 and max(greens) > 150 and max(blues) > 200
 
 
-def test_edge_band_pushes_inward_where_the_edge_is_bright():
-    strip = indicator_mod.render_band("top", 1920, 30, 1920, 1080, phase=0.1)
-    alpha_max, alpha_min = indicator_mod._alpha_outer_range(strip)
-    assert alpha_max >= 180
-    assert (alpha_max - alpha_min) >= 30, "local brightness varies along the edge"
-    row0 = strip.getchannel("A").tobytes()[:1920]
-    alpha_inner = strip.getchannel("A").tobytes()
-    inner_row = 29 * 1920
-    peak = max(range(1920), key=row0.__getitem__)
-    dim = min(range(1920), key=row0.__getitem__)
-    assert row0[peak] > alpha_inner[inner_row + peak]
-    assert alpha_inner[inner_row + peak] > alpha_inner[inner_row + dim], "reach follows brightness"
-    later = indicator_mod.render_band(
-        "top", 1920, 30, 1920, 1080, phase=0.1 + 0.5 / indicator_mod.FLOW_PERIOD_S
-    )
-    later_outer = later.getchannel("A").tobytes()[:1920]
-    changed = sum(1 for a, b in zip(strip.tobytes(), later.tobytes()) if a != b)
-    assert changed > 1000, "two frames 0.5s apart must visibly differ"
-    assert later_outer[peak] != row0[peak], "a fixed position pulses over time"
+def test_panic_bloom_is_static_amber():
+    first = indicator_mod.ambient_rgba(96, 54, 0.0, 9, panic=True)
+    later = indicator_mod.ambient_rgba(96, 54, 7.0, 9, panic=True)
+    assert first.tobytes() == later.tobytes(), "panic is a still amber bloom"
+    colors = first.convert("RGB").getcolors(maxcolors=1 << 20) or []
+    reds = [color[1][0] for color in colors]
+    blues = [color[1][2] for color in colors]
+    assert max(reds) > 200 and max(blues) < 170, "panic uses the amber palette"
 
 
-def test_export_previews_writes_user_ai_and_ambient_views(tmp_path):
+def test_export_previews_writes_aurora_views(tmp_path):
     from PIL import Image
 
     info = indicator_mod.export_previews(str(tmp_path))
     user = info["user"]
-    assert user["frame_mode"] == "monitor"
-    assert user["taskbar_edge_px"] == 3
+    assert user["frame_mode"] == "aurora"
     assert user["taskbar_state"] in ("visible", "autohide", "unknown")
     if user["taskbar_lit"]:
+        assert user["window_count"] == 4
+        assert user["ambient_windows"] == 2
         assert user["taskbar_band_touched"] == "ambient-full"
     else:
+        assert user["window_count"] == 3
+        assert user["ambient_windows"] == 1
         assert user["taskbar_band_touched"] == "none"
-    assert user["window_count"] == len(indicator_mod.WINDOW_KEYS) + user["ambient_windows"]
-    assert user["ambient_windows"] >= 1
-    assert os.path.basename(user["path"]) == "cu-indicator-preview-user.png"
-    assert os.path.basename(user["user_late_path"]) == "cu-indicator-preview-user-12.png"
+    assert os.path.basename(user["path"]) == "cu-indicator-preview-aurora-user.png"
+    assert os.path.basename(user["user_late_path"]) == "cu-indicator-preview-aurora-user-12.png"
     assert user["user_view_blue_pixels"] > 0
     assert user["user_late_changed"] > 1000, "the second phase must visibly differ"
-    assert user["edge"]["edge_alpha"] != user["edge_late"]["edge_alpha"]
-    assert user["edge_peak_shift"] is not None and user["edge_peak_shift"] > 5
-    assert user["edge"]["reach_10"] != user["edge_late"]["reach_10"], "reach pulses with the wave"
-    assert user["ambient_boundary_delta"] <= 2, "the two ambient slices meet inside 2/255"
+    assert user["bloom_alpha"][0] > user["bloom_alpha"][-1], "bloom fades inward"
+    assert user["bloom_alpha"] != user["bloom_alpha_late"], "the bloom breathes over time"
+    assert user["edge_peak_shift"] is not None
+    assert user["ambient_boundary_delta"] <= 2, "work and taskbar are one field"
+    assert user["gold_rgba"] == [230, 180, 80, 217]
     with Image.open(user["path"]) as image:
         assert image.size == (1280, 720)
         rgba = image.convert("RGBA")
         band = rgba.crop((2, 662, 1278, 718)).convert("RGB").tobytes()
         tinted = sum(1 for i in range(0, len(band), 3) if band[i + 2] > band[i] + 8)
-        assert tinted > 1000, "the taskbar band is tinted by the same ambient field"
-        assert indicator_mod._blue_pixel_count(rgba.crop((0, 660, 1280, 720))) > 0
-        assert indicator_mod._blue_pixel_count(rgba.crop((0, 0, 1280, 40))) > 0
-        # The frame's local brightness varies along the outer edge.
-        edges = user["edge"]["edge_alpha"]
-        assert max(edges) - min(edges) > 0
+        assert tinted > 1000, "the taskbar is tinted by the same bloom"
+        assert indicator_mod._blue_pixel_count(rgba.crop((0, 0, 1280, 80))) > 0
     with Image.open(user["user_late_path"]) as image:
         assert image.size == (1280, 720)
     ai = info["ai"]
-    assert os.path.basename(ai["path"]) == "cu-indicator-preview-ai.png"
+    assert os.path.basename(ai["path"]) == "cu-indicator-preview-aurora-ai.png"
     assert ai["ai_view_blue_pixels"] == 0, "the AI view captures zero blue overlay"
     with Image.open(ai["path"]) as image:
         assert image.size == (1280, 720)
-    ambient = info["ambient"]
-    assert [os.path.basename(frame["path"]) for frame in ambient] == [
-        "cu-indicator-ambient-00.png",
-        "cu-indicator-ambient-12.png",
-    ]
-    assert [frame["index"] for frame in ambient] == [0, 12]
-    assert ambient[0]["blue_pixels"] > 0
-    assert ambient[1]["blue_pixels"] > 0
-    assert ambient[1]["changed_vs_t0"] > 1000, "two phases must visibly differ"
-    for frame in ambient:
-        with Image.open(frame["path"]) as image:
-            assert image.size == (960, 540)
-    phases = [frame["phase"] for frame in info["flow"]]
-    assert phases == [0.0, 0.33, 0.66]
-    assert [os.path.basename(frame["path"]) for frame in info["flow"]] == [
-        "cu-indicator-flow-00.png",
-        "cu-indicator-flow-12.png",
-        "cu-indicator-flow-24.png",
-    ]
-    assert info["flow"][1]["changed_vs_frame0"] > 0
-    assert info["flow"][2]["changed_vs_frame0"] > 0
-    profiles = [tuple(frame["edge"]["edge_alpha"]) for frame in info["flow"]]
-    assert len(set(profiles)) == 3, f"the edge waves must differ per phase: {profiles}"
-    peaks = [frame["edge"]["edge_peak"][0] for frame in info["flow"]]
-    assert len(set(peaks)) >= 2
-    reaches = [frame["edge"]["reach_10"] for frame in info["flow"]]
-    assert len(set(reaches)) >= 2, "the inward reach must move with the wave"
-    for frame in info["flow"]:
-        assert frame["edge"]["edge_peak"][1] > 0
-        with Image.open(frame["path"]) as image:
-            assert image.size == (960, 540)
+    banner = info["banner"]
+    assert os.path.basename(banner["path"]) == "cu-indicator-preview-codex-banner.png"
+    assert banner["size"] == [720, 110]
+    assert len(banner["text_bbox"]) == 4
+    assert banner["text_x"] >= 30, "dot + 10 px gap before the text"
+    assert banner["dot"][0] == banner["text_x"] - indicator_mod.DOT_TEXT_GAP - indicator_mod.DOT_SIZE
+    assert banner["dot"][1] == 14 and banner["dot"][2] == 7
+    assert os.path.basename(str(banner["font"])).lower() in ("msyh.ttc", "simhei.ttf", "segoeui.ttf")
+    with Image.open(banner["path"]) as image:
+        assert image.size == (720, 110)
+    cursor = info["cursor"]
+    assert os.path.basename(cursor["path"]) == "cu-indicator-preview-codex-cursor.png"
+    assert cursor["size"] == [168, 168]
+    with Image.open(cursor["path"]) as image:
+        assert image.size == (168, 168)
 
 
 # =========================================================================
@@ -759,17 +748,6 @@ def test_ambient_field_is_deterministic_normalized_and_seeded():
     assert edge_mean > centre_mean * 1.5, "the plasma is strongest at the rim"
 
 
-def test_ambient_alpha_band_and_two_phases_differ():
-    first = indicator_mod.ambient_rgba(96, 54, 0.0, 9)
-    later = indicator_mod.ambient_rgba(96, 54, 5.0, 9)
-    low, high = first.getchannel("A").getextrema()
-    assert low >= int(round(255 * indicator_mod.AMBIENT_ALPHA_BASE)) - 1
-    assert high <= int(round(255 * indicator_mod.AMBIENT_ALPHA_MAX)) + 1
-    assert high > low, "the plasma must vary inside the clamp"
-    changed = sum(1 for a, b in zip(first.tobytes(), later.tobytes()) if a != b)
-    assert changed > 1000, "two moments must move the blobs"
-
-
 def test_ambient_boundary_is_continuous_between_the_two_slices():
     monitor = (0, 0, 1920, 1080)
     work = (0, 0, 1920, 1020)
@@ -777,8 +755,30 @@ def test_ambient_boundary_is_continuous_between_the_two_slices():
     delta = indicator_mod.ambient_boundary_delta(monitor, work, 3.0, indicator_mod.PREVIEW_AMBIENT_SEED)
     assert delta <= 2, f"the shared edge must not step by more than 2/255 (got {delta})"
     # The two slices tile the monitor: no gap, no overlap at the seam.
-    assert rects[indicator_mod.AMBIENT_WORK_KEY][3] == rects["ambient_taskbar_0"][1]
-    assert rects[indicator_mod.AMBIENT_WORK_KEY][0] == rects["ambient_taskbar_0"][0]
+    assert rects[indicator_mod.AMBIENT_WORK_KEY][3] == rects[indicator_mod.AMBIENT_TASKBAR_KEY][1]
+    assert rects[indicator_mod.AMBIENT_WORK_KEY][0] == rects[indicator_mod.AMBIENT_TASKBAR_KEY][0]
+
+
+def test_banner_dot_and_cursor_glow_colors():
+    font = indicator_mod._resolve_font(13)[0]
+    active_text = "Computer Use 正在操作 · Esc 停止"
+    paused_text = "已暂停：你已接管 · 再按 Esc 交还"
+    active_layout = indicator_mod.banner_text_metrics(360, 36, active_text, font)
+    paused_layout = indicator_mod.banner_text_metrics(360, 36, paused_text, font)
+    left = active_layout["dot"][0]
+    right = 360 - (active_layout["text_x"] + active_layout["text_w"])
+    assert abs(left - right) <= 2, "the dot+text group is centred in the capsule"
+    active = indicator_mod._rounded_bar(360, 36, False, indicator_mod.HOTKEY_FALLBACK, True)
+    paused = indicator_mod._rounded_bar(360, 36, True, indicator_mod.HOTKEY_FALLBACK, True)
+    blue = active.getpixel((active_layout["dot"][0] + 3, active_layout["dot"][1] + 3))
+    amber = paused.getpixel((paused_layout["dot"][0] + 3, paused_layout["dot"][1] + 3))
+    assert blue[2] > blue[0] + 30, "active dot is blue"
+    assert amber[0] > amber[2] + 30, "paused dot is amber"
+    glow = indicator_mod._cursor_glow_image()
+    alpha = glow.getchannel("A")
+    centre = glow.size[0] // 2
+    assert alpha.getpixel((centre, centre)) >= 82, "cursor glow centre ~0.35"
+    assert alpha.getpixel((0, 0)) == 0, "cursor glow fades to zero at the edge"
 
 
 def test_blue_stable_introduced_needs_a_blob_in_both_frames():
@@ -915,10 +915,10 @@ def _all_window_indicator(fake):
     return indicator
 
 
-def test_show_and_hide_cover_all_seven_windows():
+def test_show_and_hide_cover_all_three_windows():
     fake = _FakeUser32(visible=0)
     indicator = _all_window_indicator(fake)
-    assert len(indicator._windows) == len(indicator_mod.WINDOW_KEYS) + 2
+    assert len(indicator._windows) == len(indicator_mod.WINDOW_KEYS)
     indicator._show_windows()
     assert set(fake.shown) == set(indicator._windows.values())
     assert indicator._visible_evt.is_set()
@@ -964,6 +964,74 @@ def test_on_pulse_hides_before_rerender_and_shows_after(monkeypatch):
     indicator._on_pulse()
     assert prepared == [False], "re-render must run while every window is hidden"
     assert indicator._visible_evt.is_set()
+
+
+def test_esc_toggle_is_visible_only_single_shot_and_never_swallowed():
+    assert indicator_mod.esc_toggle_requested(
+        0, indicator_mod.WM_KEYDOWN, indicator_mod.VK_ESCAPE, True, False
+    ) is True
+    assert indicator_mod.esc_toggle_requested(
+        0, indicator_mod.WM_KEYDOWN, indicator_mod.VK_ESCAPE, True, True
+    ) is False, "auto-repeat must not re-toggle a held key"
+    assert indicator_mod.esc_toggle_requested(
+        0, indicator_mod.WM_KEYDOWN, indicator_mod.VK_ESCAPE, False, False
+    ) is False
+    assert indicator_mod.esc_toggle_requested(
+        0, indicator_mod.WM_KEYDOWN, 0x41, True, False
+    ) is False
+    assert indicator_mod.esc_toggle_requested(
+        0, 0x0101, indicator_mod.VK_ESCAPE, True, False
+    ) is False
+    assert indicator_mod.esc_toggle_requested(
+        1, indicator_mod.WM_KEYDOWN, indicator_mod.VK_ESCAPE, True, False
+    ) is False
+
+
+def test_esc_callback_toggles_each_press_and_always_passes_through():
+    import ctypes as _ctypes
+
+    class FakeUser32:
+        def __init__(self):
+            self.next_calls = 0
+
+        def CallNextHookEx(self, *args):
+            self.next_calls += 1
+            return 0
+
+    toggles = []
+    indicator = indicator_mod.Indicator(
+        mode="off", sound="off", panic_state=lambda: "ai", panic_toggle=lambda: toggles.append(1)
+    )
+    fake = FakeUser32()
+    indicator._user32 = fake
+    indicator._visible_evt.set()
+    esc_down = indicator_mod.KBDLLHOOKSTRUCT(
+        vkCode=indicator_mod.VK_ESCAPE, scanCode=0, flags=0, time=0, dwExtraInfo=0
+    )
+    esc_up = indicator_mod.KBDLLHOOKSTRUCT(
+        vkCode=indicator_mod.VK_ESCAPE,
+        scanCode=0,
+        flags=indicator_mod.LLKHF_UP,
+        time=0,
+        dwExtraInfo=0,
+    )
+    indicator._esc_callback(0, indicator_mod.WM_KEYDOWN, _ctypes.addressof(esc_down))
+    assert toggles == [1] and fake.next_calls == 1, "visible Esc toggles AND passes through"
+    indicator._esc_callback(0, indicator_mod.WM_KEYDOWN, _ctypes.addressof(esc_down))
+    assert toggles == [1] and fake.next_calls == 2, "auto-repeat is passed through, not re-toggled"
+    indicator._esc_callback(0, 0x0101, _ctypes.addressof(esc_up))
+    assert toggles == [1] and fake.next_calls == 3
+    indicator._esc_callback(0, indicator_mod.WM_KEYDOWN, _ctypes.addressof(esc_down))
+    assert toggles == [1, 1] and fake.next_calls == 4, "a fresh press hands control back"
+    indicator._esc_callback(0, 0x0101, _ctypes.addressof(esc_up))
+    other = indicator_mod.KBDLLHOOKSTRUCT(
+        vkCode=0x41, scanCode=0, flags=0, time=0, dwExtraInfo=0
+    )
+    indicator._esc_callback(0, indicator_mod.WM_KEYDOWN, _ctypes.addressof(other))
+    assert toggles == [1, 1] and fake.next_calls == 6, "other keys only pass through"
+    indicator._visible_evt.clear()
+    indicator._esc_callback(0, indicator_mod.WM_KEYDOWN, _ctypes.addressof(esc_down))
+    assert toggles == [1, 1] and fake.next_calls == 7, "hidden Esc does nothing"
 
 
 def test_probe_band_present_handles_a_blue_background():
@@ -1081,33 +1149,25 @@ def test_parse_taskbar_state_maps_the_shell_flags():
     assert indicator_mod.parse_taskbar_state("nope") == "unknown"
 
 
-def test_window_rects_support_top_side_and_negative_work_areas():
+def test_window_rects_support_taskbar_edges_and_negative_work_areas():
     monitor = (0, 0, 1920, 1080)
     for work in ((0, 48, 1920, 1080), (60, 0, 1920, 1080), (0, 0, 1860, 1080)):
         rects = indicator_mod.window_rects(work, monitor=monitor)
-        for key in indicator_mod.STRIP_KEYS:
-            rect = rects[key]
-            assert rect[0] >= monitor[0] and rect[1] >= monitor[1]
-            assert rect[2] <= monitor[2] and rect[3] <= monitor[3]
-        assert rects["bottom"] == (0, 1077, 1920, 1080)
+        assert set(rects) == set(indicator_mod.WINDOW_KEYS)
+        assert all(tuple(rect) != monitor for rect in rects.values())
         assert indicator_mod.overlaps_taskbar(rects.values(), monitor, work) is True
         assert indicator_mod.taskbar_band_touched(rects, monitor, work) == "ambient-full"
-    # Top taskbar: the top strip keeps only the top 3px rows inside the band.
-    work = (0, 48, 1920, 1080)
-    rects = indicator_mod.window_rects(work, monitor=monitor)
-    mask = indicator_mod.taskbar_mask(rects["top"], monitor, work, 3)
-    assert mask.getpixel((900, 1)) == 255
-    assert mask.getpixel((900, 10)) == 0
-    # Left taskbar: the left strip keeps only its outer 3px column.
-    work = (60, 0, 1920, 1080)
-    rects = indicator_mod.window_rects(work, monitor=monitor)
-    mask = indicator_mod.taskbar_mask(rects["left"], monitor, work, 3)
-    assert mask.getpixel((1, 500)) == 255
-    assert mask.getpixel((12, 500)) == 0
+        banner = rects[indicator_mod.BANNER_KEY]
+        assert banner[0] >= work[0] and banner[1] >= work[1]
+        assert banner[2] <= work[2] and banner[3] <= work[3]
     negative = (-1920, 0, 0, 1080)
     rects = indicator_mod.window_rects(negative, monitor=negative)
-    for rect in rects.values():
-        assert rect[0] >= -1920 and rect[2] <= 0
+    assert set(rects) == {
+        indicator_mod.AMBIENT_WORK_KEY,
+        indicator_mod.BANNER_KEY,
+        indicator_mod.CURSOR_GLOW_KEY,
+    }
+    assert all(tuple(rect) != negative for rect in rects.values())
     assert indicator_mod.overlaps_taskbar(rects.values(), negative, negative) is False
 
 
@@ -1118,23 +1178,23 @@ def test_window_rects_support_top_side_and_negative_work_areas():
 def test_ambient_frames_are_rendered_off_the_window_thread():
     indicator = indicator_mod.Indicator(mode="off", sound="off")
     monitor = (0, 0, 320, 180)
-    rect = (0, 0, 320, 180)
     indicator._monitor_rect = monitor
-    indicator._rects = {indicator_mod.AMBIENT_WORK_KEY: rect}
-    indicator._ambient_keys = [indicator_mod.AMBIENT_WORK_KEY]
+    indicator._visible_evt.set()
     indicator._start_ambient_thread()
     try:
         started = time.perf_counter()
-        indicator._request_ambient_frame(monitor, {indicator_mod.AMBIENT_WORK_KEY: rect}, 1.0, 7)
-        assert time.perf_counter() - started < 0.01, "requesting a frame must not render it"
         frames = None
         deadline = time.monotonic() + 5.0
         while frames is None and time.monotonic() < deadline:
-            frames = indicator._take_ambient_frames()
+            frames = indicator._take_ambient_frame()
             time.sleep(0.01)
         assert frames is not None
-        assert len(frames[indicator_mod.AMBIENT_WORK_KEY]["action"][0]) == 320 * 180 * 4
+        stamp, data, size, render_ms = frames
+        assert time.perf_counter() - started < 2.0
+        assert len(data) == size[0] * size[1] * 4
+        assert render_ms >= 0
     finally:
+        indicator._visible_evt.clear()
         indicator._stop_ambient_thread()
     assert indicator._ambient_thread is None
 
@@ -1156,8 +1216,8 @@ def test_ten_suspends_with_ambient_running_are_verified_within_50ms():
         indicator.pulse(100, 100)
         time.sleep(0.45)
         snap = indicator.snapshot()
-        if snap["window_count"] != 7:
-            pytest.skip(f"needs the 7-window layout, saw {snap['window_count']}")
+        if snap["window_count"] != 4:
+            pytest.skip(f"needs the 4-window layout, saw {snap['window_count']}")
         indicator._capture_mode = "hide"
         for _ in range(10):
             started = time.perf_counter()

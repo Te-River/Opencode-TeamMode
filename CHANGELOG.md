@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning is semver (the 1.4.x train shipped under working labels; the
 registry saw 1.5.0 as the install-script fix release).
 
+## [computer-use 0.0.9] - 2026-12-11
+
+### Added
+
+- **computer-use 0.0.9**（独立版本线，随 `computeruse-v0.0.9` 发布）：指示器视觉 **v6.1**——极光边缘 alpha 0.14→**0.24**（中心 ~0.02，仍明显低于 v5 的 0.37），物理四边 **1px→2px** `#E6B450` 暖金线（alpha ~0.85），顶部 360×36 单行 banner（状态点 #4C9AFF / 暂停琥珀 #F59E0B），**84×84** 蓝色光标辉光（中心 alpha ~0.35），可见期 WH_KEYBOARD_LL **Esc** 停止/交还钩子（自动重复不重复切换，所有按键透传、从不吞键）。4 窗布局保持不变；12 秒实测 **58.6 fps / avg 10.7 ms / p95 16.0 ms / 0 丢帧**，首帧 10.0 ms，`ambient_alpha_max=0.24`、`window_count=4`、`ai_view_blue_pixels=0`。
+- 0.0.8 的 **11 工具面**（7 变动 / 4 只读）与审计/截图安全修复保持不变，见下方 0.0.8 段（不重复记账）。
+
 ## [computer-use 0.0.8] - 2026-12-11
 
 ### Added

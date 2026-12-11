@@ -131,16 +131,16 @@ computer-use/
 
 ## 桌面操作指示器（谁在动你的鼠标）
 
-每次注入前，屏幕边缘亮起 **30px 折角包边的蓝色波光**（整屏四周闭合，任务栏区域内只保留贴任务栏边缘的 3px 细光）+ 底部状态条「● Computer Use 正在操作 · <热键> 停止」；人类按下急停热键后显示琥珀色「已暂停：你已接管（再按 <热键> 交还）」并淡出。窗口是
+每次注入前，屏幕四周出现**极淡的极光 inner glow**（外缘极弱、向内 60–160px 柔和渐隐）+ 物理四边 **2px 暖金细线**；屏幕顶部居中显示深色 banner「● Computer Use 正在操作 · Esc 停止」，人类按 Esc 后改为琥珀点 +「● 已暂停：你已接管 · 再按 Esc 交还」；一个 84×84 蓝色 glow 跟随鼠标位置（不改变真实光标）。窗口是
 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`：
 点击穿透、不进 Alt-Tab、不抢焦点。一次动作后 `CU_INDICATOR_IDLE_S`（默认 8 秒，clamp 3..60）无新动作就淡出；起止音由 `CU_INDICATOR_SOUND` 控制（运行时生成 WAV，`stop` 删除）。
 
-**v4 视觉**：全屏是一块**连续的等离子场**（低分辨率、seed+t 纯函数），按窗口坐标切成 `ambient_work`（工作区）与 `ambient_taskbar_<n>`（每条 rcWork 排除的任务栏条带）——同一时刻是同一张图的相邻切片，所以接缝两侧 alpha 差 ≤2/255（probe/preview 都打印 `ambient_boundary_delta`）。窗口集合是 **7 个**（5 个边框/状态条 + 2 个 ambient 切片；本机任务栏 60px）；常规布局**没有覆盖整个 monitor 的窗口**，自动隐藏任务栏（rcWork==monitor）时才退化为单窗口满屏。图案是**由外向内**的驻波：边缘局部亮度沿周长以 4.5/6/9s 慢正弦呼吸、到达光晕随局部亮度向内推进（reach 8→30px），**没有沿边跑的彗星/跑马灯**；中心保持低透明度。任务栏被同一场染色但**仍然可见、不被隐藏或顶掉**（`Shell_TrayWnd` 始终 visible、rect 与 SPI_GETWORKAREA 不变）。
+**v6 视觉**：共 **4 个窗口**——`ambient_work`（rcWork）、`ambient_taskbar`（任务栏条带）、`banner`（顶部胶囊）、`cursor_glow`（84×84 光标辉光）。整块 monitor 按 `seed+t` 生成**同一张低分辨率极光场**，两个 ambient 窗口只是同一张图的相邻切片，接缝 alpha 差 ≤2/255；常规布局无整屏窗口，自动隐藏任务栏时 ambient_work 内缩 1px。颜色仍是 **#3B82F6 蓝 → #22D3EE 青 → #8B5CF6 淡紫**；bloom 曲线 `0.02 + 0.22*(0.75*exp(-d/70)+0.25*exp(-d/160))`（边缘 ~0.24、中心 ~0.02），外加 2px `#E6B450`、alpha ~0.85 的暖金边；驻波呼吸无跑马灯。任务栏被同一场染色但**仍然可见**（`Shell_TrayWnd` visible、rect 与 SPI_GETWORKAREA 不变）。动画目标 **60fps**（`CU_INDICATOR_FPS`，24..60），snapshot/probe 报 `ambient_fps_target/actual/frame_ms_avg/p95/dropped_frames`；Esc 由可见期的 WH_KEYBOARD_LL 钩子处理：每次按下在 ai/user 间切换（停止 / 再按交还），长按重复不重复切换，**所有按键（含 Esc）无条件透传，从不吞键**；Ctrl+Alt+Shift+F12 保留为 fallback。
 
 **指示器绝不进截图**，这是硬要求，两条路径都会实际实现并在 `control_status.indicator` 里如实报告：
 
-- `capture_mode="affinity"`：对**每一个** 7 窗口 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` + `GetWindowDisplayAffinity` 读回；只有全部读回 `WDA_EXCLUDEFROMCAPTURE` 才是 affinity 模式。读回值不是调用成功的假设。
-- `capture_mode="hide"`：任一读回不是 `true`（含 `unknown`）时自动回退；`screenshot`/动作前后帧抓屏期间窗口真的隐藏，Event 同步等待上限 50ms。ambient 渲染在独立渲染线程，窗口线程只做 memmove+`UpdateLayeredWindow`，所以 7 窗在跑时 suspend 也能 50ms 内确认。
+- `capture_mode="affinity"`：对**每一个** 4 窗口 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` + `GetWindowDisplayAffinity` 读回；只有全部读回 `WDA_EXCLUDEFROMCAPTURE` 才是 affinity 模式。读回值不是调用成功的假设。
+- `capture_mode="hide"`：任一读回不是 `true`（含 `unknown`）时自动回退；`screenshot`/动作前后帧抓屏期间窗口真的隐藏，Event 同步等待上限 50ms。ambient 渲染在独立渲染线程，窗口线程只做 memmove+`UpdateLayeredWindow`，所以 4 窗在跑时 suspend 也能 50ms 内确认。
 - 动作信封的 `verdict` 还有第三裁决 `capture-contaminated`：抓帧期间无法确认指示器已排出（hide 失败/超时）时，不把画面当证据，也不谎称 `changed`，而是明确说“这一帧被指示器污染”。
 - 取舍：`WDA_EXCLUDEFROMCAPTURE` 对**用户自己的**截图/录屏同样生效——人类也看不到那圈光。这是为了 AI 截图零污染付的代价，写在这里而不是留给用户猜。
 
@@ -151,11 +151,12 @@ computer-use/
 | `CU_INDICATOR` | `auto` / `on` / `off` | `auto` | `auto` = Windows 交互桌面才开；`off` 零 Win32 调用、零线程 |
 | `CU_INDICATOR_SOUND` | `both` / `start` / `off` | `both` | 起 660→880Hz 各 60ms，止 520Hz 50ms；WAV 运行时生成在 `%TEMP%`，`stop` 时删除 |
 | `CU_INDICATOR_IDLE_S` | 3..60 | `8` | 无新动作多久后淡出 |
+| `CU_INDICATOR_FPS` | 24..60 | `60` | 动画目标帧率；实际值以 `ambient_fps_actual` 为准 |
 
 验收入口：`computeruse --selftest --indicator-probe` 会让边亮 1.5 秒，用 mss 前后各截一帧，打印一行
 `indicator_capture_excluded: true|false|n/a mode=… affinity=… window_count=… ai_view_blue_pixels=… user_view_blue_pixels=…`；
 **exit 0** = `true`（affinity 读回成立且 AI 视图蓝像素 0）/ **1** = `false`（泄漏）/ **2** = `n/a`（没有可判定的桌面或链路）。`ai_view_blue_pixels=0` 是“我们的 overlay 没有进 AI 截图”的量化证据，`user_view_blue_pixels>0` 是“它确实画出来了”的正对照。
-`computeruse --indicator-preview` 把 `cu-indicator-preview-user.png`（两个相位）、`...-ai.png`（同一时刻 AI 视图，零蓝）、`...-ambient-00/12.png` 与三张 flow 相位图写到 `%TEMP%` 并打印路径/尺寸/蓝像素统计。
+`computeruse --indicator-preview` 把 `cu-indicator-preview-aurora-user.png` / `...-aurora-user-12.png`（两相位，1280×720，1.5× 缩小）、`...-aurora-ai.png`（零蓝 AI 视图）、`...-codex-banner.png`（720×110，1:1）、`...-codex-cursor.png`（168×168，1:1）写到 `%TEMP%`，并打印 bloom 采样、banner bbox/字号与 cursor 位置。
 
 ## 自检与安装（安装器调用）
 

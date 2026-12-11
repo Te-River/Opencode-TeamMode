@@ -55,13 +55,13 @@ $PKG_NAME = "@te-river/opencode-team-mode"
 # ── the optional computer-use server (a GitHub Release ASSET, not an npm artifact) ──
 # It has its own version line: tag `computeruse-v<version>`, asset
 # `computeruse_mcp-<version>-py3-none-any.whl`, released from computer-use/.
-# THE SHA256 BELOW IS THE ONE PLACE THE TRUST DECISION LIVES. It is the released 0.0.1
+# THE SHA256 BELOW IS THE ONE PLACE THE TRUST DECISION LIVES. It is the released 0.0.9
 # asset's hash; a wheel whose hash does not match is never installed (Install-V2 step 5a),
 # because an unverified binary is exactly what this constant exists to prevent. Publishing
 # a new asset and overwriting this value belong in the SAME commit — a stale hash fails
 # closed, which is the correct failure.
-$CU_VERSION = "0.0.8"
-$CU_WHEEL_SHA256 = "5dda2e80583272ef8ddc40b468de939276c09456541902c4d25c6d31141cd751"
+$CU_VERSION = "0.0.9"
+$CU_WHEEL_SHA256 = "47a0e7d85a690ed14dc8e733edb2b065c114d8c6726a05c7cab6c2b6f3548251"
 $CU_RELEASE_URL = "https://github.com/Te-River/Opencode-TeamMode/releases/download/computeruse-v$($CU_VERSION)/computeruse_mcp-$($CU_VERSION)-py3-none-any.whl"
 
 # ── the release layout that made the upgrade ONE restart instead of two ────────────────

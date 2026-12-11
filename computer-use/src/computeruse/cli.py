@@ -67,6 +67,11 @@ def _probe_na(reason: str, started: dict, **extra) -> dict:
         "ambient_windows": started.get("ambient_windows"),
         "ambient_alpha_max": started.get("ambient_alpha_max"),
         "ambient_fps": started.get("ambient_fps"),
+        "ambient_fps_target": started.get("ambient_fps_target"),
+        "ambient_fps_actual": started.get("ambient_fps_actual"),
+        "frame_ms_avg": started.get("frame_ms_avg"),
+        "frame_ms_p95": started.get("frame_ms_p95"),
+        "dropped_frames": started.get("dropped_frames"),
         "taskbar_lit": None,
         "ai_view_blue_pixels": None,
         "user_view_blue_pixels": None,
@@ -342,7 +347,11 @@ def _print_selftest_text(payload: dict) -> None:
             f"taskbar_band_touched={ind.get('taskbar_band_touched')} "
             f"taskbar_state={ind.get('taskbar_state')} "
             f"window_count={ind.get('window_count')} ambient_windows={ind.get('ambient_windows')} "
-            f"ambient_alpha_max={ind.get('ambient_alpha_max')} ambient_fps={ind.get('ambient_fps')} "
+            f"ambient_alpha_max={ind.get('ambient_alpha_max')} "
+            f"ambient_fps_target={ind.get('ambient_fps_target')} "
+            f"ambient_fps_actual={ind.get('ambient_fps_actual')} "
+            f"frame_ms_avg={ind.get('frame_ms_avg')} frame_ms_p95={ind.get('frame_ms_p95')} "
+            f"dropped_frames={ind.get('dropped_frames')} "
             f"taskbar_lit={str(bool(ind.get('taskbar_lit'))).lower()} "
             f"ai_view_blue_pixels={ind.get('ai_view_blue_pixels')} "
             f"user_view_blue_pixels={ind.get('user_view_blue_pixels')}"
@@ -366,7 +375,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--indicator-probe", action="store_true",
                         help="with --selftest: show the indicator edge for ~1.5s and print whether mss captures it")
     parser.add_argument("--indicator-preview", action="store_true",
-                        help="export cu-indicator-preview-user.png / user-12.png (two edge-wave phases), ai.png (zero-blue AI view), ambient-00/12.png (continuous work+taskbar field) to %%TEMP%% and exit")
+                        help="export cu-indicator-preview-aurora-user.png / -user-12.png (two bloom phases) and -aurora-ai.png (zero-blue AI view) to %%TEMP%% and exit")
     parser.add_argument("--indicator", choices=["auto", "on", "off"], default=None,
                         help="desktop operation indicator: auto (default; on for a Windows interactive desktop), on, off")
     parser.add_argument("--indicator-sound", choices=["both", "start", "off"], default=None,
@@ -396,9 +405,8 @@ def main(argv: list[str] | None = None) -> int:
         info = export_previews()
         user = info["user"]
         print(
-            f"indicator_preview_user: {user['path']} monitor={_rect_text(user['monitor'])} "
+            f"indicator_preview_aurora_user: {user['path']} monitor={_rect_text(user['monitor'])} "
             f"work_area={_rect_text(user['work_area'])} frame_mode={user.get('frame_mode')} "
-            f"taskbar_edge_px={user.get('taskbar_edge_px')} "
             f"overlaps_taskbar={str(bool(user['overlaps_taskbar'])).lower()} "
             f"taskbar_band_touched={user.get('taskbar_band_touched')} "
             f"taskbar_state={user.get('taskbar_state')} "
@@ -406,36 +414,34 @@ def main(argv: list[str] | None = None) -> int:
             f"ambient_windows={user.get('ambient_windows')} "
             f"taskbar_lit={str(bool(user.get('taskbar_lit'))).lower()} "
             f"user_view_blue_pixels={user.get('user_view_blue_pixels')} "
+            f"bloom_alpha={user.get('bloom_alpha')} "
+            f"edge_alpha={user['edge']['edge_alpha']} "
             f"ambient_boundary_delta={user.get('ambient_boundary_delta')}"
         )
         print(
-            f"indicator_preview_user_late: {user['user_late_path']} "
+            f"indicator_preview_aurora_user_late: {user['user_late_path']} "
             f"changed={user.get('user_late_changed')} "
-            f"edge_alpha={user['edge']['edge_alpha']} "
+            f"bloom_alpha_late={user.get('bloom_alpha_late')} "
             f"edge_late_alpha={user['edge_late']['edge_alpha']} "
-            f"edge_peak_shift={user.get('edge_peak_shift')} "
-            f"reach_10={user['edge']['reach_10']} "
-            f"reach_10_late={user['edge_late']['reach_10']}"
+            f"edge_peak_shift={user.get('edge_peak_shift')}"
         )
         print(
-            f"indicator_preview_ai: {info['ai']['path']} "
+            f"indicator_preview_aurora_ai: {info['ai']['path']} "
             f"ai_view_blue_pixels={info['ai']['ai_view_blue_pixels']}"
         )
-        for frame in info["ambient"]:
-            print(
-                f"indicator_ambient: index={frame['index']:02d} t={frame['t']:.2f} "
-                f"path={frame['path']} blue_pixels={frame['blue_pixels']} "
-                f"changed_vs_t0={frame['changed_vs_t0']}"
-            )
-        for frame in info["flow"]:
-            edge = frame.get("edge") or {}
-            print(
-                f"indicator_flow: phase={frame['phase']:.3f} path={frame['path']} "
-                f"blue_pixels={frame['blue_pixels']} blue_delta={frame['blue_delta']} "
-                f"changed_vs_frame0={frame['changed_vs_frame0']} "
-                f"edge_alpha={edge.get('edge_alpha')} "
-                f"edge_peak={edge.get('edge_peak')} reach_10={edge.get('reach_10')}"
-            )
+        banner = info.get("banner") or {}
+        print(
+            f"indicator_preview_codex_banner: {banner.get('path')} "
+            f"size={banner.get('size')} box={banner.get('box')} "
+            f"font={banner.get('font')} text_bbox={banner.get('text_bbox')} "
+            f"text_x={banner.get('text_x')} x={banner.get('x')} y={banner.get('y')} "
+            f"dot={banner.get('dot')}"
+        )
+        cursor = info.get("cursor") or {}
+        print(
+            f"indicator_preview_codex_cursor: {cursor.get('path')} "
+            f"size={cursor.get('size')} box={cursor.get('box')}"
+        )
         return 0
 
     if args.selftest:

@@ -47,6 +47,7 @@ import tempfile
 import threading
 import time
 import wave
+from collections import deque
 from ctypes import wintypes
 
 IS_WINDOWS = os.name == "nt"
@@ -55,40 +56,66 @@ IS_WINDOWS = os.name == "nt"
 ENV_MODE = "CU_INDICATOR"
 ENV_SOUND = "CU_INDICATOR_SOUND"
 ENV_IDLE = "CU_INDICATOR_IDLE_S"
+ENV_FPS = "CU_INDICATOR_FPS"
 
 MODE_CHOICES = ("auto", "on", "off")
 SOUND_CHOICES = ("both", "start", "off")
 
 DEFAULT_IDLE_S = 8.0
+DEFAULT_FPS = 60
+FPS_MIN = 24
+FPS_MAX = 60
 IDLE_MIN_S = 3.0
 IDLE_MAX_S = 60.0
 DEFAULT_SOUND = "both"
 HOTKEY_FALLBACK = "Ctrl+Alt+Shift+F12"
 
 # --- look ----------------------------------------------------------------
-BLUE = (79, 195, 255)  # #4FC3FF, the band's core
-BLUE_HEAD = (214, 246, 255)  # #D6F6FF, the bright edge tint
+BLUE = (79, 195, 255)  # #4FC3FF, used by the probe/preview helpers
 AMBER = (255, 176, 32)  # #FFB020
-EDGE_PX = 30  # top/left/right band thickness
-TASKBAR_EDGE_PX = 3  # the only pixels allowed inside a taskbar band
-FRAME_MODE = "monitor"  # the frame closes on the physical screen edges
-BASE_ALPHA = 0.30  # baked band alpha where an edge wave is dim
-HEAD_ALPHA = 0.95  # baked alpha where it is bright (difference >= 0.45)
-PANIC_ALPHA = 0.85
-AMBIENT_ALPHA_BASE = 0.03
-AMBIENT_ALPHA_MAX = 0.18
-AMBIENT_COLOR_BASE = (79, 195, 255)  # #4FC3FF
-AMBIENT_COLOR_HIGH = (47, 155, 255)  # #2F9BFF
-AMBIENT_FPS = 10
-AMBIENT_EVERY_TICKS = 2  # 20 fps / 2
-AMBIENT_LOW_WORK_W = 320
+EDGE_PX = 80  # probe band width: how far the aurora bloom reaches
+TASKBAR_EDGE_PX = 0  # no hard edge line inside the taskbar any more
+FRAME_MODE = "monitor"  # the field closes on the physical screen edges
+BLOOM_BASE_ALPHA = 0.02  # screen centre (~0.02; target 0.01..0.02)
+BLOOM_EDGE_ALPHA = 0.22  # added at the very rim; total edge alpha ~0.24
+BLOOM_NARROW_PX = 70.0  # bright 60-80 px falloff
+BLOOM_WIDE_PX = 160.0  # wider, very faint halo
+BLOOM_NARROW_WEIGHT = 0.75
+BLOOM_WIDE_WEIGHT = 0.25
+BLOOM_REACH_SAMPLES = (0, 20, 40, 80, 120)
+AURORA_COLORS = (
+    (59, 130, 246),  # #3B82F6 blue
+    (34, 211, 238),  # #22D3EE cyan
+    (139, 92, 246),  # #8B5CF6 violet
+)
+AURORA_PANIC_COLORS = (
+    (245, 158, 11),  # #F59E0B amber
+    (251, 191, 36),  # #FBBF24
+    (253, 230, 138),  # #FDE68A
+)
+AURORA_LOW_W = 320
+AMBIENT_ALPHA_BASE = BLOOM_BASE_ALPHA
+AMBIENT_ALPHA_MAX = 0.24
+AMBIENT_FPS = DEFAULT_FPS
 AMBIENT_BLOBS = 4
-BAR_W, BAR_H = 460, 44
+BAR_W, BAR_H = 360, 36
 PILL_MARGIN_ABOVE_BAND = 12
 BAR_RADIUS = 12
-BAR_FILL = (14, 16, 21, 235)
-PANIC_FILL = (66, 44, 6, 240)
-TEXT_RGBA = (236, 239, 243, 255)
+BAR_FILL = (20, 21, 24, 230)  # #141518
+PANIC_FILL = (20, 21, 24, 230)
+CARD_BORDER = (255, 255, 255, 25)  # rgba(255,255,255,0.10)
+TEXT_PRIMARY = (245, 245, 245, 255)
+TEXT_SECONDARY = (156, 163, 175, 255)
+TEXT_PANIC = (245, 158, 11, 255)
+DOT_BLUE = (76, 154, 255, 255)  # #4C9AFF
+DOT_AMBER = (245, 158, 11, 255)
+CARD_PAD = 16
+DOT_SIZE = 7
+DOT_TEXT_GAP = 10
+BANNER_TOP = 16
+CURSOR_SIZE = 84
+CURSOR_ALPHA = 0.35
+GOLD_RGBA = (230, 180, 80, 217)  # #E6B450 at alpha ~0.85
 
 BREATH_PERIOD_S = 1.5
 BREATH_MIN = 0.92  # SourceConstantAlpha factor; only a light modulation now
@@ -96,24 +123,11 @@ FADE_IN_S = 0.12  # <= 150 ms
 FADE_OUT_S = 0.25  # <= 300 ms
 PANIC_SHOW_S = 3.0
 PANIC_RELEASE_BLUE_S = 3.0
-TICK_MS = 50  # ~20 fps
+TICK_MS = 16  # ~60 fps timer; the actual rate is measured (ambient_fps_actual)
 WATCH_MS = 250  # panic-state watcher; runs even while the frame is idle
 SUSPEND_WAIT_S = 0.05  # hard ceiling for the capture gate
 
-FLOW_PERIOD_S = 18.0  # one seamless loop of the slow edge waves
-FLOW_FRAMES = 36  # 0.5 s per baked frame; every wave period divides 18 s
-# (period_s, weight, phase_rad, spatial_cycles_round_perimeter, spatial_phase).
-# Each term is a PRODUCT of a slow temporal pulse and a fixed spatial ripple, so
-# the pattern stands still and breathes instead of travelling: the lobes keep
-# their places and their amplitudes pulse.  Periods divide the 18 s loop, so the
-# baked frames wrap without a jump.
-EDGE_WAVES = (
-    (4.5, 0.50, 0.0, 6, 0.0),
-    (6.0, 0.30, 2.1, 8, 1.2),
-    (9.0, 0.20, 4.4, 4, 0.6),
-)
-EDGE_REACH_MIN_PX = 8.0  # how far a dim edge pushes the glow inward
-EDGE_REACH_MAX_PX = 30.0  # a bright edge reaches across the whole 30 px band
+FLOW_PERIOD_S = 18.0  # slow colour/wave loop; previews use phase * this
 
 FONT_CANDIDATES = (
     r"C:\Windows\Fonts\msyh.ttc",
@@ -121,10 +135,12 @@ FONT_CANDIDATES = (
     r"C:\Windows\Fonts\segoeui.ttf",
 )
 
-STRIP_KEYS = ("top", "right", "bottom", "left")
-WINDOW_KEYS = STRIP_KEYS + ("pill",)
 AMBIENT_WORK_KEY = "ambient_work"
+AMBIENT_TASKBAR_KEY = "ambient_taskbar"
 AMBIENT_TASKBAR_PREFIX = "ambient_taskbar_"
+BANNER_KEY = "banner"
+CURSOR_GLOW_KEY = "cursor_glow"
+WINDOW_KEYS = (AMBIENT_WORK_KEY, AMBIENT_TASKBAR_KEY, BANNER_KEY, CURSOR_GLOW_KEY)
 
 # --- Win32 constants ------------------------------------------------------
 WS_EX_LAYERED = 0x00080000
@@ -149,10 +165,19 @@ WM_APP_PULSE = WM_APP + 1
 WM_APP_STOP = WM_APP + 2
 WM_APP_SUSPEND = WM_APP + 3
 WM_APP_RESUME = WM_APP + 4
+WM_APP_FRAME = WM_APP + 5
 
+HALFTONE = 4
+COLORONCOLOR = 3
+SRCCOPY = 0x00CC0020
 ULW_ALPHA = 0x00000002
 AC_SRC_OVER = 0x00
 AC_SRC_ALPHA = 0x01
+WH_KEYBOARD_LL = 13
+WM_KEYDOWN = 0x0100
+WM_SYSKEYDOWN = 0x0104
+VK_ESCAPE = 0x1B
+LLKHF_UP = 0x80
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 MONITOR_DEFAULTTOPRIMARY = 1
 MONITOR_DEFAULTTONEAREST = 2
@@ -198,6 +223,18 @@ def resolve_idle_s(value=None, env=None) -> float:
     return max(IDLE_MIN_S, min(IDLE_MAX_S, seconds))
 
 
+def resolve_fps(value=None, env=None) -> int:
+    """Target animation fps: CU_INDICATOR_FPS, clamped 24..60; default 60."""
+    raw = value if value is not None else _env(env).get(ENV_FPS)
+    if raw is None or not str(raw).strip():
+        return DEFAULT_FPS
+    try:
+        fps = int(float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return DEFAULT_FPS
+    return max(FPS_MIN, min(FPS_MAX, fps))
+
+
 class _USEROBJECTFLAGS(ctypes.Structure):
     _fields_ = [("fInherit", wintypes.BOOL), ("fReserved", wintypes.BOOL), ("dwFlags", wintypes.DWORD)]
 
@@ -240,6 +277,40 @@ def interactive_desktop() -> bool:
 
 class _POINT(ctypes.Structure):
     _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wintypes.DWORD),
+        ("scanCode", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+
+def esc_toggle_requested(
+    nCode: int,
+    wParam: int,
+    vkCode: int,
+    visible: bool,
+    already_down: bool,
+) -> bool:
+    """Esc toggles control while visible: stop the AI, or hand it back.
+
+    The banner promises both directions ("Esc 停止" / "再按 Esc 交还"), so the
+    state is not consulted -- ``PanicHotkey.toggle`` flips ai<->user itself.
+    Auto-repeat never re-toggles (a held key would flip once per repeat) and
+    every key, Esc included, is still passed through: the hook never swallows.
+    """
+    if int(nCode) != 0 or not visible or already_down:
+        return False
+    if int(wParam) not in (WM_KEYDOWN, WM_SYSKEYDOWN):
+        return False
+    return int(vkCode) == VK_ESCAPE
 
 
 class _RECT(ctypes.Structure):
@@ -450,135 +521,60 @@ def ambient_keys(rects) -> list:
 
 
 def ambient_taskbar_keys(rects) -> list:
-    return [key for key in rects if str(key).startswith(AMBIENT_TASKBAR_PREFIX)]
+    return [key for key in rects if str(key).startswith("ambient_taskbar")]
 
 
 def taskbar_band_touched(rects, monitor, work) -> str:
-    """'ambient-full' when an ambient window covers each taskbar band, 'edge-3px'
-    for the frame-only fallback, 'none' without bands."""
-    bands = taskbar_bands(monitor, work)
-    if not bands:
+    """'ambient-full' when the same field covers the taskbar band, else 'none'."""
+    if not taskbar_bands(monitor, work):
         return "none"
-    if hasattr(rects, "items") and ambient_taskbar_keys(rects):
-        return "ambient-full"
-    return "edge-3px" if overlaps_taskbar(rects, monitor, work) else "none"
+    return "ambient-full" if ambient_taskbar_keys(rects) else "none"
 
 
-def taskbar_mask(rect, monitor, work, edge_px: int = TASKBAR_EDGE_PX):
-    """An L mask for one strip: transparent inside a taskbar band except the
-    outermost ``edge_px`` of the monitor.  None when the strip avoids the band."""
-    from PIL import Image, ImageDraw
+def window_rects(work, monitor=None, cursor=None) -> dict:
+    """Four windows: work bloom, taskbar bloom, top banner, cursor glow.
 
-    left, top, right, bottom = (int(v) for v in rect)
-    width = max(1, right - left)
-    height = max(1, bottom - top)
-    bands = taskbar_bands(monitor, work)
-    if not bands:
-        return None
-    mask = Image.new("L", (width, height), 255)
-    draw = ImageDraw.Draw(mask)
-    changed = False
-    for band in bands:
-        x0, y0 = max(int(band[0]), left), max(int(band[1]), top)
-        x1, y1 = min(int(band[2]), right), min(int(band[3]), bottom)
-        if x1 > x0 and y1 > y0:
-            draw.rectangle([x0 - left, y0 - top, x1 - 1 - left, y1 - 1 - top], fill=0)
-            changed = True
-    if not changed:
-        return None
-    edge = max(1, int(edge_px))
-    ml, mt, mr, mb = (int(v) for v in monitor)
-    for edge_rect in (
-        (ml, mt, mr, mt + edge),
-        (ml, mb - edge, mr, mb),
-        (ml, mt, ml + edge, mb),
-        (mr - edge, mt, mr, mb),
-    ):
-        x0, y0 = max(int(edge_rect[0]), left), max(int(edge_rect[1]), top)
-        x1, y1 = min(int(edge_rect[2]), right), min(int(edge_rect[3]), bottom)
-        if x1 > x0 and y1 > y0:
-            draw.rectangle([x0 - left, y0 - top, x1 - 1 - left, y1 - 1 - top], fill=255)
-    return mask
-
-
-def window_rects(
-    work,
-    band: int = EDGE_PX,
-    monitor=None,
-    edge_px: int = TASKBAR_EDGE_PX,
-) -> dict:
-    """The five window rectangles; the frame closes on the MONITOR edges.
-
-    Top/left/right are the 30px frame; the bottom is a 3px line on the monitor's
-    bottom edge.  Left/right extend to the monitor bottom, and the render mask
-    keeps only the outer 3px inside any taskbar band (a 3px edge light, not a
-    band over the icons).  The pill stays in rcWork, above the taskbar.
+    Both bloom windows are slices of ONE monitor-sized field, so there are no
+    strip windows and no frame seams.  The normal layout never has a
+    monitor-sized window; an auto-hidden taskbar (rcWork == monitor) is inset by
+    one pixel so the shell's fullscreen detection stays closed.
     """
     ml, mt, mr, mb = (int(v) for v in (monitor or work))
     wl, wt, wr, wb = (int(v) for v in work)
-    max_band = max(1, min((mr - ml) // 4, (mb - mt) // 4))
-    band = max(1, min(int(band), max_band))
-    edge_px = max(1, min(int(edge_px), max_band))
-    top_rect = (ml, mt, mr, min(mb, mt + band))
-    left_rect = (ml, min(mb, mt + band), min(mr, ml + band), mb)
-    right_rect = (max(ml, mr - band), min(mb, mt + band), mr, mb)
-    bottom_rect = (ml, max(mt, mb - edge_px), mr, mb)
     work_w = max(1, wr - wl)
-    work_h = max(1, wb - wt)
-    pill_w = min(BAR_W, max(120, work_w - 40))
-    pill_h = min(BAR_H, max(20, work_h - 24))
-    pill_left = wl + (work_w - pill_w) // 2
-    pill_bottom = wb - PILL_MARGIN_ABOVE_BAND
-    pill_top = max(wt + 4, pill_bottom - pill_h)
-    pill_rect = (pill_left, pill_top, pill_left + pill_w, max(pill_top + 1, pill_bottom))
+    banner_w = min(BAR_W, max(180, work_w - 40))
+    banner_h = BAR_H
+    banner_left = wl + (work_w - banner_w) // 2
+    banner_top = max(wt + 6, mt + BANNER_TOP)
+    banner_top = min(banner_top, max(wt + 6, wb - banner_h - 6))
+    banner_rect = (banner_left, banner_top, banner_left + banner_w, banner_top + banner_h)
+    if cursor is None:
+        cursor_x, cursor_y = (ml + mr) // 2, (mt + mb) // 2
+    else:
+        cursor_x, cursor_y = int(cursor[0]), int(cursor[1])
+    half = CURSOR_SIZE // 2
+    cursor_rect = (
+        cursor_x - half,
+        cursor_y - half,
+        cursor_x - half + CURSOR_SIZE,
+        cursor_y - half + CURSOR_SIZE,
+    )
     ambient_work = (wl, wt, wr, wb)
+    if ambient_work == (ml, mt, mr, mb):
+        ambient_work = (wl, wt, max(wl + 1, wr - 1), max(wt + 1, wb - 1))
     rects = {
-        "top": top_rect,
-        "right": right_rect,
-        "bottom": bottom_rect,
-        "left": left_rect,
-        "pill": pill_rect,
         AMBIENT_WORK_KEY: ambient_work,
+        BANNER_KEY: banner_rect,
+        CURSOR_GLOW_KEY: cursor_rect,
     }
     for index, band in enumerate(taskbar_bands(monitor, work)):
-        rects[f"{AMBIENT_TASKBAR_PREFIX}{index}"] = tuple(int(v) for v in band)
+        key = AMBIENT_TASKBAR_KEY if index == 0 else f"{AMBIENT_TASKBAR_PREFIX}{index}"
+        rects[key] = tuple(int(v) for v in band)
     return rects
 
 
 def flow_phase(now: float, period_s: float = FLOW_PERIOD_S) -> float:
     return (float(now) % float(period_s)) / float(period_s)
-
-
-def strip_intensity(
-    length: int,
-    offset: float,
-    perimeter: float,
-    phase: float,
-    waves=EDGE_WAVES,
-    reverse: bool = False,
-) -> list[float]:
-    """Edge-local brightness along one strip; pure and unit-tested.
-
-    Every term is a product of a slow 4.5-9 s temporal pulse and a FIXED spatial
-    ripple, so the lobes stand in place and their amplitude breathes.  No bright
-    head travels along the frame (the marquee is gone by construction, not by
-    tuning).  ``offset`` is the global perimeter position of the strip's start,
-    ``reverse`` means image index 0 is the far end of the travel range.
-    """
-    length = max(0, int(length))
-    perimeter = max(1.0, float(perimeter))
-    t = float(phase) * FLOW_PERIOD_S
-    out: list[float] = []
-    for i in range(length):
-        pos = offset + (length - 1 - i if reverse else i)
-        value = 0.5
-        for period, weight, phase_rad, cycles, spatial_phase in waves:
-            temporal = 0.5 + 0.5 * math.sin(2 * math.pi * t / period + phase_rad)
-            value += weight * temporal * math.sin(
-                2 * math.pi * cycles * pos / perimeter + spatial_phase
-            )
-        out.append(max(0.0, min(1.0, value)) ** 0.7)
-    return out
 
 
 def _edge_mask(width: int, height: int):
@@ -676,46 +672,140 @@ def ambient_field(width: int, height: int, t: float, seed: int):
     return masked.point(lambda value: int(round(255 * (value - low) / float(high - low))))
 
 
-def ambient_rgba(width: int, height: int, t: float, seed: int):
-    """Low-res ambient RGBA: alpha 0.03..0.18, #4FC3FF -> #2F9BFF."""
-    from PIL import Image
+def bloom_alpha(distance_px: float) -> float:
+    """The aurora bloom's alpha at a distance from the nearest screen edge.
 
-    field = ambient_field(width, height, t, seed)
-    span = AMBIENT_ALPHA_MAX - AMBIENT_ALPHA_BASE
-    alpha = field.point(
-        lambda value: int(round(255 * (AMBIENT_ALPHA_BASE + span * (value / 255.0))))
+    Two smooth exponential layers (a bright 70 px falloff and a 160 px faint
+    halo) plus a low floor.  Monotonic, no hard cutoff anywhere.
+    """
+    distance = max(0.0, float(distance_px))
+    narrow = math.exp(-distance / BLOOM_NARROW_PX)
+    wide = math.exp(-distance / BLOOM_WIDE_PX)
+    return BLOOM_BASE_ALPHA + BLOOM_EDGE_ALPHA * (
+        BLOOM_NARROW_WEIGHT * narrow + BLOOM_WIDE_WEIGHT * wide
     )
-    base = Image.new("RGB", (width, height), AMBIENT_COLOR_BASE)
-    high = Image.new("RGB", (width, height), AMBIENT_COLOR_HIGH)
-    color = Image.composite(high, base, field).convert("RGBA")
+
+
+def _distance_map(width: int, height: int):
+    """L image: pixel distance to the nearest monitor edge (low-res pixels)."""
+    from PIL import Image, ImageChops
+
+    width, height = max(1, int(width)), max(1, int(height))
+    horizontal = Image.new("L", (width, 1))
+    horizontal.putdata([min(x, width - 1 - x) for x in range(width)])
+    vertical = Image.new("L", (1, height))
+    vertical.putdata([min(y, height - 1 - y) for y in range(height)])
+    return ImageChops.darker(
+        horizontal.resize((width, height)), vertical.resize((width, height))
+    )
+
+
+def _aurora_palette(phase: float, panic: bool = False):
+    """Three 256-entry LUTs for the blue→cyan→violet (or amber) gradient."""
+    stops = AURORA_PANIC_COLORS if panic else AURORA_COLORS
+    count = len(stops)
+    reds, greens, blues = [], [], []
+    for index in range(256):
+        position = (index / 255.0 * count + phase) % count
+        lower = int(position)
+        fraction = position - lower
+        a = stops[lower % count]
+        b = stops[(lower + 1) % count]
+        reds.append(int(round(a[0] + (b[0] - a[0]) * fraction)))
+        greens.append(int(round(a[1] + (b[1] - a[1]) * fraction)))
+        blues.append(int(round(a[2] + (b[2] - a[2]) * fraction)))
+    return reds, greens, blues
+
+
+def ambient_rgba(
+    width: int,
+    height: int,
+    t: float,
+    seed: int,
+    scale_px: float = 1.0,
+    panic: bool = False,
+):
+    """Low-res aurora bloom RGBA: edge ~0.30, centre ~0.02..0.05.
+
+    The plasma field supplies the local standing-wave breathing; the distance
+    profile supplies the inward falloff; the palette supplies the slow
+    blue→cyan→violet drift.
+    """
+    from PIL import Image, ImageChops
+
+    field = ambient_field(width, height, 0.0 if panic else t, seed)
+    distance = _distance_map(width, height)
+    profile = distance.point(
+        lambda value: int(round(255 * bloom_alpha(value * float(scale_px))))
+    )
+    local = field.point(lambda value: int(round(255 * (0.75 + 0.25 * value / 255.0))))
+    alpha = ImageChops.multiply(profile, local)
+    phase = 0.0 if panic else 0.18 * math.sin(2 * math.pi * t / FLOW_PERIOD_S)
+    reds, greens, blues = _aurora_palette(phase, panic)
+    color = Image.merge(
+        "RGB",
+        (field.point(reds), field.point(greens), field.point(blues)),
+    ).convert("RGBA")
     color.putalpha(alpha)
     return color
 
 
-def ambient_monitor_rgba(monitor, t: float, seed: int):
-    """One continuous field for the WHOLE monitor, low-res then upscaled.
+def ambient_monitor_rgba(monitor, t: float, seed: int, panic: bool = False):
+    """One continuous bloom for the WHOLE monitor, low-res then upscaled.
 
-    The ambient windows are slices of THIS image, so their shared boundary is two
-    adjacent pixels of the same picture (no second, independent plasma field).
+    The bloom windows are slices of THIS image, so their shared boundary is two
+    adjacent pixels of the same picture (no second, independent field).
     """
     from PIL import Image
 
     mon_w = max(1, int(monitor[2]) - int(monitor[0]))
     mon_h = max(1, int(monitor[3]) - int(monitor[1]))
-    low_w = max(1, min(AMBIENT_LOW_WORK_W, mon_w))
+    low_w = max(1, min(AURORA_LOW_W, mon_w))
     low_h = max(1, int(round(low_w * mon_h / float(mon_w))))
-    low = ambient_rgba(low_w, low_h, t, seed)
+    low = ambient_rgba(
+        low_w,
+        low_h,
+        t,
+        seed,
+        scale_px=mon_w / float(low_w),
+        panic=panic,
+    )
     return low.resize((mon_w, mon_h), Image.BILINEAR)
 
 
-def ambient_frame_bytes(rect, monitor_image, monitor) -> bytes:
-    """Premultiplied BGRA for one ambient window, cropped from the monitor field."""
-    left = int(rect[0]) - int(monitor[0])
-    top = int(rect[1]) - int(monitor[1])
-    right = int(rect[2]) - int(monitor[0])
-    bottom = int(rect[3]) - int(monitor[1])
-    crop = monitor_image.crop((left, top, right, bottom))
-    return _premultiplied_bgra(crop)
+def aurora_perimeter_profile(monitor, t: float, seed: int, panic: bool = False) -> list[int]:
+    """Alpha sampled once around the monitor rim, clockwise from top-left.
+
+    The bloom's local standing-wave lobes show up here; a marquee would make the
+    single global maximum slide around this ring.
+    """
+    image = ambient_monitor_rgba(monitor, t, seed, panic=panic)
+    alpha = image.getchannel("A")
+    width, height = image.size
+    if width <= 1 or height <= 1:
+        return []
+    return (
+        [alpha.getpixel((x, 0)) for x in range(width)]
+        + [alpha.getpixel((width - 1, y)) for y in range(height)]
+        + [alpha.getpixel((x, height - 1)) for x in range(width - 1, -1, -1)]
+        + [alpha.getpixel((0, y)) for y in range(height - 1, -1, -1)]
+    )
+
+
+def ambient_monitor_low(monitor, t: float, seed: int, panic: bool = False):
+    """Low-res premultiplied BGRA for the whole monitor (the 60 fps source).
+
+    The renderer produces ONLY this small image; the window thread stretches it
+    with GDI.  Returns (bytes, (width, height)).
+    """
+    mon_w = max(1, int(monitor[2]) - int(monitor[0]))
+    mon_h = max(1, int(monitor[3]) - int(monitor[1]))
+    low_w = max(1, min(AURORA_LOW_W, mon_w))
+    low_h = max(1, int(round(low_w * mon_h / float(mon_w))))
+    image = ambient_rgba(
+        low_w, low_h, t, seed, scale_px=mon_w / float(low_w), panic=panic
+    )
+    return _premultiplied_bgra(image), (low_w, low_h)
 
 
 def ambient_boundary_delta(monitor, work, t: float, seed: int) -> int:
@@ -731,121 +821,6 @@ def ambient_boundary_delta(monitor, work, t: float, seed: int) -> int:
         b = image.getpixel((x, top))[3]
         worst = max(worst, abs(a - b))
     return worst
-
-
-def _gradient_1d(thickness: int, outer_first: bool = True) -> list[int]:
-    thickness = max(1, int(thickness))
-    if thickness == 1:
-        return [255]
-    values = [int(round(255 * (1.0 - i / (thickness - 1)) ** 1.6)) for i in range(thickness)]
-    if not outer_first:
-        values.reverse()
-    return values
-
-
-def _across_profile(thickness: int, outer_first: bool, reach_px: float) -> list[int]:
-    """Outer 255 falling off inward with an exponential reach of ``reach_px``."""
-    thickness = max(1, int(thickness))
-    if thickness == 1:
-        return [255]
-    values = []
-    for i in range(thickness):
-        distance = i if outer_first else thickness - 1 - i
-        values.append(int(round(255 * math.exp(-distance / max(1.0, float(reach_px))))))
-    return values
-
-
-def _band_intensity_for(key: str, width: int, height: int, mon_w: int, mon_h: int, phase: float) -> list[float]:
-    perimeter = 2.0 * (mon_w + mon_h)
-    band = width if key in ("left", "right") else height
-    if key == "top":
-        return strip_intensity(width, 0, perimeter, phase)
-    if key == "right":
-        return strip_intensity(height, mon_w + band, perimeter, phase)
-    if key == "bottom":
-        return strip_intensity(width, mon_w + mon_h, perimeter, phase, reverse=True)
-    return strip_intensity(height, 2 * mon_w + mon_h, perimeter, phase, reverse=True)
-
-
-def render_band(
-    key: str,
-    width: int,
-    height: int,
-    mon_w: int,
-    mon_h: int,
-    phase: float = 0.0,
-    panic: bool = False,
-    mask=None,
-):
-    """One strip window's RGBA image, edge waves included; pure (no Win32).
-
-    Brightness pulses along the edge (slow standing sines) and the gradient's
-    reach grows with that local brightness, so the glow pushes inward where an
-    edge is bright.  No head travels around the frame.
-    """
-    from PIL import Image, ImageChops, ImageOps
-
-    width, height = max(1, int(width)), max(1, int(height))
-    horizontal = key in ("top", "bottom")
-    if horizontal:
-        length, thickness = width, height
-        outer_first = key == "top"
-    else:
-        length, thickness = height, width
-        outer_first = key == "left"
-
-    intensity = (
-        [0.0] * length
-        if panic
-        else _band_intensity_for(key, width, height, max(1, mon_w), max(1, mon_h), phase)
-    )
-    profile = Image.new("L", (length, 1) if horizontal else (1, length))
-    profile.putdata([int(round(255 * v)) for v in intensity])
-    profile = profile.resize((width, height), Image.BILINEAR)
-
-    if panic:
-        across = Image.new("L", (1, height) if horizontal else (width, 1))
-        across.putdata(
-            _gradient_1d(height, outer_first=outer_first)
-            if horizontal
-            else _gradient_1d(width, outer_first=outer_first)
-        )
-        across = across.resize((width, height), Image.BILINEAR)
-        alpha = ImageChops.multiply(across, Image.new("L", (width, height), int(round(255 * PANIC_ALPHA))))
-        color = Image.new("RGB", (width, height), AMBER)
-    else:
-        short = Image.new("L", (1, height) if horizontal else (width, 1))
-        short.putdata(
-            _across_profile(height, outer_first, EDGE_REACH_MIN_PX)
-            if horizontal
-            else _across_profile(width, outer_first, EDGE_REACH_MIN_PX)
-        )
-        short = short.resize((width, height), Image.BILINEAR)
-        long = Image.new("L", (1, height) if horizontal else (width, 1))
-        long.putdata(
-            _across_profile(height, outer_first, EDGE_REACH_MAX_PX)
-            if horizontal
-            else _across_profile(width, outer_first, EDGE_REACH_MAX_PX)
-        )
-        long = long.resize((width, height), Image.BILINEAR)
-        # reach(I) = short * (1-I) + long * I: a dim edge falls off fast, a bright
-        # edge pushes most of the band's thickness inward.
-        mix = ImageChops.add(
-            ImageChops.multiply(long, profile),
-            ImageChops.multiply(short, ImageOps.invert(profile)),
-        )
-        push = ImageChops.multiply(profile, mix)
-        alpha = push.point(
-            lambda value: int(round(255 * (BASE_ALPHA + (HEAD_ALPHA - BASE_ALPHA) * (value / 255.0))))
-        )
-        base_color = Image.new("RGB", (width, height), BLUE)
-        head_color = Image.new("RGB", (width, height), BLUE_HEAD)
-        color = Image.composite(head_color, base_color, push)
-    image = color.convert("RGBA")
-    image.putalpha(alpha)
-    if mask is not None:
-        image.putalpha(ImageChops.multiply(image.getchannel("A"), mask))
-    return image
 
 
 def _resolve_font(size: int = 16):
@@ -869,60 +844,67 @@ def _resolve_font(size: int = 16):
         return None, "default", f"{type(exc).__name__}: {exc}"
 
 
-def _fit_font(text: str, width: int, height: int):
-    """Largest loadable font whose text fits the pill (CJK panic text is long)."""
+def _soft_dot(color, size: int = DOT_SIZE, scale: int = 4):
+    """A small anti-aliased dot (drawn 4x and downsampled; text stays 1:1)."""
     from PIL import Image, ImageDraw
 
-    probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
-    best = None
-    for size in (16, 15, 14, 13, 12, 11):
-        font, path, error = _resolve_font(size)
-        try:
-            box = probe.textbbox((0, 0), text, font=font)
-            text_w, text_h = box[2] - box[0], box[3] - box[1]
-        except Exception:
-            continue
-        best = (font, path, error, text_w, text_h)
-        if text_w + 24 <= width and text_h + 12 <= height:
-            break
-    if best is None:
-        font, path, error = _resolve_font(16)
-        return font, path, error, 0, 0
-    return best
+    big = max(4, int(size) * max(1, int(scale)))
+    image = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    ImageDraw.Draw(image).ellipse([0, 0, big - 1, big - 1], fill=color)
+    return image.resize((int(size), int(size)), Image.LANCZOS)
+
+
+def banner_text_metrics(width: int, height: int, text: str, font) -> dict:
+    """Integer-pixel layout for the top banner (centred dot + 10 px gap + one line)."""
+    from PIL import Image, ImageDraw
+
+    width, height = max(1, int(width)), max(1, int(height))
+    draw = ImageDraw.Draw(Image.new("RGBA", (width, height)))
+    bbox = draw.textbbox((0, 0), text, font=font)
+    text_w, text_h = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    group_w = DOT_SIZE + DOT_TEXT_GAP + text_w
+    dot_x = max(CARD_PAD, (width - group_w) // 2)
+    text_x = dot_x + DOT_SIZE + DOT_TEXT_GAP
+    return {
+        "text_bbox": [int(value) for value in bbox],
+        "text_x": text_x,
+        "x": int(text_x - bbox[0]),
+        "y": int((height - text_h) // 2 - bbox[1]),
+        "dot": [int(dot_x), (height - DOT_SIZE) // 2, DOT_SIZE],
+        "text_w": text_w,
+        "text_h": text_h,
+    }
 
 
 def _rounded_bar(width: int, height: int, panic: bool, hotkey: str, armed: bool, font=None):
-    """Pre-render the status pill exactly ``width`` x ``height`` (no edge band)."""
+    """Pre-render the Codex-style top banner: neutral dark capsule, no glow."""
     from PIL import Image, ImageDraw
 
     width, height = max(1, int(width)), max(1, int(height))
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
     if panic:
-        text = f"已暂停：你已接管（再按 {hotkey} 交还）"
+        text = "已暂停：你已接管 · 再按 Esc 交还"
     elif armed:
-        text = f"● Computer Use 正在操作 · {hotkey} 停止"
+        text = "Computer Use 正在操作 · Esc 停止"
     else:
-        text = "● Computer Use 正在操作 · 急停未生效（见 control_status）"
-    if font is None:
-        font, _path, _error, text_w, text_h = _fit_font(text, width, height)
-    else:
-        try:
-            box = draw.textbbox((0, 0), text, font=font)
-            text_w, text_h = box[2] - box[0], box[3] - box[1]
-        except Exception:
-            text_w, text_h = 0, 0
+        text = "Computer Use 正在操作 · 急停未生效（见 control_status）"
+    font = font if font is not None else _resolve_font(13)[0]
+    layout = banner_text_metrics(width, height, text, font)
+    radius = min(BAR_RADIUS, max(2, height // 2 - 1))
     draw.rounded_rectangle(
         [0, 0, width - 1, height - 1],
-        radius=min(BAR_RADIUS, max(2, height // 2 - 1)),
+        radius=radius,
         fill=PANIC_FILL if panic else BAR_FILL,
-        outline=(*(AMBER if panic else BLUE), 220),
+        outline=CARD_BORDER,
         width=1,
     )
+    dot = _soft_dot(DOT_AMBER if panic else DOT_BLUE)
+    image.alpha_composite(dot, (layout["dot"][0], (height - DOT_SIZE) // 2))
     draw.text(
-        (max(8, (width - text_w) // 2), max(4, (height - text_h) // 2)),
+        (layout["x"], layout["y"]),
         text,
-        fill=TEXT_RGBA,
+        fill=TEXT_PANIC if panic else TEXT_PRIMARY,
         font=font,
     )
     return image
@@ -1231,21 +1213,6 @@ def _draw_label(draw, xy, text: str, font, fill, fallback: str | None = None) ->
                 pass
 
 
-def _composite_schematic(image, monitor, work, band, edge, phase):
-    """Composite the five strips onto a schematic image; returns the rects."""
-    mon_w = max(1, int(monitor[2]) - int(monitor[0]))
-    mon_h = max(1, int(monitor[3]) - int(monitor[1]))
-    rects = window_rects(work, band=band, monitor=monitor, edge_px=edge)
-    for key in STRIP_KEYS:
-        left, top, right, bottom = rects[key]
-        mask = taskbar_mask((left, top, right, bottom), monitor, work, edge)
-        strip = render_band(
-            key, right - left, bottom - top, mon_w, mon_h, phase=phase, mask=mask
-        )
-        image.alpha_composite(strip, (left, top))
-    return rects
-
-
 PREVIEW_AMBIENT_SEED = 20261211
 
 
@@ -1257,10 +1224,26 @@ def _ambient_layer(rect, monitor_image, monitor):
     return monitor_image.crop((left, top, right, bottom))
 
 
+def _cursor_glow_image(size: int = CURSOR_SIZE):
+    """Soft blue radial glow (centre ~0.35 alpha) for the 84 px cursor window."""
+    from PIL import Image, ImageOps
+
+    size = max(8, int(size))
+    mask = ImageOps.invert(Image.radial_gradient("L")).resize(
+        (size, size), Image.BILINEAR
+    )
+    mask = mask.point(
+        lambda value: int(round(255 * CURSOR_ALPHA * (value / 255.0) ** 1.4))
+    )
+    image = Image.new("RGBA", (size, size), (*AURORA_COLORS[0], 0))
+    image.putalpha(mask)
+    return image
+
+
 def render_fullscreen_preview(
     width: int = 1280, height: int = 720, state: str | None = None, phase: float = 0.0
 ):
-    """User view: desktop + full-screen ambient + frame + taskbar tint."""
+    """User view: desktop + low aurora bloom + top banner + cursor glow."""
     from PIL import Image, ImageDraw
 
     state = state if state is not None else taskbar_state()
@@ -1268,55 +1251,56 @@ def render_fullscreen_preview(
     work_h = height - taskbar_h
     monitor = (0, 0, width, height)
     work = (0, 0, width, work_h)
-    band = max(8, int(round(EDGE_PX * width / 1920.0)))
-    edge = max(1, int(round(TASKBAR_EDGE_PX * width / 1920.0)))
-    rects = window_rects(work, band=band, monitor=monitor, edge_px=edge)
+    rects = window_rects(work, monitor=monitor)
 
     image = Image.new("RGBA", (width, height), (24, 27, 33, 255))
     draw = ImageDraw.Draw(image)
     draw.rectangle([0, work_h, width - 1, height - 1], fill=(12, 14, 18, 255))
-    ambient_monitor = ambient_monitor_rgba(monitor, 3.0 + phase * FLOW_PERIOD_S, PREVIEW_AMBIENT_SEED)
+    bloom = ambient_monitor_rgba(
+        monitor, 3.0 + phase * FLOW_PERIOD_S, PREVIEW_AMBIENT_SEED
+    )
     for key in ambient_keys(rects):
         image.alpha_composite(
-            _ambient_layer(rects[key], ambient_monitor, monitor), (rects[key][0], rects[key][1])
+            _ambient_layer(rects[key], bloom, monitor), (rects[key][0], rects[key][1])
         )
-    _composite_schematic(image, monitor, work, band, edge, phase=phase)
-    pl, pt, pr, pb = rects["pill"]
-    pill = _rounded_bar(pr - pl, pb - pt, False, HOTKEY_FALLBACK, True)
-    image.alpha_composite(pill, (pl, pt))
+    # The runtime writes #E6B450 at alpha 217 straight into the DIB; preview it
+    # as a real source-over composite so the 1 px line keeps that alpha.
+    gold = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    ImageDraw.Draw(gold).rectangle(
+        [0, 0, width - 1, height - 1], outline=GOLD_RGBA, width=1
+    )
+    image.alpha_composite(gold)
+    bl, bt, br, bb = rects[BANNER_KEY]
+    banner = _rounded_bar(br - bl, bb - bt, False, HOTKEY_FALLBACK, True)
+    image.alpha_composite(banner, (bl, bt))
+    cl, ct, cr, cb = rects[CURSOR_GLOW_KEY]
+    image.alpha_composite(_cursor_glow_image(), (cl, ct))
 
     font = _preview_font(15)
     small = _preview_font(13)
     _draw_label(
         draw, (14, 10),
-        f"USER VIEW · frame_mode={FRAME_MODE} · taskbar_edge_px={TASKBAR_EDGE_PX}",
+        "AURORA USER VIEW · work+taskbar bloom · 4 windows",
         font, (220, 226, 235, 255),
-        fallback=f"USER VIEW · frame_mode={FRAME_MODE} · taskbar_edge_px={TASKBAR_EDGE_PX}",
+        fallback="AURORA USER VIEW - work+taskbar bloom - 4 windows",
     )
     _draw_label(
         draw, (14, 32),
-        f"taskbar_state={state} · ambient={AMBIENT_ALPHA_MAX} · taskbar_lit=true",
+        f"taskbar_state={state} · bloom {AMBIENT_ALPHA_BASE:.2f}..{AMBIENT_ALPHA_MAX:.2f} · taskbar_lit=true",
         small, (255, 196, 120, 255),
-        fallback=f"taskbar_state={state} · ambient={AMBIENT_ALPHA_MAX} · taskbar_lit=true",
+        fallback=f"taskbar_state={state} · bloom {AMBIENT_ALPHA_BASE:.2f}..{AMBIENT_ALPHA_MAX:.2f} · taskbar_lit=true",
     )
     _draw_label(
         draw, (14, 78),
-        f"光带 {EDGE_PX}px · ambient {AMBIENT_ALPHA_MAX:.2f} · 波光覆盖整屏与任务栏",
+        "极光 bloom：外缘极淡、向内 60-160px 柔和渐隐；2px 暖金边框；任务栏同一场",
         small, (160, 215, 255, 255),
-        fallback=f"band {EDGE_PX}px · ambient {AMBIENT_ALPHA_MAX:.2f} · wave covers screen+taskbar",
+        fallback="aurora bloom: faint rim fading 60-160 px; 2px warm-gold edge; taskbar shares the field",
     )
-    _draw_label(
-        draw, (width // 2 - 70, max(0, pt - 22)),
-        "状态条",
-        small, (220, 226, 235, 255),
-        fallback="status pill",
-    )
-    draw.line([(0, work_h), (width - 1, work_h)], fill=(255, 96, 96, 255), width=3)
     _draw_label(
         draw, (14, work_h + 12),
-        "任务栏 60px（示意）—— 被波光染色，图标/时钟仍可见",
+        "任务栏 60px（示意）—— 被同一场柔光染色，图标/时钟仍可见",
         font, (255, 156, 156, 255),
-        fallback="TASKBAR (60px schematic) - tinted by ambient, icons stay visible",
+        fallback="TASKBAR (60px schematic) - tinted by the same bloom, icons stay visible",
     )
     return image
 
@@ -1333,50 +1317,10 @@ def render_ai_preview(width: int = 1280, height: int = 720):
     draw.line([(0, work_h), (width - 1, work_h)], fill=(90, 96, 108, 255), width=2)
     _draw_label(
         draw, (14, 14),
-        "AI VIEW · 截图零蓝光（ambient/边框/pill 全部被排除）",
+        "AI VIEW · 截图零蓝光（aurora bloom / banner / cursor 全部被排除）",
         _preview_font(16), (220, 226, 235, 255),
         fallback="AI VIEW - zero blue overlay in the capture",
     )
-    return image
-
-
-def render_ambient_preview(t: float, width: int = 960, height: int = 540):
-    """Ambient-only phase preview (frame/pill omitted)."""
-    from PIL import Image, ImageDraw
-
-    taskbar_h = 48
-    work_h = height - taskbar_h
-    monitor = (0, 0, width, height)
-    work = (0, 0, width, work_h)
-    rects = window_rects(work, band=15, monitor=monitor, edge_px=2)
-    image = Image.new("RGBA", (width, height), (18, 20, 25, 255))
-    ImageDraw.Draw(image).rectangle([0, work_h, width - 1, height - 1], fill=(12, 14, 18, 255))
-    ambient_monitor = ambient_monitor_rgba(monitor, t, PREVIEW_AMBIENT_SEED)
-    for key in ambient_keys(rects):
-        image.alpha_composite(
-            _ambient_layer(rects[key], ambient_monitor, monitor), (rects[key][0], rects[key][1])
-        )
-    draw = ImageDraw.Draw(image)
-    _draw_label(
-        draw, (14, 12),
-        f"ambient t={t:.2f}s seed={PREVIEW_AMBIENT_SEED} alpha_max={AMBIENT_ALPHA_MAX}",
-        _preview_font(15), (220, 230, 245, 255),
-        fallback=f"ambient t={t:.2f}s seed={PREVIEW_AMBIENT_SEED} alpha_max={AMBIENT_ALPHA_MAX}",
-    )
-    return image
-
-
-def render_flow_preview(phase: float, width: int = 960, height: int = 540):
-    """One full-monitor frame at ``phase``; used to prove the edge waves move."""
-    from PIL import Image, ImageDraw
-
-    image = Image.new("RGBA", (width, height), (18, 20, 25, 255))
-    monitor = (0, 0, width, height)
-    band = max(8, int(round(EDGE_PX * width / 1920.0)))
-    edge = max(1, int(round(TASKBAR_EDGE_PX * width / 1920.0)))
-    _composite_schematic(image, monitor, monitor, band, edge, phase)
-    draw = ImageDraw.Draw(image)
-    draw.text((14, 12), f"phase={phase:.3f}", font=_preview_font(16), fill=(220, 230, 245, 255))
     return image
 
 
@@ -1398,15 +1342,6 @@ def _changed_pixels(a, b) -> int:
         if raw_a[i : i + 3] != raw_b[i : i + 3]:
             changed += 1
     return changed
-
-
-def _alpha_outer_range(image):
-    """(max, min) alpha on the outer row of a horizontal strip (row 0)."""
-    row = image.getchannel("A").tobytes()[: image.width]
-    alphas = [value for value in row if value > 0]
-    if not alphas:
-        return 0, 0
-    return max(alphas), min(alphas)
 
 
 def _edge_metrics(image, channel: str = "A"):
@@ -1432,7 +1367,7 @@ def _edge_metrics(image, channel: str = "A"):
 
 
 def export_previews(out_dir: str | None = None) -> dict:
-    """Write the user (two phases), AI, ambient and flow previews into TEMP.
+    """Write the aurora user (two phases) and AI previews into TEMP.
 
     Filenames are fixed on purpose: the tester can diff them between runs.
     """
@@ -1440,99 +1375,119 @@ def export_previews(out_dir: str | None = None) -> dict:
     os.makedirs(base, exist_ok=True)
     from . import dpi
 
-    dpi.ensure_dpi_aware()  # physical pixels for the schematic's frame
+    dpi.ensure_dpi_aware()
+    from PIL import Image
+
     state = taskbar_state()
-    user_path = os.path.join(base, "cu-indicator-preview-user.png")
-    user_image = render_fullscreen_preview(state=state, phase=0.0)
+    full_size = render_fullscreen_preview(width=1920, height=1080, state=state, phase=0.0)
+    full_late = render_fullscreen_preview(width=1920, height=1080, state=state, phase=0.55)
+    user_path = os.path.join(base, "cu-indicator-preview-aurora-user.png")
+    user_image = full_size.resize((1280, 720), Image.LANCZOS)
     user_image.save(user_path)
-    user_late_path = os.path.join(base, "cu-indicator-preview-user-12.png")
-    user_late_image = render_fullscreen_preview(state=state, phase=0.55)
+    user_late_path = os.path.join(base, "cu-indicator-preview-aurora-user-12.png")
+    user_late_image = full_late.resize((1280, 720), Image.LANCZOS)
     user_late_image.save(user_late_path)
-    ai_path = os.path.join(base, "cu-indicator-preview-ai.png")
+    ai_path = os.path.join(base, "cu-indicator-preview-aurora-ai.png")
     ai_image = render_ai_preview()
     ai_image.save(ai_path)
+    full_work = (0, 0, 1920, 1020)
+    full_monitor = (0, 0, 1920, 1080)
+    full_rects = window_rects(full_work, monitor=full_monitor)
+    bl, bt, br, bb = full_rects[BANNER_KEY]
+    center_x = (bl + br) // 2
+    banner_box = (center_x - 360, 0, center_x + 360, 110)
+    banner_path = os.path.join(base, "cu-indicator-preview-codex-banner.png")
+    full_size.crop(banner_box).save(banner_path)
+    banner_font, banner_font_path, banner_font_error = _resolve_font(13)
+    banner_text = "Computer Use 正在操作 · Esc 停止"
+    banner_layout = banner_text_metrics(
+        br - bl, bb - bt, banner_text, banner_font
+    )
+    cl, ct, cr, cb = full_rects[CURSOR_GLOW_KEY]
+    cursor_center_x = (cl + cr) // 2
+    cursor_center_y = (ct + cb) // 2
+    cursor_box = (
+        cursor_center_x - CURSOR_SIZE,
+        cursor_center_y - CURSOR_SIZE,
+        cursor_center_x + CURSOR_SIZE,
+        cursor_center_y + CURSOR_SIZE,
+    )
+    cursor_path = os.path.join(base, "cu-indicator-preview-codex-cursor.png")
+    full_size.crop(cursor_box).save(cursor_path)
     geometry = monitor_geometry_at() or {
         "monitor": (0, 0, 1920, 1080),
         "work": (0, 0, 1920, 1020),
     }
-    rects = window_rects(geometry["work"], monitor=geometry["monitor"])
-    ambient_frames = []
-    ambient_base = None
-    for index, t in ((0, 0.0), (12, 5.0)):
-        image = render_ambient_preview(t)
-        path = os.path.join(base, f"cu-indicator-ambient-{index:02d}.png")
-        image.save(path)
-        if ambient_base is None:
-            ambient_base = image
-        ambient_frames.append(
-            {
-                "index": index,
-                "t": t,
-                "path": path,
-                "blue_pixels": _blue_pixel_count(image),
-                "changed_vs_t0": _changed_pixels(ambient_base, image),
-            }
-        )
-    frames = []
-    base_frame = None
-    for index in (0, 12, 24):
-        phase = 0.0 if index == 0 else (0.33 if index == 12 else 0.66)
-        image = render_flow_preview(phase)
-        path = os.path.join(base, f"cu-indicator-flow-{index:02d}.png")
-        image.save(path)
-        if base_frame is None:
-            base_frame = image
-        frames.append(
-            {
-                "index": index,
-                "phase": round(phase, 4),
-                "path": path,
-                "blue_pixels": _blue_pixel_count(image),
-                "blue_delta": 0,
-                "changed_vs_frame0": _changed_pixels(base_frame, image),
-                "edge": _edge_metrics(image, "B"),
-            }
-        )
-    base_blue = frames[0]["blue_pixels"]
-    for frame in frames:
-        frame["blue_delta"] = frame["blue_pixels"] - base_blue
-    user_edge = _edge_metrics(user_image, "B")
-    late_edge = _edge_metrics(user_late_image, "B")
+    monitor = geometry["monitor"]
+    rects = window_rects(geometry["work"], monitor=monitor)
+    bloom = ambient_monitor_rgba(monitor, 3.0, PREVIEW_AMBIENT_SEED)
+    bloom_late = ambient_monitor_rgba(
+        monitor, 3.0 + 0.55 * FLOW_PERIOD_S, PREVIEW_AMBIENT_SEED
+    )
+    alpha = bloom.getchannel("A")
+    alpha_late = bloom_late.getchannel("A")
+    centre_x = bloom.width // 2
+    reach_now = [
+        alpha.getpixel((centre_x, min(bloom.height - 1, distance)))
+        for distance in BLOOM_REACH_SAMPLES
+    ]
+    reach_late = [
+        alpha_late.getpixel((centre_x, min(bloom_late.height - 1, distance)))
+        for distance in BLOOM_REACH_SAMPLES
+    ]
+    edge_now = _edge_metrics(bloom, "A")
+    edge_late = _edge_metrics(bloom_late, "A")
     return {
         "user": {
             "path": user_path,
-            "monitor": geometry["monitor"],
+            "monitor": monitor,
             "work_area": geometry["work"],
-            "frame_mode": FRAME_MODE,
+            "frame_mode": "aurora",
             "taskbar_edge_px": TASKBAR_EDGE_PX,
             "taskbar_state": state,
             "window_count": len(rects),
             "ambient_windows": len(ambient_keys(rects)),
-            "overlaps_taskbar": overlaps_taskbar(rects.values(), geometry["monitor"], geometry["work"]),
-            "taskbar_band_touched": taskbar_band_touched(
-                rects, geometry["monitor"], geometry["work"]
-            ),
+            "overlaps_taskbar": overlaps_taskbar(rects.values(), monitor, geometry["work"]),
+            "taskbar_band_touched": taskbar_band_touched(rects, monitor, geometry["work"]),
             "taskbar_lit": bool(ambient_taskbar_keys(rects)),
             "user_view_blue_pixels": _blue_pixel_count(user_image),
             "user_late_path": user_late_path,
             "user_late_changed": _changed_pixels(user_image, user_late_image),
-            "edge": user_edge,
-            "edge_late": late_edge,
+            "bloom_alpha": reach_now,
+            "bloom_alpha_late": reach_late,
+            "edge": edge_now,
+            "edge_late": edge_late,
             "edge_peak_shift": (
-                abs(user_edge["edge_peak"][0] - late_edge["edge_peak"][0])
-                if user_edge.get("edge_peak") and late_edge.get("edge_peak")
+                abs(edge_now["edge_peak"][0] - edge_late["edge_peak"][0])
+                if edge_now.get("edge_peak") and edge_late.get("edge_peak")
                 else None
             ),
             "ambient_boundary_delta": ambient_boundary_delta(
-                geometry["monitor"], geometry["work"], 3.0, PREVIEW_AMBIENT_SEED
+                monitor, geometry["work"], 3.0, PREVIEW_AMBIENT_SEED
             ),
+            "gold_rgba": list(GOLD_RGBA),
         },
         "ai": {
             "path": ai_path,
             "ai_view_blue_pixels": _blue_pixel_count(ai_image),
         },
-        "ambient": ambient_frames,
-        "flow": frames,
+        "banner": {
+            "path": banner_path,
+            "box": list(banner_box),
+            "size": [720, 110],
+            "font": banner_font_path,
+            "font_error": banner_font_error,
+            "text_bbox": banner_layout["text_bbox"],
+            "text_x": banner_layout["text_x"],
+            "x": banner_layout["x"],
+            "y": banner_layout["y"],
+            "dot": banner_layout["dot"],
+        },
+        "cursor": {
+            "path": cursor_path,
+            "box": list(cursor_box),
+            "size": [CURSOR_SIZE * 2, CURSOR_SIZE * 2],
+        },
     }
 
 
@@ -1553,6 +1508,7 @@ class Indicator:
         *,
         panic_state=None,
         panic_armed=None,
+        panic_toggle=None,
         hotkey=HOTKEY_FALLBACK,
         mode=None,
         sound=None,
@@ -1563,8 +1519,14 @@ class Indicator:
         self._mode = resolve_mode(mode, source)
         self._sound_mode = resolve_sound(sound, source)
         self._idle_s = resolve_idle_s(idle_s, source)
+        self._fps_target = resolve_fps(env=source)
+        self._tick_ms = max(1, int(1000.0 / self._fps_target))
         self._panic_state = panic_state if callable(panic_state) else (lambda: "ai")
         self._panic_armed = panic_armed if callable(panic_armed) else (lambda: True)
+        self._panic_toggle = panic_toggle if callable(panic_toggle) else None
+        self._esc_hook = None
+        self._esc_proc_cb = None
+        self._esc_down = False
         self._hotkey = hotkey if callable(hotkey) else (lambda: str(hotkey or HOTKEY_FALLBACK))
 
         self._lock = threading.Lock()
@@ -1608,14 +1570,23 @@ class Indicator:
         self._taskbar_state = "unknown"
         self._taskbar_lit = False
         self._ambient_keys: list = []
-        self._ambient_tick = 0
-        self._ambient_ready = False
         self._ambient_seed = random.SystemRandom().randrange(1, 1 << 30)
+        self._timer_period = False
+        self._winmm = None
         self._ambient_generation = 0
+        self._ambient_variant = "action"
+        self._ambient_want_panic = False
+        self._ambient_frame = None
+        self._ambient_src = None
+        self._last_ambient_alpha = -1
+        self._last_pill_alpha = -1
+        self._last_pill_variant = None
+        self._frame_ms = deque(maxlen=120)
+        self._blit_stamps = deque(maxlen=120)
+        self._ambient_dropped = 0
         self._ambient_cond = threading.Condition()
         self._ambient_thread_lock = threading.Lock()
         self._ambient_thread: threading.Thread | None = None
-        self._ambient_request = None
         self._ambient_result = None
         self._ambient_stop = False
         self._flow_phase = 0.0
@@ -1671,6 +1642,14 @@ class Indicator:
         try:
             if not self._enabled:
                 return self.snapshot()
+            if IS_WINDOWS and not self._timer_period:
+                try:
+                    winmm = ctypes.WinDLL("winmm")
+                    if winmm.timeBeginPeriod(1) == 0:
+                        self._winmm = winmm
+                        self._timer_period = True
+                except Exception:
+                    self._timer_period = False
             with self._lock:
                 thread = self._thread
                 already = bool(thread is not None and (thread.is_alive() or self._starting))
@@ -1732,6 +1711,19 @@ class Indicator:
     def snapshot(self) -> dict:
         armed = self._armed_now()
         with self._lock:
+            frame_samples = list(self._frame_ms)
+            blit_stamps = list(self._blit_stamps)
+            frame_average = (
+                sum(frame_samples) / len(frame_samples) if frame_samples else 0.0
+            )
+            if frame_samples:
+                ordered = sorted(frame_samples)
+                frame_p95 = ordered[int(len(ordered) * 0.95) - 1]
+            else:
+                frame_p95 = 0.0
+            fps_actual = 0.0
+            if len(blit_stamps) >= 2 and blit_stamps[-1] > blit_stamps[0]:
+                fps_actual = (len(blit_stamps) - 1) / (blit_stamps[-1] - blit_stamps[0])
             return {
                 "enabled": self._enabled,
                 "mode": self._mode,
@@ -1767,7 +1759,12 @@ class Indicator:
                 "flow_phase": self._flow_phase,
                 "ambient_windows": len(self._ambient_keys),
                 "ambient_alpha_max": AMBIENT_ALPHA_MAX,
-                "ambient_fps": AMBIENT_FPS,
+                "ambient_fps": self._fps_target,
+                "ambient_fps_target": self._fps_target,
+                "ambient_fps_actual": round(fps_actual, 1),
+                "frame_ms_avg": round(frame_average, 1),
+                "frame_ms_p95": round(frame_p95, 1),
+                "dropped_frames": int(self._ambient_dropped),
                 "taskbar_lit": self._taskbar_lit,
                 "window_count": len(self._windows) or (1 if self._hwnd else 0),
                 "error": self._error,
@@ -1805,6 +1802,12 @@ class Indicator:
             self._visible_evt.clear()
             self._showing_evt.clear()
             self._stop_ambient_thread()
+            if self._timer_period and self._winmm is not None:
+                try:
+                    self._winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
+                self._timer_period = False
             self._cleanup_wavs()
 
     # -- capture gate (used by server._shot in "hide" mode) ----------------
@@ -1901,6 +1904,9 @@ class Indicator:
     def _run(self) -> None:
         my_thread_id = None
         try:
+            from . import dpi
+
+            dpi.ensure_dpi_aware()
             with self._lock:
                 if self._stop_requested:
                     return
@@ -1991,6 +1997,8 @@ class Indicator:
             finally:
                 self._resume_silent = False
                 self._show_ack.set()
+        elif message == WM_APP_FRAME:
+            self._tick()
         elif message == WM_TIMER:
             if wparam == self._timer_id:
                 self._tick()
@@ -1999,17 +2007,17 @@ class Indicator:
 
     # -- window creation / destruction ------------------------------------
     def _prepare_font(self) -> None:
-        font, path, error = _resolve_font(16)
+        font, path, error = _resolve_font(14)
         self._font = font
         with self._lock:
             self._font_path = path
             self._font_error = error
 
     def _prepare_surface(self, geometry: dict | None = None) -> None:
-        """Resolve the font, lay the windows out in rcWork and pre-render phase
-        frames.  Called at start() and again on a monitor change — but the caller
-        hides every window BEFORE this runs, so pre-rendering can never appear in
-        a capture."""
+        """Resolve the font, lay the three windows out and pre-render the pill.
+        Called at start() and again on a monitor change — but the caller hides
+        every window BEFORE this runs, so pre-rendering can never appear in a
+        capture."""
         self._prepare_font()
         geom = geometry or monitor_geometry_at() or {
             "monitor": (0, 0, 1280, 720),
@@ -2043,12 +2051,12 @@ class Indicator:
             self._ensure_window(key, rect)
             self._ensure_surface(key, rect)
         self._render_frames()
-        # The first ambient frame is rendered HERE, while every window is still
+        # The first bloom frame is rendered HERE, while every window is still
         # hidden, so it costs a start-up millisecond instead of blocking the
         # message loop later; every following frame comes from the render thread.
         self._render_ambient_now()
         self._start_ambient_thread()
-        self._hwnd = self._windows.get("top")
+        self._hwnd = next(iter(self._windows.values()), None)
         self._apply_display_affinity()
 
     def _ensure_window(self, key: str, rect) -> None:
@@ -2141,7 +2149,9 @@ class Indicator:
 
     def _destroy_windows(self) -> None:
         user32 = self._user32
+        self._uninstall_esc_hook()
         self._stop_ambient_thread()
+        self._destroy_ambient_source()
         self._kill_timer()
         self._kill_watch_timer()
         for key in list(self._windows):
@@ -2176,6 +2186,9 @@ class Indicator:
             max(1, int(rect[3]) - int(rect[1])),
             SWP_NOACTIVATE,
         )
+        surface = self._surfaces.get(key)
+        if surface is not None:
+            surface["rect"] = tuple(int(v) for v in rect)
 
     def _ensure_surface(self, key: str, rect) -> None:
         surface = self._surfaces.get(key)
@@ -2240,7 +2253,6 @@ class Indicator:
                 return
             self._ambient_stop = False
             with self._ambient_cond:
-                self._ambient_request = None
                 self._ambient_result = None
             thread = threading.Thread(
                 target=self._ambient_loop, name="computeruse-ambient", daemon=True
@@ -2263,100 +2275,285 @@ class Indicator:
     def _reset_ambient(self) -> None:
         with self._ambient_cond:
             self._ambient_generation += 1
-            self._ambient_request = None
             self._ambient_result = None
-        self._ambient_ready = False
 
-    def _request_ambient_frame(self, monitor, rects, stamp: float, seed: int) -> None:
-        with self._ambient_cond:
-            self._ambient_request = (
-                self._ambient_generation,
-                tuple(monitor),
-                dict(rects),
-                float(stamp),
-                int(seed),
-            )
-            self._ambient_cond.notify()
-
-    def _take_ambient_frames(self):
+    def _take_ambient_frame(self):
         with self._ambient_cond:
             result = self._ambient_result
             self._ambient_result = None
         if result is None:
             return None
-        generation, frames = result
-        return frames if generation == self._ambient_generation else None
+        generation, variant, stamp, data, size, render_ms = result
+        if generation != self._ambient_generation:
+            return None
+        self._ambient_variant = variant
+        return stamp, data, size, render_ms
 
-    def _render_ambient_now(self) -> None:
-        """Render the first ambient frame synchronously (windows are still hidden)."""
-        keys = [key for key in self._ambient_keys if key in self._rects]
+    def _render_ambient_now(self, panic: bool = False) -> None:
+        """Render the first low-res bloom synchronously (windows are hidden)."""
         monitor = self._monitor_rect
-        if not keys or not monitor:
+        if not monitor or not self._ambient_keys:
             return
         try:
-            field = ambient_monitor_rgba(monitor, time.monotonic(), self._ambient_seed)
-            for key in keys:
-                self._frames[key] = {
-                    "action": [ambient_frame_bytes(self._rects[key], field, monitor)]
-                }
-                self._frame_pick.pop(key, None)
-            self._ambient_ready = True
+            stamp = time.monotonic()
+            data, size = ambient_monitor_low(monitor, stamp, self._ambient_seed, panic=panic)
+            self._ambient_frame = (stamp, data, size, 0.0)
+            self._ambient_variant = "panic" if panic else "action"
+            self._last_ambient_alpha = -1
         except Exception as exc:
             self._set_error(exc)
 
     def _ambient_loop(self) -> None:
+        target = 1.0 / max(1, self._fps_target)
         while True:
             with self._ambient_cond:
-                while self._ambient_request is None and not self._ambient_stop:
-                    self._ambient_cond.wait()
                 if self._ambient_stop:
                     return
-                request = self._ambient_request
-                self._ambient_request = None
-            generation, monitor, rects, stamp, seed = request
+            if not self._visible_evt.is_set() or self._suspended:
+                time.sleep(0.02)
+                continue
+            monitor = self._monitor_rect
+            if not monitor:
+                time.sleep(0.02)
+                continue
+            started = time.perf_counter()
+            stamp = time.monotonic()
+            panic = bool(self._ambient_want_panic)
             try:
-                field = ambient_monitor_rgba(monitor, stamp, seed)
-                frames = {
-                    key: {"action": [ambient_frame_bytes(rect, field, monitor)]}
-                    for key, rect in rects.items()
-                }
+                data, size = ambient_monitor_low(
+                    monitor, stamp, self._ambient_seed, panic=panic
+                )
             except Exception as exc:
                 self._set_error(exc)
+                time.sleep(0.05)
                 continue
+            render_ms = (time.perf_counter() - started) * 1000.0
             with self._ambient_cond:
                 if self._ambient_stop:
                     return
-                self._ambient_result = (generation, frames)
+                if self._ambient_result is not None:
+                    self._ambient_dropped += 1
+                self._ambient_result = (
+                    self._ambient_generation,
+                    "panic" if panic else "action",
+                    stamp,
+                    data,
+                    size,
+                    render_ms,
+                )
+            self._post(WM_APP_FRAME)
+            remaining = target - (time.perf_counter() - started)
+            if remaining > 0:
+                time.sleep(remaining)
 
-    def _render_frames(self) -> None:
-        if not self._work_rect or not self._monitor_rect:
+    def _ensure_ambient_source(self, size):
+        """One low-res DIB shared by every bloom window (the StretchBlt source)."""
+        gdi32 = self._gdi32
+        screen_dc = self._screen_dc
+        width = max(1, int(size[0]))
+        height = max(1, int(size[1]))
+        source = self._ambient_src
+        if (
+            source
+            and source["width"] == width
+            and source["height"] == height
+        ):
+            return source
+        self._destroy_ambient_source()
+        if not gdi32 or not screen_dc:
+            return None
+        info = _BITMAPINFO()
+        info.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        info.bmiHeader.biWidth = width
+        info.bmiHeader.biHeight = -height
+        info.bmiHeader.biPlanes = 1
+        info.bmiHeader.biBitCount = 32
+        info.bmiHeader.biCompression = 0
+        bits = ctypes.c_void_p()
+        dib = gdi32.CreateDIBSection(
+            int(screen_dc), ctypes.byref(info), 0, ctypes.byref(bits), None, 0
+        )
+        if not dib or not bits.value:
+            raise OSError("CreateDIBSection(ambient source) failed")
+        mem_dc = gdi32.CreateCompatibleDC(int(screen_dc))
+        if not mem_dc:
+            gdi32.DeleteObject(int(dib))
+            raise OSError("CreateCompatibleDC(ambient source) failed")
+        if not gdi32.SelectObject(int(mem_dc), int(dib)):
+            gdi32.DeleteDC(int(mem_dc))
+            gdi32.DeleteObject(int(dib))
+            raise OSError("SelectObject(ambient source) failed")
+        gdi32.StretchBlt.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.DWORD,
+        ]
+        gdi32.StretchBlt.restype = wintypes.BOOL
+        gdi32.SetStretchBltMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        gdi32.SetStretchBltMode.restype = ctypes.c_int
+        gdi32.SetBrushOrgEx.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        gdi32.SetBrushOrgEx.restype = wintypes.BOOL
+        self._ambient_src = {
+            "width": width,
+            "height": height,
+            "dib": int(dib),
+            "mem_dc": int(mem_dc),
+            "bits": bits,
+        }
+        return self._ambient_src
+
+    def _destroy_ambient_source(self) -> None:
+        source = self._ambient_src
+        self._ambient_src = None
+        gdi32 = self._gdi32
+        if not source or gdi32 is None:
             return
-        monitor = tuple(self._monitor_rect)
-        work = tuple(self._work_rect)
+        try:
+            gdi32.DeleteDC(int(source["mem_dc"]))
+        except Exception:
+            pass
+        try:
+            gdi32.DeleteObject(int(source["dib"]))
+        except Exception:
+            pass
+
+    def _blit_ambient(self, stamp: float, data: bytes, size, alpha: int, measure: bool = True) -> None:
+        """Window thread: memmove the low-res frame, GDI-stretch, UpdateLayeredWindow."""
+        user32 = self._user32
+        gdi32 = self._gdi32
+        monitor = self._monitor_rect
+        if not user32 or not gdi32 or not monitor or not data:
+            return
+        source = self._ensure_ambient_source(size)
+        if source is None:
+            return
+        ctypes.memmove(source["bits"].value, data, len(data))
+        low_w = source["width"]
+        low_h = source["height"]
         mon_w = max(1, int(monitor[2]) - int(monitor[0]))
         mon_h = max(1, int(monitor[3]) - int(monitor[1]))
-        for key in STRIP_KEYS:
-            rect = self._rects[key]
-            width = max(1, int(rect[2]) - int(rect[0]))
-            height = max(1, int(rect[3]) - int(rect[1]))
-            mask = taskbar_mask(rect, monitor, work)
-            action_frames = [
-                _premultiplied_bgra(
-                    render_band(key, width, height, mon_w, mon_h, phase=index / float(FLOW_FRAMES), mask=mask)
-                )
-                for index in range(FLOW_FRAMES)
-            ]
-            panic_frame = _premultiplied_bgra(
-                render_band(key, width, height, mon_w, mon_h, panic=True, mask=mask)
+        started = time.perf_counter()
+        alpha = max(0, min(255, int(alpha)))
+        for key in list(self._ambient_keys):
+            rect = self._rects.get(key)
+            surface = self._surfaces.get(key)
+            hwnd = self._windows.get(key)
+            if not rect or not surface or not hwnd:
+                continue
+            left = int(rect[0]) - int(monitor[0])
+            top = int(rect[1]) - int(monitor[1])
+            right = int(rect[2]) - int(monitor[0])
+            bottom = int(rect[3]) - int(monitor[1])
+            sx = max(0, min(low_w - 1, int(round(left * low_w / float(mon_w)))))
+            sy = max(0, min(low_h - 1, int(round(top * low_h / float(mon_h)))))
+            sw = max(1, int(round((right - left) * low_w / float(mon_w))))
+            sh = max(1, int(round((bottom - top) * low_h / float(mon_h))))
+            sw = min(sw, low_w - sx)
+            sh = min(sh, low_h - sy)
+            mem_dc = ctypes.c_void_p(int(surface["mem_dc"]))
+            gdi32.SetStretchBltMode(mem_dc, COLORONCOLOR)
+            gdi32.SetBrushOrgEx(mem_dc, 0, 0, None)
+            gdi32.StretchBlt(
+                mem_dc,
+                0,
+                0,
+                surface["width"],
+                surface["height"],
+                ctypes.c_void_p(int(source["mem_dc"])),
+                sx,
+                sy,
+                sw,
+                sh,
+                SRCCOPY,
             )
-            self._frames[key] = {"action": action_frames, "panic": [panic_frame]}
-        pl, pt, pr, pb = self._rects["pill"]
-        pill_w = max(1, pr - pl)
-        pill_h = max(1, pb - pt)
-        self._frames["pill"] = {
-            "action": [_pill_bytes(pill_w, pill_h, False, self._hotkey_text(), self._armed_now(), self._font)],
-            "panic": [_pill_bytes(pill_w, pill_h, True, self._hotkey_text(), True, self._font)],
+            self._paint_gold_edge(surface, rect, monitor)
+            blend = _BLENDFUNCTION(AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA)
+            pt_dst = _POINT(int(rect[0]), int(rect[1]))
+            size_dst = _SIZE(surface["width"], surface["height"])
+            pt_src = _POINT(0, 0)
+            ok = user32.UpdateLayeredWindow(
+                int(hwnd),
+                int(self._screen_dc),
+                ctypes.byref(pt_dst),
+                ctypes.byref(size_dst),
+                mem_dc,
+                ctypes.byref(pt_src),
+                0,
+                ctypes.byref(blend),
+                ULW_ALPHA,
+            )
+            if not ok and not self._paint_failed:
+                self._paint_failed = True
+                self._paint_error = f"UpdateLayeredWindow({key}) failed err={ctypes.get_last_error()}"
+                self._set_error(OSError(self._paint_error))
+        total_ms = (time.monotonic() - stamp) * 1000.0
+        with self._lock:
+            if measure:
+                self._frame_ms.append(max(0.0, total_ms))
+                self._blit_stamps.append(time.monotonic())
+        self._last_ambient_alpha = alpha
+
+    def _paint_gold_edge(self, surface, rect, monitor) -> None:
+        """2 px warm-gold line on the physical monitor edges, inside the DIB."""
+        bits = surface["bits"].value
+        width = surface["width"]
+        height = surface["height"]
+        stride = width * 4
+        ml, mt, mr, mb = (int(v) for v in monitor)
+        left, top, right, bottom = (int(v) for v in rect)
+        # BGRA, premultiplied: #E6B450 at alpha 217/255 (~0.85).
+        pixel = bytes((68, 153, 196, 217))
+        if top <= mt + 1:
+            ctypes.memmove(bits, pixel * (width * 2), stride * 2)
+        if bottom >= mb - 1:
+            ctypes.memmove(bits + (height - 2) * stride, pixel * (width * 2), stride * 2)
+        if left <= ml + 1:
+            for y in range(height):
+                ctypes.memmove(bits + y * stride, pixel * 2, 8)
+        if right >= mr - 1:
+            offset = (width - 2) * 4
+            for y in range(height):
+                ctypes.memmove(bits + y * stride + offset, pixel * 2, 8)
+
+    def _place_cursor_glow(self) -> None:
+        """Follow GetCursorPos every frame; never touches the real cursor."""
+        user32 = self._user32
+        if not user32:
+            return
+        try:
+            point = _POINT()
+            if not user32.GetCursorPos(ctypes.byref(point)):
+                return
+            x, y = int(point.x), int(point.y)
+        except Exception:
+            return
+        half = CURSOR_SIZE // 2
+        rect = (x - half, y - half, x - half + CURSOR_SIZE, y - half + CURSOR_SIZE)
+        if self._rects.get(CURSOR_GLOW_KEY) == rect:
+            return
+        self._rects[CURSOR_GLOW_KEY] = rect
+        self._move_window(CURSOR_GLOW_KEY, rect)
+
+    def _render_frames(self) -> None:
+        if not self._rects or BANNER_KEY not in self._rects:
+            return
+        bl, bt, br, bb = self._rects[BANNER_KEY]
+        banner_w = max(1, br - bl)
+        banner_h = max(1, bb - bt)
+        self._frames[BANNER_KEY] = {
+            "action": [_pill_bytes(banner_w, banner_h, False, self._hotkey_text(), self._armed_now(), self._font)],
+            "panic": [_pill_bytes(banner_w, banner_h, True, self._hotkey_text(), True, self._font)],
         }
+        glow = _premultiplied_bgra(_cursor_glow_image())
+        self._frames[CURSOR_GLOW_KEY] = {"action": [glow], "panic": [glow]}
 
     def _update_window(self, key: str, alpha: int, variant: str, phase_index: int) -> None:
         user32 = self._user32
@@ -2396,6 +2593,80 @@ class Indicator:
             self._set_error(OSError(self._paint_error))
 
     # -- showing / hiding --------------------------------------------------
+    def _install_esc_hook(self) -> None:
+        """WH_KEYBOARD_LL on the window thread while visible; Esc never swallowed."""
+        user32 = self._user32
+        if not user32 or self._esc_hook is not None:
+            return
+        try:
+            if self._esc_proc_cb is None:
+                self._esc_proc_cb = HOOKPROC(self._esc_callback)
+            user32.SetWindowsHookExW.argtypes = [
+                ctypes.c_int,
+                HOOKPROC,
+                wintypes.HINSTANCE,
+                wintypes.DWORD,
+            ]
+            user32.SetWindowsHookExW.restype = ctypes.c_void_p
+            user32.CallNextHookEx.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
+            ]
+            user32.CallNextHookEx.restype = ctypes.c_ssize_t
+            hook = user32.SetWindowsHookExW(
+                WH_KEYBOARD_LL, self._esc_proc_cb, self._hinst, 0
+            )
+            if hook:
+                self._esc_hook = hook
+            else:
+                self._set_error(OSError(f"SetWindowsHookExW failed err={ctypes.get_last_error()}"))
+        except Exception as exc:
+            self._set_error(exc)
+
+    def _uninstall_esc_hook(self) -> None:
+        hook = self._esc_hook
+        self._esc_hook = None
+        self._esc_down = False
+        user32 = self._user32
+        if hook and user32:
+            try:
+                user32.UnhookWindowsHookEx(hook)
+            except Exception:
+                pass
+
+    def _esc_callback(self, nCode, wParam, lParam):
+        """Esc -> panic.toggle() while visible; EVERY key is passed through."""
+        try:
+            if nCode == 0:
+                keyboard = ctypes.cast(
+                    ctypes.c_void_p(lParam), ctypes.POINTER(KBDLLHOOKSTRUCT)
+                ).contents
+                vk = int(keyboard.vkCode)
+                if vk == VK_ESCAPE and (
+                    int(keyboard.flags) & LLKHF_UP or int(wParam) == 0x0101
+                ):
+                    self._esc_down = False
+                elif esc_toggle_requested(
+                    int(nCode),
+                    int(wParam),
+                    vk,
+                    self._visible_evt.is_set(),
+                    self._esc_down,
+                ):
+                    # One physical press = one toggle; keydown repeats keep the
+                    # flag set so holding Esc cannot flip control back and forth.
+                    self._esc_down = True
+                    if self._panic_toggle is not None:
+                        self._panic_toggle()
+        except Exception:
+            pass
+        try:
+            return self._user32.CallNextHookEx(None, nCode, wParam, lParam)
+        except Exception:
+            return 0
+
     def _show_windows(self) -> None:
         user32 = self._user32
         if not user32 or not self._windows or self._visible_evt.is_set():
@@ -2427,6 +2698,7 @@ class Indicator:
             else:
                 self._show_since = time.monotonic()
                 self._visible_evt.set()
+                self._install_esc_hook()
                 with self._lock:
                     self._shows += 1
                 if not self._resume_silent:
@@ -2460,6 +2732,7 @@ class Indicator:
                     verified = False
         if verified:
             self._visible_evt.clear()
+            self._uninstall_esc_hook()
             if was_visible:
                 with self._lock:
                     self._hides += 1
@@ -2510,7 +2783,7 @@ class Indicator:
         try:
             user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, wintypes.LPVOID]
             user32.SetTimer.restype = ctypes.c_size_t
-            self._timer_id = int(user32.SetTimer(None, 0, TICK_MS, None))
+            self._timer_id = int(user32.SetTimer(None, 0, self._tick_ms, None))
             if not self._timer_id:
                 self._set_error(OSError("SetTimer failed"))
         except Exception as exc:
@@ -2662,37 +2935,27 @@ class Indicator:
         if self._show_since:
             fade_in = min(1.0, max(0.0, (now - self._show_since) / FADE_IN_S))
         alpha = int(round(255 * breath * fade_in * fade))
-        phase_index = int(round(phase * FLOW_FRAMES)) % FLOW_FRAMES
-        for key in STRIP_KEYS:
-            self._update_window(key, alpha, variant, phase_index)
-        self._update_window("pill", alpha, variant, 0)
-        if variant != "panic":
-            self._ambient_tick += 1
-            if (not self._ambient_ready) or (self._ambient_tick % AMBIENT_EVERY_TICKS == 0):
-                rects = {
-                    key: self._rects[key]
-                    for key in self._ambient_keys
-                    if key in self._rects
-                }
-                monitor = self._monitor_rect
-                if rects and monitor:
-                    # The renderer thread does the 70 ms of PIL work; this call
-                    # only hands it the timestamp and comes straight back.
-                    self._request_ambient_frame(
-                        monitor, rects, time.monotonic(), self._ambient_seed
-                    )
-            fresh = self._take_ambient_frames()
-            if fresh:
-                for key, payload in fresh.items():
-                    self._frames[key] = payload
-                    self._frame_pick.pop(key, None)
-                self._ambient_ready = True
-            ambient_alpha = int(round(255 * fade_in * fade))
-        else:
-            ambient_alpha = 0  # panic: amber frame only, no blue ambient
-        for key in list(self._ambient_keys):
-            if key in self._frames:
-                self._update_window(key, ambient_alpha, "action", 0)
+        if (
+            self._last_pill_variant != variant
+            or abs(alpha - self._last_pill_alpha) >= 2
+        ):
+            self._update_window(BANNER_KEY, alpha, variant, 0)
+            self._last_pill_alpha = alpha
+            self._last_pill_variant = variant
+        self._place_cursor_glow()
+        self._update_window(CURSOR_GLOW_KEY, int(round(255 * fade_in * fade)), "action", 0)
+        ambient_variant = "panic" if variant == "panic" else "action"
+        self._ambient_want_panic = ambient_variant == "panic"
+        fresh = self._take_ambient_frame()
+        if fresh is not None:
+            self._ambient_frame = fresh
+        ambient_alpha = int(round(255 * fade_in * fade))
+        frame = self._ambient_frame
+        if frame is not None and (
+            fresh is not None or ambient_alpha != self._last_ambient_alpha
+        ):
+            stamp, data, size, _render_ms = frame
+            self._blit_ambient(stamp, data, size, ambient_alpha, measure=fresh is not None)
         with self._lock:
             self._display_state = "panic" if variant == "panic" and active else ("active" if active else "hidden")
 
