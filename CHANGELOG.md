@@ -5,6 +5,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning is semver (the 1.4.x train shipped under working labels; the
 registry saw 1.5.0 as the install-script fix release).
 
+## [Unreleased]
+
+### Removed
+
+- **按需技能回退**（用户决定 2026-12-11）：删除 `skills/team-workflow/SKILL.md` 与 `skills/team-goals/SKILL.md`，流程细节重新内联进角色提示词——实际使用中模型经常跳过按需加载，漏掉规则，用户要求收回 `4873849` 的拆分。
+- **生成器不再投影技能**：`gen-v2-config.mjs` 删除 `skills/` 投影与「+ 技能 N 个」摘要；`package.json` 的 `files` 移除 `"skills"`。新增 `reclaimStaleSkills`：重跑生成器会回收旧版本生成的 `<config>/skills/team-*` 目录（只删带我们 marker 的 `SKILL.md`；目录里若有用户文件只删我们的文件；用户自己的技能保留并报告；`--print` 不删任何东西）。
+- **`skill` 权限规则删除**：不再发 `{"team-*":"allow"}`；`NEVER_ALLOWED` 也刻意不列 `skill`——宿主的 `deny` 会隐藏技能（连用户自己的一起藏），未提及的 action 落宿主默认 `ask`。
+
+### Changed
+
+- **流程回到提示词**：交付流程（Code Mode 批量、呈现、仓库卫生、`tm_memory` 三层、黑板写出）与宿主 goal 读写重新内联进 `src/prompts/lead.ts` / `src/prompts/shared.ts`，无 skill 指针。提示词计价实测（本仓 `estimateTokens`）：Team **8,795** · architect 4,563 · implementer 4,870 · reviewer 5,033 · tester 4,937 · researcher 5,458 · computerUser 4,613 · **合计 38,269**（同日带技能版本为 33,293；内联成本 +4,976）。Lead 自设上限随分段 goal 内联从 8,700 调整为 **8,800**（余 5 token）。
+- **分段 goal（Phase 1..N）保留**：lead 可自主拆阶段；进入新阶段用 `tm_goal set` + `replace:true`，只替换自己上一阶段镜像的目标（与 ledger 的 `phase N: <objective>` 逐字一致），绝不动用户的；每阶段记 `phase N`、回复一行 `Phase N`，最后阶段复述总 GOAL + ACCEPTANCE。
+- **测试**：`test-blackboard` 新增分段 goal 断言与「提示词无 `skill team-*` 指针」负断言；`test-v2-adapter` group 8 新增旧安装技能目录回收用例（带 marker 整目录 / 混合目录 / 用户技能保留）。
+
 ## [computer-use 0.0.9] - 2026-12-11
 
 ### Added

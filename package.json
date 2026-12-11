@@ -16,7 +16,6 @@
     "index.js",
     "scripts/lib",
     "scripts/gen-v2-config.mjs",
-    "skills",
     "README.md",
     "README.zh-CN.md",
     "LICENSE",

@@ -14,7 +14,7 @@
 >
 > 如果你的宿主是 OpenCode 2.x，请看本页而不是 `installation.md`：2.x 的插件**可以在 setup
 > 里注册** agent 和命令（`ctx.agent.transform` / `ctx.command.transform`，2.4.5 实测创建后
-> `ctx.agent.get` 能读回），但七个角色、六条 `/team-*` 命令和两个技能仍以**配置文件**的形式由本包生成：
+> `ctx.agent.get` 能读回），但七个角色和六条 `/team-*` 命令仍以**配置文件**的形式由本包生成：
 > 权限矩阵只有写在文件里才是显式、可评审的，而 runtime 注册的 agent 能否活过配置目录合并、
 > 进入真实请求尚未验证；v1 的几处机制在 v2 上根本没有对应物。`installation.md` 讲的是 1.18.x 在 **1.6.x 时代 v1 包**下的
 > 装法：`server` 人格此后已被删除，本包现在只导出 `{id, setup}`，而 1.18.x 宿主根本不读
@@ -41,16 +41,16 @@ installs the package itself):
 
 ```bash
 opencode plugin add "@te-river/opencode-team-mode@latest"
-node <pkg>/scripts/gen-v2-config.mjs   # 7 roles + 6 commands + 2 skills → ~/.config/opencode
+node <pkg>/scripts/gen-v2-config.mjs   # 7 roles + 6 commands → ~/.config/opencode
 opencode service restart               # not `opencode reload` (#57719); then "default_agent": "Team" (Step 3)
 ```
 
-**Update** — re-run the generator only when the CHANGELOG says prompts, permission triples
-or skills changed:
+**Update** — re-run the generator only when the CHANGELOG says prompts or permission
+triples changed:
 
 ```bash
 opencode plugin update "@te-river/opencode-team-mode@latest"
-node <pkg>/scripts/gen-v2-config.mjs   # only when prompts / triples / skills changed
+node <pkg>/scripts/gen-v2-config.mjs   # only when prompts / triples changed
 opencode service restart
 ```
 
@@ -59,7 +59,7 @@ opencode service restart
 ② `opencode plugin check "@te-river/opencode-team-mode@latest"` — what the config resolves
 to (the exact config string, not the bare name); ③ the boot log's `msg="loading plugin" …
 entrypoint=…` line plus our `v2-boot` row (`plugin_version`, `tools_registered: 9`);
-④ `ls ~/.config/opencode/skills` shows `team-workflow` and `team-goals` (one `SKILL.md` each).
+④ re-running the generator reclaims `skills/team-*` directories a previous version created — only entries carrying our marker are deleted, your own skills are kept.
 
 `plugin update` printing `No plugin updates available` or `Transport: timed out` is **not**
 a failure — the verdict is ① and the newest
@@ -99,7 +99,6 @@ about them are said rather than implied:
 |---|---|---|
 | The seven roles | injected by the plugin at boot — the 1.6.x-era v1 package shipped **six**; `computerUser`, the seventh, is a v2-line role | `~/.config/opencode/agents/*.md`, written by the generator below — a plugin cannot add an agent |
 | The six `/team-*` commands | injected by the plugin | `~/.config/opencode/commands/*.md`, same generator |
-| The two skills (`team-workflow`, `team-goals`) | — | `~/.config/opencode/skills/<id>/SKILL.md`, same generator — the host advertises each skill by ID / name / description every step, and the model loads one on demand when the description's trigger matches |
 | Default agent | filled only if the user left it alone | **the installer writes `default_agent: "Team"`** — the 2.1.x plugin ctx has no `agent.default` at all (`typeof === "undefined"`), so a plugin cannot promote anything, and the boot row reports which role the installer named (`agents_default: installer:Team` / `installer:other`); `default_agent` in config is the checkable part. Opt out with `{ "package": "@te-river/opencode-team-mode@latest", "options": { "defaultAgent": false } }` in `plugins` — the object form, not the 1.x tuple (measured 2026-10-06: a tuple is rejected with `path=$.plugins.1 kind=invalid`, the object form is delivered) |
 | Non-blocking commands | `tm_pty` — **removed with v1 support** | **not registered at all** — the v2 plugin context has no pty domain, so the tool could only ever report its own missing seam. Run a slow step as its own `shell` call (one per call, each with its own `timeout`) and tee the output to a log you can read back |
 | File access | `tm_read` / `tm_grep` / `tm_bash` — **removed with v1 support** | the host's own `read` / `grep` / `glob` / `shell` — **governed anyway**: oversized results are offloaded through `tool.execute.after`, and out-of-project paths go through the host's own `external_directory` permission (a dialog, where v1 had a hard refusal) |
@@ -127,7 +126,7 @@ above). Both continue at Step 2 and end at the same Step 4 checks.
 
 ```bash
 opencode plugin add "@te-river/opencode-team-mode@latest"
-node <pkg>/scripts/gen-v2-config.mjs        # 7 roles + 6 commands + 2 skills into ~/.config/opencode
+node <pkg>/scripts/gen-v2-config.mjs        # 7 roles + 6 commands into ~/.config/opencode
 # Step 3: write "default_agent": "Team" — LAST, once the role files exist
 opencode service restart
 ```
@@ -212,10 +211,10 @@ returning cleanly is not evidence the plugin loaded.
    `.jsonc`, since that is where previous installers wrote). Keep every entry that is not
    ours, keep the comments, and leave no comma dangling before `]` — the host tolerates it,
    the next hand edit may not.
-3. Generate the roles, commands and skills (Step 2). A 2.x plugin *can* register agents at
+3. Generate the roles and commands (Step 2). A 2.x plugin *can* register agents at
    runtime, but this package's contract is the generated files (explicit permissions; whether
    runtime registration survives the config-directory merge is unverified), so without these
-   fifteen files (7 roles + 6 commands + 2 skills) Team does not exist however well the plugin loaded.
+   thirteen files (7 roles + 6 commands) Team does not exist however well the plugin loaded.
 4. Set `default_agent: "Team"` **last** (Step 3) — a default naming agents that are not on
    disk makes the host fall back to `build` silently.
 5. Verify, in this order, and report what you actually saw. **Every check here is
@@ -243,7 +242,7 @@ returning cleanly is not evidence the plugin loaded.
    npm or from a local path — the Extensions panel cannot tell them apart (a loader file
    named `team-mode.js` and a directory whose plugin id is `@te-river/opencode-team-mode` print identically).
 
-### Step 2 — Generate the seven roles, the six commands and the two skills
+### Step 2 — Generate the seven roles and the six commands
 
 This is the step 2.x exists for and the v1 installer never needed. Run the generator
 that ships **inside the installed package** — never copy the markdown by hand, or the
@@ -260,11 +259,9 @@ node …/scripts/gen-v2-config.mjs --print
 node …/scripts/gen-v2-config.mjs --dir ~/.config/opencode
 ```
 
-Expected output: `共 15 个文件（角色 7 + 命令 6 + 技能 2 个）` — the generator projects every key of
-the `agents` export, and `computerUser` is the seventh role. It also writes the two skills to
-`<config>/skills/<id>/SKILL.md`: the host advertises each skill by ID / name / description every
-step, and the model loads one on demand when the description's trigger matches. It is idempotent —
-re-running writes nothing and prints `已是最新`. A file it did not generate (no marker) is
+Expected output: `共 13 个文件（角色 7 + 命令 6）` — the generator projects every key of
+the `agents` export, and `computerUser` is the seventh role. It is idempotent — re-running
+writes nothing and prints `已是最新`. A file it did not generate (no marker) is
 **refused**, not overwritten, so your own `agents/Team.md` survives; `--force` overrides that.
 
 On Windows the installed path is
@@ -341,7 +338,7 @@ they disagree on purpose (measured 2026-12-05 on host 2.4.5):
    `implementer`, `reviewer`, `tester`, `researcher`, `computerUser`). The picker itself
    lists `Team` only — every specialist is `mode: subagent`, so it runs in a child session
    rather than appearing as a picker entry. `opencode agents` prints the whole set.
-   `ls ~/.config/opencode/skills` lists `team-workflow` and `team-goals`, each holding a `SKILL.md`.
+   Re-running the generator reclaims `skills/team-*` directories a previous version created — only entries carrying our marker are deleted, your own skills are kept.
 5. Config, read back from disk: exactly **one** plugin entry pointing at our package
    across `opencode.json` + `opencode.jsonc` (two entries load the plugin twice), and
    `default_agent: "Team"`. The newest run's `steps.jsonl` under the workspace's
@@ -610,7 +607,7 @@ Removing the entry is only the first of three things; leaving the other two behi
    there is nothing to remove — delete that `plugins` item by hand, since `plugin remove` takes
    no path target.
 2. Delete the generated files: `~/.config/opencode/agents/{Team,architect,implementer,reviewer,tester,researcher,computerUser}.md`,
-   `~/.config/opencode/commands/team-*.md` and `~/.config/opencode/skills/{team-workflow,team-goals}/SKILL.md`.
+   `~/.config/opencode/commands/team-*.md`.
    Only files carrying our marker were written
    by the generator — anything else you wrote yourself is yours.
 3. Remove `"default_agent": "Team"` if you set it. A default naming an agent that no longer
@@ -653,15 +650,15 @@ On the desktop, **Settings › Extensions › Plugins** can switch a plugin's de
 
 ```bash
 opencode plugin add "@te-river/opencode-team-mode@latest"
-node <pkg>/scripts/gen-v2-config.mjs   # 7 角色 + 6 命令 + 2 技能 → ~/.config/opencode
+node <pkg>/scripts/gen-v2-config.mjs   # 7 角色 + 6 命令 → ~/.config/opencode
 opencode service restart               # 不要用 `opencode reload`（#57719）；再写 "default_agent": "Team"（第 3 步）
 ```
 
-**更新**——只有 CHANGELOG 说提示词、权限三元组或技能有变时，才重跑生成器：
+**更新**——只有 CHANGELOG 说提示词或权限三元组有变时，才重跑生成器：
 
 ```bash
 opencode plugin update "@te-river/opencode-team-mode@latest"
-node <pkg>/scripts/gen-v2-config.mjs   # 仅当提示词 / 三元组 / 技能有变
+node <pkg>/scripts/gen-v2-config.mjs   # 仅当提示词 / 三元组有变
 opencode service restart
 ```
 
@@ -670,7 +667,7 @@ opencode service restart
 ② `opencode plugin check "@te-river/opencode-team-mode@latest"`——配置最终解析到哪一版
 （用配置原串，不是裸包名）；③ 重启后的 boot 日志 `msg="loading plugin" … entrypoint=…` 行，
 以及我们的 `v2-boot` 行（`plugin_version`、`tools_registered: 9`）；
-④ `ls ~/.config/opencode/skills` 里能看到 `team-workflow` 和 `team-goals`（各有一个 `SKILL.md`）。
+④ 重跑生成器会回收旧版本生成的 `skills/team-*` 目录（带我们 marker 的才会删，用户自己的技能保留）。
 
 `plugin update` 打印 `No plugin updates available` / `Transport: timed out` **不算失败**——判据是 ① 加上
 `~/.cache/opencode/npm/@te-river/opencode-team-mode@latest/<时间戳>/` 下最新的目录。长叙述见下面第 1–4 步；
@@ -693,7 +690,6 @@ opencode service restart
 |---|---|---|
 | 七个角色 | 插件启动时注入——1.6.x 时代的 v1 包发的是**六个**，第七个 `computerUser` 是 v2 线才有的角色 | `~/.config/opencode/agents/*.md`，由下面的生成器写出——插件没有"造 agent"的接口 |
 | 六条 `/team-*` 命令 | 插件注入 | 同一个生成器写 `commands/*.md` |
-| 两个技能（`team-workflow`、`team-goals`） | — | `~/.config/opencode/skills/<id>/SKILL.md`，同一个生成器写出——宿主每步按 ID/name/description 广告，模型按需加载（description 里的触发条件命中时） |
 | 默认 agent | 只在用户没动过时补位 | **由安装器写 `default_agent: "Team"`**——2.1.x 插件 ctx 根本没有 `agent.default`（`typeof === "undefined"`），插件提不了默认；启动行会报安装器写的是谁（`agents_default: installer:Team` / `installer:other`），配置里的 `default_agent` 才是可核对的那一条。退出方式：`plugins` 里写 `{ "package": "@te-river/opencode-team-mode@latest", "options": { "defaultAgent": false } }`——必须是对象形状，不是 1.x 的元组（2026-10-06 实测：元组被拒 `path=$.plugins.1 kind=invalid`，对象形状能送达） |
 | 读文件 / 搜代码 / 跑命令 | `tm_read` / `tm_grep` / `tm_bash`——**已随 v1 支持一起移除** | 宿主的 `read` / `grep` / `glob` / `shell`，**治理照旧**：超大结果照样在 `tool.execute.after` 被卸载成预览 + 句柄，跨出项目的路径走宿主自己的 `external_directory` 权限（v1 是硬拒，v2 是弹窗） |
 | 批量调用 | `tm_ptc_run`——**已随 v1 支持一起移除** | 宿主自己的 `execute`（Code Mode） |
@@ -721,7 +717,7 @@ OpenCode 2.x（桌面版或 CLI），以及 PATH 上可用的 Node.js（插件�
 
 ```bash
 opencode plugin add "@te-river/opencode-team-mode@latest"
-node <pkg>/scripts/gen-v2-config.mjs        # 7 角色 + 6 命令 + 2 技能写进 ~/.config/opencode
+node <pkg>/scripts/gen-v2-config.mjs        # 7 角色 + 6 命令写进 ~/.config/opencode
 # 第 3 步：写 "default_agent": "Team"——最后写，在角色文件已存在之后
 opencode service restart
 ```
@@ -792,8 +788,8 @@ Git 支持托管简写（`github:acme/plugin#main`）、HTTPS 与 SSH（私有�
 2. 只写**一条**条目，写进已经装着用户其他配置的那个文件（优先 `.jsonc`，因为以前的安装器
    就写在那里）。别人家的条目一条都不许动，注释保留，`)`/`]` 前不要留悬挂逗号——宿主容忍它，
    下一个手工编辑的人未必容忍。
-3. 生成角色、命令与技能（第 2 步）。2.x 的插件能在 runtime 注册 agent，但本包的契约是生成出来的文件
-   （权限显式可评审；runtime 注册能否活过配置目录合并尚未验证），所以这十五个文件（7 角色 + 6 命令 + 2 技能）不在，
+3. 生成角色与命令（第 2 步）。2.x 的插件能在 runtime 注册 agent，但本包的契约是生成出来的文件
+   （权限显式可评审；runtime 注册能否活过配置目录合并尚未验证），所以这十三个文件（7 角色 + 6 命令）不在，
    Team 就不存在，插件加载得再好也没用。
 4. 最后一步才写 `default_agent: "Team"`（第 3 步）——默认值指向不存在的 agent 会让宿主
    静默退回 `build`。
@@ -817,7 +813,7 @@ Git 支持托管简写（`github:acme/plugin#main`）、HTTPS 与 SSH（私有�
 6. 明确说清你留下的是哪种写法、包来自 npm 还是本地路径 —— 扩展面板分不出来：一个叫
    `team-mode.js` 的 loader 文件，和一个插件 id 恰好是 `@te-river/opencode-team-mode` 的目录条目，显示出来一模一样。
 
-### 第 2 步 — 生成七个角色、六条命令和两个技能
+### 第 2 步 — 生成七个角色和六条命令
 
 这一步就是 2.x 存在、而 v1 安装脚本从不需要的那件事。请运行**已安装包里**自带的那个生成器
 ——不要手抄 markdown，否则生成出去的配置文件和 `dist/agents.js` 真正导出的提示词会悄悄分叉（v1 那条注入路径已经不存在了，没有第二个地方可以对照）：
@@ -831,9 +827,8 @@ node …/scripts/gen-v2-config.mjs --print
 node …/scripts/gen-v2-config.mjs --dir ~/.config/opencode
 ```
 
-期望输出 `共 15 个文件（角色 7 + 命令 6 + 技能 2 个）`——生成器投影的是 `agents` 导出的每一个键，第七个角色就是
-`computerUser`；两个技能写到 `<config>/skills/<id>/SKILL.md`，宿主每步按 ID/name/description 广告，模型按需加载
-（description 里的触发条件命中时）。它是幂等的：再跑一次什么都不写，只报
+期望输出 `共 13 个文件（角色 7 + 命令 6）`——生成器投影的是 `agents` 导出的每一个键，第七个角色就是
+`computerUser`。它是幂等的：再跑一次什么都不写，只报
 `已是最新`。不是它生成的文件（没有标记）会被**拒绝覆盖**，所以你自己手写的
 `agents/Team.md` 安全；要强行覆盖才用 `--force`。
 
@@ -897,7 +892,7 @@ opencode plugin list --builtin                                # 本地装的是�
 4. `ls ~/.config/opencode/agents` 里应有**七个**角色文件（`Team`、`architect`、`implementer`、
    `reviewer`、`tester`、`researcher`、`computerUser`）。选择器本身只列 `Team`——六个专家都是
    `mode: subagent`，它们在子会话里运行，不会成为选择器条目；`opencode agents` 打出来的是全集。
-   `ls ~/.config/opencode/skills` 应列出 `team-workflow` 与 `team-goals` 两个目录，各含一个 `SKILL.md`。
+   重跑生成器会回收旧版本生成的 `skills/team-*` 目录（带我们 marker 的才会删，用户自己的技能保留）。
 5. 配置，从磁盘回读：`opencode.json` + `opencode.jsonc` 两个文件里指向本包的条目加起来
    **恰好一条**（两条 = 插件被装载两次），且 `default_agent: "Team"`。工作区
    `.git/opencode-team/trajectory/runs/` 下最新一个 run 的 `steps.jsonl`（非 git 工作区走
@@ -1109,7 +1104,7 @@ env 文件的**路径**红线不被它关掉——`.env` / shell rc 家族在任
    `opencode plugin list` 应该不再显示它）。若装的是本地目录条目，`plugin remove` 不接受路径，
    请手工删掉 `plugins` 里的那一项。
 2. 删掉生成的文件：`~/.config/opencode/agents/{Team,architect,implementer,reviewer,tester,researcher,computerUser}.md`、
-   `~/.config/opencode/commands/team-*.md` 和 `~/.config/opencode/skills/{team-workflow,team-goals}/SKILL.md`。只有带我们标记的文件是生成器写的，你自己写的
+   `~/.config/opencode/commands/team-*.md`。只有带我们标记的文件是生成器写的，你自己写的
    东西它从不碰。
 3. 如果设过 `"default_agent": "Team"`，一并删掉。默认值指向一个不存在的角色**不算错误**：
    宿主会静默退回 `build`，此后每个新会话都不再是 Team，而现场没有任何解释。

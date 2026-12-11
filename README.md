@@ -36,19 +36,19 @@
 
 ```bash
 opencode plugin add "@te-river/opencode-team-mode@latest"
-node <pkg>/scripts/gen-v2-config.mjs   # 7 roles + 6 commands + 2 skills
+node <pkg>/scripts/gen-v2-config.mjs   # 7 roles + 6 commands
 opencode service restart               # not `opencode reload` (#57719); then "default_agent": "Team" (step 2 below)
 ```
 
-Updating is the same three commands with `plugin update` instead of `plugin add`; re-run the generator **only** when the CHANGELOG says prompts, permission triples or skills changed:
+Updating is the same three commands with `plugin update` instead of `plugin add`; re-run the generator **only** when the CHANGELOG says prompts or permission triples changed:
 
 ```bash
 opencode plugin update "@te-river/opencode-team-mode@latest"
-node <pkg>/scripts/gen-v2-config.mjs   # only when prompts / triples / skills changed
+node <pkg>/scripts/gen-v2-config.mjs   # only when prompts / triples changed
 opencode service restart
 ```
 
-Verify without creating a session (never `opencode run`): `opencode plugin list --builtin` (the installed copy), `opencode plugin check "@te-river/opencode-team-mode@latest"` (what the config resolves to — the exact config string, not the bare name), the boot log's `loading plugin … entrypoint=` line plus our `v2-boot` row (`tools_registered: 9`), and `~/.config/opencode/skills` listing `team-workflow` + `team-goals`. `No plugin updates available` / `Transport: timed out` from `plugin update` is **not** a failure — the verdict is the `--builtin` list plus the cache directory.
+Verify without creating a session (never `opencode run`): `opencode plugin list --builtin` (the installed copy), `opencode plugin check "@te-river/opencode-team-mode@latest"` (what the config resolves to — the exact config string, not the bare name), the boot log's `loading plugin … entrypoint=` line plus our `v2-boot` row (`tools_registered: 9`), and a re-run of the generator reclaiming any older `skills/team-*` it once generated. `No plugin updates available` / `Transport: timed out` from `plugin update` is **not** a failure — the verdict is the `--builtin` list plus the cache directory.
 
 > **The lazy path:** paste this to any coding agent and let it do the work:
 >
@@ -56,7 +56,7 @@ Verify without creating a session (never `opencode run`): `opencode plugin list 
 > Install the OpenCode plugin @te-river/opencode-team-mode. This package supports **OpenCode 2.x
 > only** — the 1.18.x personality was removed in the 1.7.0 line. Follow
 > https://raw.githubusercontent.com/Te-River/Opencode-TeamMode/main/docs/installation-v2.md
-> (a 2.x plugin *can* register agents at runtime, but this package still ships the seven roles, six `/team-*` commands and two skills (`team-workflow`, `team-goals`) as generated files — the permission matrix is explicit there, and runtime registration surviving the config merge is unverified — so the generator step in that guide is not optional.) Then run its verification checks — they must be
+> (a 2.x plugin *can* register agents at runtime, but this package still ships the seven roles and six `/team-*` commands as generated files — the permission matrix is explicit there, and runtime registration surviving the config merge is unverified — so the generator step in that guide is not optional.) Then run its verification checks — they must be
 > session-free: do NOT run `opencode run` or start a new session (that leaves empty sessions in the user's
 > list); verify by reading the boot log/trajectory after a service restart instead.
 > If a URL is unreachable — common on mainland-China networks — retry with the mirror prefix
@@ -73,8 +73,8 @@ Verify without creating a session (never `opencode run`): `opencode plugin list 
 > The config entry is @te-river/opencode-team-mode@latest, so the host checks for and hot-reloads a newer
 > version at startup and every 24 h (a version that fails to load leaves the old one running and installed);
 > opencode plugin update "@te-river/opencode-team-mode@latest" also upgrades it by hand.
-> The prompts, permission triples and skills live in the generated files, so after any release that changed them
-> you MUST re-run node <pkg>/scripts/gen-v2-config.mjs to regenerate the seven roles, six /team-* commands and the two skills.
+> The prompts and permission triples live in the generated files, so after any release that changed them
+> you MUST re-run node <pkg>/scripts/gen-v2-config.mjs to regenerate the seven roles and six /team-* commands.
 > The installer (scripts/install.ps1 / install.sh) still does the whole job and is the only path that carries
 > migrations: it replaces (never appends) the plugin entry, rewrites + reads back default_agent, and regenerates
 > the role files.
@@ -117,7 +117,7 @@ Under the table sits the workflow discipline: deterministic routing, a ≤30-lin
 **1 · Install.** Paste the [TL;DR](#tldr--skip-the-docs) block, run an installer, or follow [docs/installation-v2.md](./docs/installation-v2.md) by hand. Two things decide whether it works:
 
 - The key is **`plugins` (plural)**, and a 2.x entry is a string or `{ "package": …, "options": { … } }`. Entries across config files are **applied lowest→highest rather than replacing one another**, so keep exactly one Team entry — writing ours into both `opencode.json` and `opencode.jsonc` loads the plugin twice.
-- A 2.x plugin **can** register agents at runtime (`ctx.agent.transform`; `editor.update` is an upsert, and 2.4.5 measured create → `ctx.agent.get` read-back), but this package still ships the seven roles, six `/team-*` commands and two skills (`team-workflow`, `team-goals`) as generated files: their permission matrix is explicit and reviewable there, and whether a runtime-registered agent survives the config-directory merge into the real request is unverified. `node <pkg>/scripts/gen-v2-config.mjs` writes them into the config directory (`agents/`, `commands/`, `skills/<id>/SKILL.md`). The installer does this; doing it by hand means doing this.
+- A 2.x plugin **can** register agents at runtime (`ctx.agent.transform`; `editor.update` is an upsert, and 2.4.5 measured create → `ctx.agent.get` read-back), but this package still ships the seven roles and six `/team-*` commands as generated files: their permission matrix is explicit and reviewable there, and whether a runtime-registered agent survives the config-directory merge into the real request is unverified. `node <pkg>/scripts/gen-v2-config.mjs` writes them into the config directory (`agents/`, `commands/`). The installer does this; doing it by hand means doing this.
 
 Then restart with `opencode service restart` (or quit Desktop from the tray, not just the window). A restart is safe mid-session: the conversation survives, only an in-flight tool call is aborted.
 
@@ -125,11 +125,11 @@ Then restart with `opencode service restart` (or quit Desktop from the tray, not
 
 **3 · Ask.** `/team-run <task>`, or `@team <task>`. If the run needs ≥2 dispatches you get a ≤30-line plan first and it waits for your approval.
 
-**Updates.** The code follows `@latest` — the host checks at startup and every 24 h, installs a newer version and hot-reloads it (a version that fails to load leaves the old one running). Prompts, permission triples and the two skills are generated files, so a release that changed them needs the generator again:
+**Updates.** The code follows `@latest` — the host checks at startup and every 24 h, installs a newer version and hot-reloads it (a version that fails to load leaves the old one running). Prompts and permission triples are generated files, so a release that changed them needs the generator again:
 
 ```bash
 opencode plugin update "@te-river/opencode-team-mode@latest"
-node <pkg>/scripts/gen-v2-config.mjs   # only when CHANGELOG says prompts / triples / skills changed
+node <pkg>/scripts/gen-v2-config.mjs   # only when CHANGELOG says prompts / triples changed
 opencode service restart
 ```
 
@@ -141,10 +141,10 @@ opencode service restart
 All of it is outside this repo; the installer prints what it changed and reads the value back:
 
 - **Config entry** → `~/.config/opencode/opencode.jsonc` (created if missing; our entry is reclaimed from `opencode.json` — the two files merge, so exactly one Team entry is kept) — until you delete the line.
-- **Seven roles + six commands + two skills** → `~/.config/opencode/agents/*.md`, `~/.config/opencode/commands/*.md` and `~/.config/opencode/skills/<id>/SKILL.md`, generated from the installed package (a 2.x plugin could register them at runtime, but the files are the contract — explicit permissions, and runtime registration's survival through the config merge is unverified — so this step is not optional).
+- **Seven roles + six commands** → `~/.config/opencode/agents/*.md` and `~/.config/opencode/commands/*.md`, generated from the installed package (a 2.x plugin could register them at runtime, but the files are the contract — explicit permissions, and runtime registration's survival through the config merge is unverified — so this step is not optional).
 - **Default agent** → `default_agent: "Team"` written last, after the role files exist, and read back from disk.
 - **Not touched:** the host's npm cache and `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS` — 2.x runs background sub-agents natively (host **2.3.0** made background the default, and the installer's 2.x path never sets the flag), so no env flag is needed on the tested **2.4.x** host line.
-- **Undo:** delete the `plugins` line (optionally the generated `agents/` / `commands/` / `skills/` files) and restart.
+- **Undo:** delete the `plugins` line (optionally the generated `agents/` / `commands/` files) and restart.
 
 </details>
 
@@ -394,7 +394,7 @@ No DLLs harmed. Nothing was ever written to your working tree.
 [Apache License 2.0](./LICENSE)
 
 - [npm](https://www.npmjs.com/package/@te-river/opencode-team-mode) — `@te-river/opencode-team-mode`
-- [Install guide (**OpenCode 2.x**)](./docs/installation-v2.md) — the supported path; the seven roles, six commands and two skills are generated into the config directory (the plugin can register agents at runtime, but the files are the contract: explicit permissions, and runtime registration surviving the config merge is unverified); the page opens with a copy-paste install / update / verify TL;DR
+- [Install guide (**OpenCode 2.x**)](./docs/installation-v2.md) — the supported path; the seven roles and six commands are generated into the config directory (the plugin can register agents at runtime, but the files are the contract: explicit permissions, and runtime registration surviving the config merge is unverified); the page opens with a copy-paste install / update / verify TL;DR
 - [Install guide (1.18.x)](./docs/installation.md) — **historical only**: that personality was removed in the 1.7.0 line
 - [OpenCode](https://opencode.ai) · [docs](https://opencode.ai/docs) · [plugin API](https://opencode.ai/docs/plugins)
 - Module map, per-layer seams and every measured host fact: [AGENTS.md](./AGENTS.md); dated evidence behind each v2 claim: [docs/v2-port-notes.md](./docs/v2-port-notes.md)
