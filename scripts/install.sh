@@ -62,7 +62,7 @@ esac
 # binary is exactly what that constant exists to prevent. Publishing a new asset and
 # filling this in belong in the SAME commit; a stale hash fails closed.
 CU_VERSION="0.0.8"
-CU_WHEEL_SHA256="5DDA2E80583272EF8DDC40B468DE939276C09456541902C4D25C6D31141CD751"
+CU_WHEEL_SHA256="5dda2e80583272ef8ddc40b468de939276c09456541902c4d25c6d31141cd751"
 CU_RELEASE_URL="https://github.com/Te-River/Opencode-TeamMode/releases/download/computeruse-v${CU_VERSION}/computeruse_mcp-${CU_VERSION}-py3-none-any.whl"
 
 echo ""
@@ -889,37 +889,94 @@ install_v2() {
     exit 1
   fi
 
-  # ── 2. the six roles and six commands, from the INSTALLED package ────────
+  # ── 2. the seven roles and six commands, from the NEWEST package tree ────
   # Candidates only, no recursive search. The npm cache layout is the one the host
   # installed into in the live probe above (a timestamped wrapper whose EXECUTED code
   # is the nested node_modules copy), the v1 cache layouts stay as a fallback for a
-  # machine that ran the 1.18.x installer, and the vendor copy is first because
-  # TEAMMODE_LOCAL_DIR already put it there.
-  local gen="" candidate
-  for candidate in \
-    "${pkg_dir}" \
-    "${cfg_dir}/node_modules/${PKG_NAME}" \
-    "${HOME}/.cache/opencode/npm/${PKG_NAME}@latest"/*/node_modules/${PKG_NAME} \
-    "${HOME}/.cache/opencode/packages/${PKG_NAME}@latest/node_modules/${PKG_NAME}" \
-    "${HOME}/.cache/opencode/packages/@te_river+opencode-team-mode@latest/node_modules/${PKG_NAME}"
+  # machine that ran the 1.18.x installer, and the repo working tree comes first so an
+  # installer run from a clone uses that clone, not a stale cache copy.
+  #
+  # Take the HIGHEST version among ALL valid candidates, never the first match: a cache
+  # can hold 1.10.0 / 1.11.0 / 1.11.1 side by side, and first-match let an old generator
+  # rewrite the role files (1.10.0's `skill: "*": deny` hid every skill). Ties keep
+  # candidate order (repo/vendor first). The choice is done in node because `sort -V`
+  # is absent on macOS.
+  local gen="" candidate repo_root="" selection="" selected_version=""
+  if [ -n "$self_dir" ]; then
+    repo_root="$(cd "${self_dir}/.." 2>/dev/null && pwd || true)"
+  fi
+  local candidates
+  candidates=("${cfg_dir}/node_modules/${PKG_NAME}")
+  if [ -n "$pkg_dir" ]; then
+    candidates=("$pkg_dir" "${candidates[@]}")
+  fi
+  if [ -n "$repo_root" ]; then
+    candidates=("$repo_root" "${candidates[@]}")
+  fi
+  local cache wrapper ts
+  for cache in \
+    "${HOME}/.cache/opencode/npm" \
+    "${HOME}/.cache/opencode/packages" \
+    "${LOCALAPPDATA:-}/opencode/cache/packages"
   do
-    if [ -f "${candidate}/scripts/gen-v2-config.mjs" ] && [ -f "${candidate}/dist/agents.js" ]; then
-      pkg_dir="$candidate"; gen="${candidate}/scripts/gen-v2-config.mjs"; break
-    fi
+    [ -n "$cache" ] || continue
+    for wrapper in "${cache}/${PKG_NAME}@latest" "${cache}/@te_river+opencode-team-mode@latest"; do
+      [ -d "$wrapper" ] || continue
+      for ts in "$wrapper"/*/; do
+        candidates+=("${ts%/}/node_modules/${PKG_NAME}")
+      done
+      candidates+=("${wrapper}/node_modules/${PKG_NAME}")
+    done
   done
+
+  if command -v node >/dev/null 2>&1; then
+    selection="$(node - "${candidates[@]}" <<'NODE'
+const fs = require('fs');
+const path = require('path');
+function key(value) {
+  const match = /^\s*(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(String(value || ''));
+  return match ? [+match[1], +match[2], +match[3], match[4] ? 0 : 1] : [0, 0, 0, 0];
+}
+function compare(a, b) {
+  for (let i = 0; i < 4; i++) {
+    if (a[i] < b[i]) return -1;
+    if (a[i] > b[i]) return 1;
+  }
+  return 0;
+}
+let best = null;
+for (const dir of process.argv.slice(2)) {
+  if (!dir) continue;
+  const need = ['index.js', 'dist/index.js', path.join('scripts', 'gen-v2-config.mjs'), path.join('dist', 'agents.js')];
+  if (!need.every((entry) => fs.existsSync(path.join(dir, entry)))) continue;
+  let version = '0.0.0';
+  try {
+    version = String(JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version || version);
+  } catch (error) {
+    version = '0.0.0';
+  }
+  const sortKey = key(version);
+  if (!best || compare(sortKey, best.sortKey) > 0) best = { dir, version, sortKey };
+}
+if (best) process.stdout.write(`${best.version}\t${best.dir}`);
+NODE
+)" || selection=""
+  else
+    echo "!  node is required to choose the newest package tree."
+    exit 1
+  fi
+  if [ -n "$selection" ]; then
+    selected_version="${selection%%$'\t'*}"
+    pkg_dir="${selection#*$'\t'}"
+    gen="${pkg_dir}/scripts/gen-v2-config.mjs"
+    echo "Using package ${selected_version} at ${pkg_dir}"
+  fi
 
   if [ -z "$gen" ]; then
     echo "!  Could not find a package tree, so the roles/commands cannot be generated."
-    echo "   Looked for scripts/gen-v2-config.mjs + dist/agents.js under:"
-    for candidate in \
-      "${cfg_dir}/vendor/team-mode" \
-      "${cfg_dir}/node_modules/${PKG_NAME}" \
-      "${HOME}/.cache/opencode/npm/${PKG_NAME}@latest/*/node_modules/${PKG_NAME}" \
-      "${HOME}/.cache/opencode/packages/${PKG_NAME}@latest/node_modules/${PKG_NAME}" \
-      "${HOME}/.cache/opencode/packages/@te_river+opencode-team-mode@latest/node_modules/${PKG_NAME}"
-    do
+    echo "   Looked for index.js + dist/index.js + scripts/gen-v2-config.mjs + dist/agents.js under:"
+    for candidate in "${candidates[@]}"; do
       echo "     - ${candidate}"
-
     done
     echo "   Next step: install the package where the host reads it, then re-run this script:"
     echo "     opencode plugin add ${PKG}"

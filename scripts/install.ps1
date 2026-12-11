@@ -61,7 +61,7 @@ $PKG_NAME = "@te-river/opencode-team-mode"
 # a new asset and overwriting this value belong in the SAME commit — a stale hash fails
 # closed, which is the correct failure.
 $CU_VERSION = "0.0.8"
-$CU_WHEEL_SHA256 = "5DDA2E80583272EF8DDC40B468DE939276C09456541902C4D25C6D31141CD751"
+$CU_WHEEL_SHA256 = "5dda2e80583272ef8ddc40b468de939276c09456541902c4d25c6d31141cd751"
 $CU_RELEASE_URL = "https://github.com/Te-River/Opencode-TeamMode/releases/download/computeruse-v$($CU_VERSION)/computeruse_mcp-$($CU_VERSION)-py3-none-any.whl"
 
 # ── the release layout that made the upgrade ONE restart instead of two ────────────────
@@ -575,6 +575,23 @@ function Install-V2 {
         try { & node @NodeArgs | Out-Host } finally { $ErrorActionPreference = $prev }
     }
 
+    # SemVer comparison for the package-tree choice: numeric triple first, release
+    # outranks a pre-release of the same triple. Unparseable versions sort lowest.
+    function script:ConvertTo-SemVerKey([string]$Version) {
+        $m = [regex]::Match([string]$Version, '^\s*(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?')
+        if (-not $m.Success) { return @(0, 0, 0, 0) }
+        $release = 1
+        if ($m.Groups[4].Success) { $release = 0 }
+        return @([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value, $release)
+    }
+    function script:Compare-SemVerKey($a, $b) {
+        for ($i = 0; $i -lt 4; $i++) {
+            if ($a[$i] -lt $b[$i]) { return -1 }
+            if ($a[$i] -gt $b[$i]) { return 1 }
+        }
+        return 0
+    }
+
         # "plugins" (plural) with the legacy .json passed as the file to scrub — the same
         # helper install.sh calls, so the two front-ends cannot disagree about what an
         # installed plugin looks like. The helper refuses to report success unless the
@@ -588,18 +605,25 @@ function Install-V2 {
             exit 1
         }
 
-        # ── 2. the six roles and six commands, from the INSTALLED package ────
+        # ── 2. the seven roles and six commands, from the NEWEST package tree ──
         # Candidates only, no recursive search. The npm cache layout is the one the host
         # installs into at startup (a timestamped wrapper whose EXECUTED code is the
         # nested node_modules\@te-river\ copy), the v1 `packages` layouts stay for a
-        # machine that ran the 1.18.x installer, and the vendor copy is first because
-        # TEAMMODE_LOCAL_DIR just put it there.
+        # machine that ran the 1.18.x installer, and the repo working tree comes first
+        # so an installer run from a clone uses that clone, not a stale cache copy.
+        #
+        # Take the HIGHEST version among ALL valid candidates, never the first match:
+        # a cache can hold 1.10.0 / 1.11.0 / 1.11.1 side by side, and first-match let
+        # an old generator rewrite the role files (1.10.0's `skill: "*": deny` hid
+        # every skill). Ties keep candidate order (repo/vendor first).
         $cacheRoots = @(
             (Join-Path $env:USERPROFILE ".cache\opencode\packages"),
             (Join-Path $env:USERPROFILE ".cache\opencode\npm"),
             (Join-Path $env:LOCALAPPDATA "opencode\cache\packages")
         )
+        $repoRoot = Split-Path -Parent $PSScriptRoot
         $candidates = @()
+        $candidates += $repoRoot
         if ($vendorPkg) { $candidates += $vendorPkg }
         $candidates += (Join-Path $cfgDir "node_modules\$PKG_NAME")
         foreach ($root in $cacheRoots) {
@@ -611,14 +635,35 @@ function Install-V2 {
         }
         $pkgDir = $null
         $gen = $null
+        $bestKey = $null
         foreach ($c in $candidates) {
-            if ($c -and (Test-Path (Join-Path $c "scripts\gen-v2-config.mjs")) -and (Test-Path (Join-Path $c "dist\agents.js"))) {
-                $pkgDir = $c; $gen = Join-Path $c "scripts\gen-v2-config.mjs"; break
+            if (-not $c) { continue }
+            if (-not (Test-Path (Join-Path $c "index.js"))) { continue }
+            if (-not (Test-Path (Join-Path $c "dist\index.js"))) { continue }
+            if (-not (Test-Path (Join-Path $c "scripts\gen-v2-config.mjs"))) { continue }
+            if (-not (Test-Path (Join-Path $c "dist\agents.js"))) { continue }
+            $version = "0.0.0"
+            $pkgJson = Join-Path $c "package.json"
+            if (Test-Path $pkgJson) {
+                try {
+                    $read = (Get-Content -LiteralPath $pkgJson -Raw | ConvertFrom-Json).version
+                    if ($read) { $version = [string]$read }
+                } catch { $version = "0.0.0" }
             }
+            $key = script:ConvertTo-SemVerKey $version
+            if (-not $pkgDir -or (script:Compare-SemVerKey $key $bestKey) -gt 0) {
+                $pkgDir = $c
+                $bestKey = $key
+                $bestVersion = $version
+            }
+        }
+        if ($pkgDir) {
+            $gen = Join-Path $pkgDir "scripts\gen-v2-config.mjs"
+            Write-Host "Using package $bestVersion at $pkgDir" -ForegroundColor Green
         }
         if (-not $gen) {
             Write-Host "!  Could not find a package tree, so the roles/commands cannot be generated." -ForegroundColor Yellow
-            Write-Host "   Looked for scripts\gen-v2-config.mjs + dist\agents.js under:" -ForegroundColor Yellow
+            Write-Host "   Looked for index.js + dist\index.js + scripts\gen-v2-config.mjs + dist\agents.js under:" -ForegroundColor Yellow
             foreach ($c in $candidates) { Write-Host "     - $c" -ForegroundColor Yellow }
             Write-Host "   The entry is written, so a host STARTUP will install the package; then re-run" -ForegroundColor Yellow
             Write-Host "   this script (or: cd $cfgDir ; npm install $PKG --no-fund --no-audit)." -ForegroundColor Yellow
