@@ -5,6 +5,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning is semver (the 1.4.x train shipped under working labels; the
 registry saw 1.5.0 as the install-script fix release).
 
+## [1.11.1] - 2026-12-11
+
+### Added
+
+- **两个按需技能（宿主 2.5.x）**：`skills/team-workflow/SKILL.md`（交付流程：Code Mode 批量、呈现、仓库卫生、`tm_memory` 三层、黑板写出）与 `skills/team-goals/SKILL.md`（宿主 goal 读写 + 分段 goal Phase 1..N）。frontmatter 只有 `name` + `description`，description 形如 `<内容>. Load it when: <触发…>.`（194 / 199 字符，**≤200 是硬约束**——宿主每步只广告 ID/name/description，无 description 不广告）；prompt 只留一句按需加载指针（`src/prompts/shared.ts:78`、`src/prompts/lead.ts:15`），第一次写黑板 / memory add、设置或替换 goal 之前才加载，never for its own sake。
+- **分段 goal**：lead 可自主拆 Phase 1..N；进入新阶段用 `tm_goal set` + `replace:true`，只替换自己上一阶段镜像的目标（与 ledger 逐字一致），绝不动用户的；每阶段 ledger 记 `phase N`，回复一行"进入 Phase N"，最后阶段复述总 GOAL。
+- **生成器投影技能**：`gen-v2-config.mjs` 现在写 7 角色 + 6 命令 + 2 技能到 `<config>/skills/<id>/SKILL.md`（marker、幂等、拒覆盖非本工具文件）；`package.json` `files` 含 `skills`。
+- **`skill` 权限只放 `team-*`**：action `skill`、resource = 技能 ID、最后匹配胜；只发 `{"team-*":"allow"}` 一条，**不发** `*` 规则（用户自己的技能不产生我们的规则，落宿主默认 ask；`*` deny 会让技能隐藏，绝不能拿它打底）。`mergeTriples` 仍按 action 合并（回收旧版 `skill:*:deny` 的必需路径）；代价：用户手加到 **Team 角色文件**上的 `skill` 规则会在重生成时被回收（回落宿主默认 ask；用户自己的 agent 不受影响）。
+
+### Changed
+
+- **提示词瘦身**（本仓 `estimateTokens` 口径）：Team **8,193**（距 8,700 自设上限只剩 7 token）· architect 3,834 · implementer 4,141 · reviewer 4,304 · tester 4,208 · researcher 4,729 · computerUser 3,884 · **合计 33,293**（前值 37,967，2026-12-05）。
+
 ## [1.11.0] - 2026-12-05
 
 ### Added
