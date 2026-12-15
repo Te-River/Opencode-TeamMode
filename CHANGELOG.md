@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning is semver (the 1.4.x train shipped under working labels; the
 registry saw 1.5.0 as the install-script fix release).
 
+## [Unreleased]
+
+### Changed
+
+- **`brainstorm` 可派一层嵌套子代理**（用户批准 2026-12-15）：`src/agents.ts` 的 `brainstorm` 权限改为 `whitelist("task")`（v2 投影 `subagent: allow`），其余六位专家保持 `subagent: deny`；`src/host/v2-guard.ts` 的 `applyV2BackgroundForce` 改为按调用者分流——领队继续强制 `background: true`，非领队（brainstorm）强制 `background: false`（同步；子会话的后台唤醒没有接收方），角色取名同 `applyV2NonLeadBackgroundDeny`（`event.agent` → `scope.agentOf(sessionID)`，取不到名则不动参数并计入 `noAgentSkipped`）；**深度结构性封口**：宿主的 `subagent` 权限 resource 是目标 agent id，`resource:"*"` 也会匹配 `team`/`brainstorm`，所以在同一钩子里拒绝（抛错，置于 fail-open try 之外）非领队 ours 调用中目标归一化为 `team` 或 `brainstorm` 的派发（计入 `refusedNested`；领队派发永不做目标检查；六专家与 `explore`/`general` 等外部目标照常放行）；钩子主体包 try/catch fail-open（计 `threw`，输入不动）；新增计数 `subagent_forced_foreground` / `subagent_refused_nested` / `subagent_no_agent_skipped` / `subagent_threw` 随双观测行上报，启动行 `subagent_background` 改为 `lead:true,specialist:false`；`src/prompts/specialists.ts` 的 `BRAINSTORM_PROMPT` 新增一条 Rules 说明（可派 ONE 个嵌套专家、同步返回、其子代理不能再派、守卫拒绝 `team`/`brainstorm` 目标）；`src/tm/stats.ts` 渲染 `子代理强制同步 N 次` / `子代理拒绝嵌套 N 次` / `子代理无名跳过 N 次` / `子代理门禁抛错 N 次`；`test-blackboard` / `test-v2-adapter` / `test-hosthooks` 更新并新增 pin（brainstorm `task` allow + 六专家 deny、领队 → true / brainstorm → false、brainstorm→team/brainstorm 抛错拒绝、brainstorm→architect 放行、lead→brainstorm 放行、fail-open 计 `threw`、投影文件 `brainstorm.md` 的 `subagent: allow`、stats 渲染新计数）；同步 AGENTS.md §3 计价（brainstorm **4,227 → 4,287**，合计 **40,706 → 40,766**，其余不变）与 README / 安装文档 / T3 措辞。无版本号变更。
+
 ## [1.11.3] - 2026-12-15
 
 ### Added

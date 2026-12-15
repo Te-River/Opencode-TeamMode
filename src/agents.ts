@@ -93,9 +93,13 @@ const NEVER_ALLOWED = [
 ] as const
 
 /** Built-ins granted per agent; every one NOT granted is denied.  task and
- *  question are LEAD-ONLY grants (see the whitelist calls
- *  below): only the lead dispatches — specialists spawning sub-agents is
- *  the nesting the T3 task-reclaim closed (architect and reviewer lost
+ *  question are LEAD grants (see the whitelist calls below), with ONE
+ *  exception (user-approved 2026-12-15): brainstorm carries `task` too and may
+ *  dispatch a single nested specialist level.  Depth is sealed structurally: the
+ *  guard refuses `team`/`brainstorm` subagent targets from non-lead callers
+ *  (`applyV2BackgroundForce`), the six specialists carry `task: deny`, and the
+ *  guard forces brainstorm's subagent calls synchronous.  Every other
+ *  specialist keeps the T3 task-reclaim deny (architect and reviewer lost
  *  "task"; the matrix deny is zero-bypass, live-verified T0.4③).  The
  *  lead's prompt MANDATES a ledger ("your state memory is the todo
  *  list") and batched blocking questions — denying those tools to the lead
@@ -226,8 +230,11 @@ function applyNetworkPermission(permission: AgentPermission, isWebRole: boolean,
  * (see src/commands.ts), so the LEAD runs the command and dispatches the named
  * specialist.  The lead stays `primary` because it only ever runs the main session.
  * T3 ("only the lead dispatches") does NOT ride on `mode` — it is the
- * `subagent: deny` permission triple in `whitelist()`, which every specialist keeps,
- * so narrowing the mode neither grants nor removes a dispatch right. */
+ * `subagent: deny` permission triple in `whitelist()`, which every specialist keeps
+ * EXCEPT brainstorm (one nested dispatch level, user-approved 2026-12-15; the
+ * guard refuses `team`/`brainstorm` targets and the six specialists keep deny,
+ * so Team-owned depth is capped at one level), so narrowing the mode neither
+ * grants nor removes a dispatch right. */
 
 const teamLead: AgentConfig = {
   mode: "primary",
@@ -259,8 +266,8 @@ const architect: AgentConfig = {
     "module breakdown before implementation.",
   prompt: ARCHITECT_PROMPT,
   color: "#38BDF8", // sky blue
-  // Whitelist: TM_TOOLS only (T3 task-reclaim: "task" DROPPED — no
-  // sub-agents for sub-agents, the lead is the only dispatcher);
+  // Whitelist: TM_TOOLS only (T3 task-reclaim: "task" DROPPED — only the
+  // lead and brainstorm, one nested level, dispatch);
   // tm_webfetch DENIED (not a network role).  Fully read-only by design
   // (T2.1): output lives in the reply; if a board artifact is ever
   // dispatched, the BLACKBOARD WRITE FAILED fallback hands the content to
@@ -296,7 +303,7 @@ const reviewer: AgentConfig = {
   prompt: REVIEWER_PROMPT,
   color: "#FB923C", // orange
   // Whitelist: TM_TOOLS + bash; tm_webfetch DENIED (not a network role).
-  // T3 task-reclaim: "task" DROPPED (only the lead dispatches).  No
+  // T3 task-reclaim: "task" DROPPED (only the lead and brainstorm dispatch).  No
   // edit/write (T2.1): findings travel in the reply skeleton; a dispatched
   // board artifact rides the BLACKBOARD WRITE FAILED
   // inline fallback (see Blackboard rules).  bash backs the evidence
@@ -361,7 +368,7 @@ const computerUser: AgentConfig = {
   // Whitelist: TM_TOOLS only.  No bash / no edit / no write — this role's whole
   // job is the screen, and a file-shaped side effect on the user's desktop is
   // exactly what its brief forbids.  No `task`: T3 still holds (only the lead
-  // dispatches).  The MCP tools themselves reach it through the host's Code Mode
+  // and brainstorm dispatch).  The MCP tools themselves reach it through the host's Code Mode
   // catalog, not through this matrix; `computerUseAllowed` is what grants them.
   permission: whitelist(),
 }
@@ -375,9 +382,14 @@ const brainstorm: AgentConfig = {
     "the direction is open or the options need exploring.",
   prompt: BRAINSTORM_PROMPT,
   color: "#34D399", // emerald
-  // Whitelist: TM_TOOLS only.  Read-only like the architect — no edit/write,
-  // no bash, no task (T3: only the lead dispatches), no network grant.
-  permission: whitelist(),
+  // Whitelist: TM_TOOLS + `task` — the ONE specialist allowed to dispatch a
+  // nested subagent (T3 exception, user-approved 2026-12-15): a single level,
+  // because the guard refuses `team`/`brainstorm` targets and the six
+  // specialists keep `task: deny`; synchronous only, because the guard forces
+  // non-lead subagent calls to background:false (a settled child's background
+  // wake-up has no receiver).  Read-only like the architect — no edit/write,
+  // no bash, no network grant.
+  permission: whitelist("task"),
 }
 
 /* Append the reply contract and shared rules to every specialist prompt. */

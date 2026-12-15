@@ -477,7 +477,7 @@ export const v2Personality: V2Plugin = {
     // that nothing outside Team may be touched, and the honest consequence is that
     // the red lines we inject are therefore NOT protecting a build session either.
     notes.push(
-      "已按 Team 作用域收口：工具面裁剪、温度、黑板提示、原生结果卸载、R6 与地址红线、subagent 强制后台，都只对我们六个角色的会话生效；build / plan 等其余模式保持宿主出厂行为（代价：那些会话也不由我们补红线，需要全局红线请让宿主自己的 permission 规则承担）",
+      "已按 Team 作用域收口：工具面裁剪、温度、黑板提示、原生结果卸载、R6 与地址红线、subagent 按调用者分流（领队强制后台、非领队专家强制同步），都只对我们 Team 角色的会话生效；build / plan 等其余模式保持宿主出厂行为（代价：那些会话也不由我们补红线，需要全局红线请让宿主自己的 permission 规则承担）",
     )
     registrations.push(...guards.registrations)
     // #58: the SAME R6 file-path face, on the seam that sees the whole input.
@@ -1357,6 +1357,10 @@ export const v2Personality: V2Plugin = {
       guard_foreign_skipped: guards.report.foreignSkipped,
       subagent_seen: bgForce.report.seen,
       subagent_forced: bgForce.report.forced,
+      subagent_forced_foreground: bgForce.report.forcedForeground,
+      subagent_refused_nested: bgForce.report.refusedNested,
+      subagent_no_agent_skipped: bgForce.report.noAgentSkipped,
+      subagent_threw: bgForce.report.threw,
       // The mirror (2026-11-04): every field of its report, so a silent stop is a
       // number.  `bg_deny_seen` counts every named tool call this layer looked at
       // (the subagent exception is checked first, hence `bg_deny_subagent_skipped`),
@@ -1591,7 +1595,7 @@ export const v2Personality: V2Plugin = {
         // rather than an absence the reader has to guess.
         ...httpObserveFields(httpObs.report),
         guard_foreign_skipped: guards.report.foreignSkipped,
-        subagent_background: bgForce.registrations.length ? "forced-true" : "no-hook",
+        subagent_background: bgForce.registrations.length ? "lead:true,specialist:false" : "no-hook",
         subagent_cap_limit: cfg.subagentConcurrency,
         event_feed: feed.report.active ? "subscribed" : "absent",
         event_feed_detail: feed.report.stopped ?? "",
@@ -1667,6 +1671,10 @@ export const v2Personality: V2Plugin = {
           guard_envfile_input_foreign_skipped: guards.report.envFileInputForeignSkipped,
           subagent_seen: bgForce.report.seen,
           subagent_forced: bgForce.report.forced,
+          subagent_forced_foreground: bgForce.report.forcedForeground,
+          subagent_refused_nested: bgForce.report.refusedNested,
+          subagent_no_agent_skipped: bgForce.report.noAgentSkipped,
+          subagent_threw: bgForce.report.threw,
           // The mirror's own record, spelled out in this row's literal (n8: a field
           // only the spread adds is a field that can silently drift).
           bg_deny_seen: bgDeny.report.seen,

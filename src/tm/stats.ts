@@ -927,6 +927,16 @@ export function renderStats(
         line.guard_seen !== undefined ? `门禁看到 ${line.guard_seen} 次评估（${line.guard_actions || "无动作"}）` : "",
         line.guard_shell_matched !== undefined ? `其中 shell 命中分类器 ${line.guard_shell_matched} 次` : "",
         line.subagent_forced !== undefined ? `子代理强制后台 ${line.subagent_forced}/${line.subagent_seen}` : "",
+        line.subagent_forced_foreground !== undefined
+          ? `子代理强制同步 ${line.subagent_forced_foreground} 次`
+          : "",
+        line.subagent_refused_nested !== undefined
+          ? `子代理拒绝嵌套 ${line.subagent_refused_nested} 次`
+          : "",
+        line.subagent_no_agent_skipped !== undefined
+          ? `子代理无名跳过 ${line.subagent_no_agent_skipped} 次`
+          : "",
+        line.subagent_threw !== undefined ? `子代理门禁抛错 ${line.subagent_threw} 次` : "",
         line.subagent_cap_limit === undefined || line.subagent_cap_limit === null
           ? ""
           : Number(line.subagent_cap_limit) > 0

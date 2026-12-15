@@ -49,7 +49,7 @@ import {
   isEnvFilePath,
   type EnvProtectMode,
 } from "../envprotect.js"
-import { isLeadAgent } from "../identity.js"
+import { isLeadAgent, normalizeAgentName } from "../identity.js"
 import { classifyHost } from "../tm/egress.js"
 import { classifyReadonlyCommand } from "../tm/guard.js"
 import type { TeamScope } from "./v2-scope.js"
@@ -193,21 +193,54 @@ export interface GuardReport {
 
 export interface BackgroundForceReport {
   seen: number
+  /** lead dispatches rewritten to `background: true` */
   forced: number
+  /** ours non-lead (brainstorm) dispatches rewritten to `background: false` */
+  forcedForeground: number
+  /** ours non-lead nested dispatches refused: target normalised to `team` or `brainstorm` */
+  refusedNested: number
+  /** ours but no caller role could be named — left untouched, never guessed */
+  noAgentSkipped: number
+  /** the guard itself threw and the call was let through untouched */
+  threw: number
 }
 
 /**
- * Every sub-agent dispatch runs in the background.
+ * Sub-agent dispatch background is branched by caller role, and the ONE nested
+ * level is sealed here.
  *
- * The user's standing instruction (2026-09-25). It is not a preference tweak: a
- * foreground `subagent` call blocks the lead for the whole child run, which is
- * the one thing the throughput mandate cannot survive — and on v2 background is
- * a first-class host capability (`subagent {background:true}` returns
- * immediately and the parent is notified when the child finishes). Host 2.3.0
- * made that the DEFAULT for every dispatch; on 2.1.x / 2.2.x it stayed behind
+ * The LEAD keeps the standing instruction (2026-09-25): every lead dispatch
+ * runs in the background. It is not a preference tweak: a foreground `subagent`
+ * call blocks the lead for the whole child run, which is the one thing the
+ * throughput mandate cannot survive — and on v2 background is a first-class host
+ * capability (`subagent {background:true}` returns immediately and the parent is
+ * notified when the child finishes). Host 2.3.0 made that the DEFAULT for every
+ * dispatch; on 2.1.x / 2.2.x it stayed behind
  * `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS`, which the installer sets for
- * exactly those host versions. Nothing is opted into at the environment level
- * on a 2.3.0+ host.
+ * exactly those host versions.
+ *
+ * OURS NON-LEAD (brainstorm, the one specialist allowed a nested dispatch since
+ * 2026-12-15) gets the opposite: `background: false`. A child session's
+ * backgrounded subagent wake-up has NO receiver — the child settles and stops,
+ * so the wake-up fires into a stopped session — and the nested dispatch returns
+ * its report synchronously to brainstorm.
+ *
+ * DEPTH IS SEALED STRUCTURALLY: the host's `subagent` permission resource is the
+ * TARGET agent id, so brainstorm's `resource:"*"` allow would also match `team`
+ * and `brainstorm`. This hook therefore REFUSES (throws) a nested dispatch whose
+ * target normalises to `team` or `brainstorm` (`refusedNested`); the six other
+ * specialists carry `subagent: deny`, and foreign built-ins (`explore`, `general`)
+ * are not ours and are left alone. Lead dispatches are never checked for a target.
+ *
+ * Foreign / unknown sessions are untouched (#22). The caller role comes from
+ * `event.agent`, falling back to `scope.agentOf(sessionID)` exactly like
+ * `applyV2NonLeadBackgroundDeny`; an ours call whose caller cannot be named is
+ * left untouched and counted `noAgentSkipped` rather than guessed.
+ *
+ * Fail-open like the mirror: the callback body is wrapped in try/catch and a
+ * throw is counted `threw`, leaving the input untouched. The intentional refusal
+ * is thrown OUTSIDE that try so the fail-open path cannot swallow it (same shape
+ * as `v2-hostns-gate.ts` / `v2-computeruse-gate.ts`).
  *
  * `execute.before` takes a mutable `input` (docs say "inspect or REPLACE"; a
  * live host confirmed the write lands), so this is the honest place to enforce
@@ -218,22 +251,69 @@ export async function applyV2BackgroundForce(
   ctx: V2Context,
   opts: { scope?: TeamScope } = {},
 ): Promise<{ registrations: V2Registration[]; report: BackgroundForceReport }> {
-  const report: BackgroundForceReport = { seen: 0, forced: 0 }
+  const report: BackgroundForceReport = {
+    seen: 0,
+    forced: 0,
+    forcedForeground: 0,
+    refusedNested: 0,
+    noAgentSkipped: 0,
+    threw: 0,
+  }
   const tool = ctx.tool
   if (!tool || typeof tool.hook !== "function") return { registrations: [], report }
   const registrations = [
     await tool.hook("execute.before", (event) => {
       if (String(event?.tool ?? "") !== "subagent") return
-      // #22: rewriting the input of a call that is not ours is the clearest kind
-      // of side effect — a user who chose a synchronous dispatch in build mode
-      // would have it taken away by a plugin installed for Team.
-      if (opts.scope && opts.scope.count(opts.scope.decide(event)) !== "ours") return
-      const input = event.input as Record<string, unknown> | undefined
-      if (!input || typeof input !== "object" || Array.isArray(input)) return
-      report.seen++
-      if (input.background === true) return
-      input.background = true
-      report.forced++
+      const refusal = { target: "" }
+      try {
+        // #22: rewriting the input of a call that is not ours is the clearest kind
+        // of side effect — a user who chose a synchronous dispatch in build mode
+        // would have it taken away by a plugin installed for Team.
+        if (opts.scope && opts.scope.count(opts.scope.decide(event)) !== "ours") return
+        const input = event.input as Record<string, unknown> | undefined
+        if (!input || typeof input !== "object" || Array.isArray(input)) return
+        report.seen++
+        const sessionID = typeof event.sessionID === "string" ? event.sessionID : undefined
+        let agent = typeof event?.agent === "string" ? event.agent.trim() : ""
+        if (!agent) {
+          // The event carries no role name; the scope called this session ours,
+          // so read the role it learned for that sessionID (same fallback as the
+          // non-lead deny layer).
+          agent =
+            opts.scope && typeof opts.scope.agentOf === "function" && sessionID
+              ? opts.scope.agentOf(sessionID).trim()
+              : ""
+        }
+        if (!agent) {
+          report.noAgentSkipped++
+          return
+        }
+        if (isLeadAgent(agent)) {
+          if (input.background === true) return
+          input.background = true
+          report.forced++
+          return
+        }
+        const target = normalizeAgentName(input.agent)
+        if (target === "team" || target === "brainstorm") {
+          refusal.target = target
+        } else {
+          if (input.background === false) return
+          input.background = false
+          report.forcedForeground++
+        }
+      } catch {
+        report.threw++
+        return
+      }
+      // The throw sits OUTSIDE the try: an intentional refusal must not be swallowed
+      // by the fail-open path, and an accidental throw must not be counted as a refusal.
+      if (refusal.target) {
+        report.refusedNested++
+        throw new Error(
+          `brainstorm 的嵌套派发只允许一层：不能把 ${refusal.target} 作为 subagent 目标（请改派 architect / implementer / reviewer / tester / researcher / computerUser 之一）`,
+        )
+      }
     }),
   ]
   return { registrations, report }
@@ -277,10 +357,11 @@ export function isBackgroundTruthy(value: unknown): boolean {
  * session, and it is never forwarded to the lead either.  The result has NO receiver
  * — a silent drop on top of the spawn cost already paid.  The lead is exempt by
  * construction (its own backgrounded calls are woken by the host — see the lead's
- * Delegation clause), and `subagent` dispatches belong to the EXISTING force: this
- * hook skips that tool unconditionally, so the two layers can never fight over one
- * call — the exception is checked before scope, so even a foreign subagent call is
- * skipped here rather than counted against either side.
+ * Delegation clause), and `subagent` dispatches belong to the EXISTING force (which
+ * itself branches by caller: lead → `true`, ours non-lead brainstorm → `false`):
+ * this hook skips that tool unconditionally, so the two layers can never fight over
+ * one call — the exception is checked before scope, so even a foreign subagent call
+ * is skipped here rather than counted against either side.
  *
  * The rewrite is `background: false` — the call proceeds in the synchronous shape
  * the model assembled, never a failure.  Team-scoped like every other writer (#22):

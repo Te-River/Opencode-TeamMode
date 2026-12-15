@@ -151,9 +151,9 @@ opencode service restart
 | 🧪 **Tester** 测试 | 测试工程 | 真实边界用例、静态验证，以及用宿主的 `browser_*` 做 UI 验证 |
 | 🔎 **Researcher** 研究员 | 找知识 | 先本地仓库、后联网——两个联网角色之一 |
 | 🖱️ **ComputerUser** 桌面操作 | 驱动真实桌面 | 只在装了 computer-use MCP 时出场：**只操作一个指定窗口**，先截图再动手，读 verdict 而不是假设点击生效 |
-| 🧠 **Brainstorm** 头脑风暴 | 发散思考 | 方向未定或需要比较选项时：最多 3 条真正不同的路径（含一条故意狂想的选项），写清代价、后果、假设与未知，最后给出推荐——只读、不改文件 |
+| 🧠 **Brainstorm** 头脑风暴 | 发散思考 | 方向未定或需要比较选项时：最多 3 条真正不同的路径（含一条故意狂想的选项），写清代价、后果、假设与未知，最后给出推荐——只读、不改文件；可派一层嵌套子代理（同步执行） |
 
-授权按职责走，不按资历：Lead `task / edit / write / shell / question`；Implementer 和 Tester `edit / write / shell`；Reviewer 只有 `shell`；Architect、Brainstorm、Researcher 和 ComputerUser 除了受治理工具**什么都没有**；桌面 MCP 本身只对 Lead 和 ComputerUser 开放。只有 Lead 能派工——专家不可能再生专家。
+授权按职责走，不按资历：Lead `task / edit / write / shell / question`；Brainstorm 只带 `task`（可派一层嵌套子代理、强制同步；守卫拒绝 `team`/`brainstorm` 目标，六个专家带 `subagent: deny`，所以 Team 内的深度封顶一层）；Implementer 和 Tester `edit / write / shell`；Reviewer 只有 `shell`；Architect、Researcher 和 ComputerUser 除了受治理工具**什么都没有**；桌面 MCP 本身只对 Lead 和 ComputerUser 开放。只有 Lead 能派工——唯一例外是 Brainstorm 的一层嵌套。
 
 六条斜杠命令对应同样这些专家：`/team-plan`（架构师）、`/team-implement`（实现者）、`/team-review`（评审）、`/team-test`（测试）、`/team-research`（研究员）、`/team-run`（Team Lead）。
 
@@ -208,7 +208,7 @@ opencode service restart
 | `tm_ledger` | Lead 的任务账本，存在宿主的 `ctx.storage` 里——2.x 不给插件 `todowrite`。 | 仅 Lead |
 | `tm_goal` | 读宿主目标；把 set / pause / resume / clear 转投 `/goal`。**已提交 ≠ 已生效。** | 读：全部角色 · 写：仅 Lead |
 
-**插件侧没有派发器。** `tm_dispatch` 已移除（这句是历史陈述，不是当前选项）：插件自己创建的子会话，你既不能从卡片打开，也不能从界面停掉。派工走宿主自己的 `task`——对领队来说 `{ background: true }` 就是标准形状（由插件强制），卡片可见、也能在宿主里停；`tm_join` 是收集侧。自 **1.9.8** 起，七个专家不得把自己的工作后台化：非领队调用里的 truthy `background` 会被改写成 `false`，调用照常在前台执行——那是执法，不是故障；机理是子代理一结算，此后的后台唤醒既不回流给它、也不上传给领队，结果没有接收者。
+**插件侧没有派发器。** `tm_dispatch` 已移除（这句是历史陈述，不是当前选项）：插件自己创建的子会话，你既不能从卡片打开，也不能从界面停掉。派工走宿主自己的 `task`——对领队来说 `{ background: true }` 就是标准形状（由插件强制），卡片可见、也能在宿主里停；`tm_join` 是收集侧。Brainstorm 可派一层嵌套子代理（仅一层：守卫拒绝 `team`/`brainstorm` 目标，它的子代理是六个 `subagent: deny` 专家），插件把它的 `subagent` 调用强制为 `background: false`，让嵌套报告同步回到仍然存活的会话（`tm_stats` 记作 `subagent_forced_foreground`，拒绝记作 `subagent_refused_nested`）。自 **1.9.8** 起，七个专家不得把自己的工作后台化：非领队调用里的 truthy `background` 会被改写成 `false`，调用照常在前台执行——那是执法，不是故障；机理是子代理一结算，此后的后台唤醒既不回流给它、也不上传给领队，结果没有接收者。
 
 **浏览器与联网授权。** 交互式浏览是宿主的 `browser_*` 目录——2026-11-07 用户决定删除 `v2-browser-gate.ts` 后，插件不再对它设墙；谁能被提供该目录，仍由权限矩阵决定。Tester 带着它是为了验证你的项目的 UI；开放联网属于 Lead 和研究员。架构师、实现者、评审、Brainstorm**没有联网授权**——那边出现联网问题，报成缺口，绝不模拟。没有原生浏览器目录的宿主（CLI / standalone）就没有浏览器，agent 会直说。
 

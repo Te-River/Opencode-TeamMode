@@ -1093,10 +1093,18 @@ assert.ok(find("tm_join").some((p) => p.effect === "allow" && p.resource === "*"
 assert.ok(find("shell").some((p) => p.effect === "allow"), "v1 `bash` is emitted under v2's action name `shell`")
 assert.equal(find("bash").length, 0, "no v1-only action name is left behind as a phantom rule")
 assert.ok(find("subagent").some((p) => p.effect === "allow"), "the lead's delegation grant reaches v2 as `subagent`")
+assert.equal(agents.brainstorm.permission.task, "allow", "brainstorm carries `task` — the ONE specialist allowed one nested dispatch level")
 assert.ok(
-  fake.agents.get("researcher").permissions.some((p) => p.action === "subagent" && p.effect === "deny"),
-  "and the no-specialist-delegation deny survives the translation",
+  fake.agents.get("brainstorm").permissions.some((p) => p.action === "subagent" && p.effect === "allow"),
+  "brainstorm's nested-dispatch grant reaches v2 as `subagent: allow`",
 )
+for (const role of ["architect", "implementer", "reviewer", "tester", "researcher", "computerUser"]) {
+  assert.equal(agents[role].permission.task, "deny", `${role} keeps the T3 task deny`)
+  assert.ok(
+    fake.agents.get(role).permissions.some((p) => p.action === "subagent" && p.effect === "deny"),
+    `${role}: the no-delegation deny survives the translation (depth stops at brainstorm's children)`,
+  )
+}
 assert.ok(find("websearch").some((p) => p.effect === agents.Team.permission.websearch), "the matrix decides a network action, not a stray config line (the user's value is replaced by what our whitelist says)")
 // The host's 45 browser tools share ONE permission action (`browser`) and never
 // appear in the direct tool surface, so the request-layer `browser_*` deletion
@@ -1457,6 +1465,14 @@ const event = (agent, options = {}) => ({
 const arch = event("architect")
 await fake.hook("session.context").fire(arch)
 const archLeft = Object.keys(arch.tools)
+{
+  const bs = event("brainstorm")
+  await fake.hook("session.context").fire(bs)
+  assert.ok(
+    Object.keys(bs.tools).includes("subagent"),
+    "brainstorm keeps the dispatch lever for ONE nested level (the other six lose it below)",
+  )
+}
 for (const gone of [
   "list", "edit", "write", "shell", "webfetch", "websearch", "question",
   // `todowrite` is deliberately NOT in this list any more: the matrix no longer
@@ -1638,23 +1654,37 @@ assert.equal(needsCoarseShellAsk({ r6FineAsk: "on" }, false), true, "no hook →
 assert.equal(needsCoarseShellAsk({ r6FineAsk: "garbage" }, true), false, "an unparseable value keeps the supported configuration rather than silently degrading")
 console.log("   OK (metadata denied-not-asked, notation carriers unwrapped, never loosens, classifier-in-charge by default)")
 
-console.log("7c. every sub-agent dispatch runs in the background")
+console.log("7c. sub-agent dispatch background branches by caller: lead forced true, brainstorm forced false")
 const bg = { tool: "subagent", sessionID: "ses_1", agent: "team", input: { agent: "researcher", prompt: "x" } }
 await fake.hook("tool.execute.before").fire(bg)
-assert.equal(bg.input.background, true, "an omitted background becomes true — a foreground child blocks the lead for its whole run")
+assert.equal(bg.input.background, true, "an omitted background becomes true for the lead — a foreground child blocks it for its whole run")
 const bgFalse = { tool: "subagent", sessionID: "ses_1", agent: "team", input: { agent: "tester", background: false } }
 await fake.hook("tool.execute.before").fire(bgFalse)
-assert.equal(bgFalse.input.background, true, "even an explicit false is overridden — v2 needs no env flag for this")
+assert.equal(bgFalse.input.background, true, "even an explicit false from the lead is overridden — v2 needs no env flag for this")
 const bgStr = { tool: "subagent", sessionID: "ses_1", agent: "team", input: { agent: "reviewer", background: "True" } }
 await fake.hook("tool.execute.before").fire(bgStr)
 assert.strictEqual(bgStr.input.background, true, "the string form becomes the real boolean, not a truthy string")
+const bgSpec = { tool: "subagent", sessionID: "ses_1", agent: "brainstorm", input: { agent: "architect", prompt: "x" } }
+await fake.hook("tool.execute.before").fire(bgSpec)
+assert.strictEqual(bgSpec.input.background, false, "brainstorm's nested dispatch is forced synchronous — a child's background wake-up has no receiver")
+const bgSpecTrue = { tool: "subagent", sessionID: "ses_1", agent: "brainstorm", input: { agent: "architect", prompt: "x", background: true } }
+await fake.hook("tool.execute.before").fire(bgSpecTrue)
+assert.strictEqual(bgSpecTrue.input.background, false, "even an explicit true from a non-lead specialist is rewritten to false")
+const bgRefused = { tool: "subagent", sessionID: "ses_1", agent: "brainstorm", input: { agent: "Team", prompt: "x" } }
+let bgRefusedMsg = ""
+try { await fake.hook("tool.execute.before").fire(bgRefused) } catch (e) { bgRefusedMsg = String(e?.message ?? e) }
+assert.ok(bgRefusedMsg.includes("只允许一层"), "brainstorm → team is REFUSED through the full chain — depth is sealed structurally")
+assert.strictEqual(bgRefused.input.background, undefined, "a refused call is not rewritten")
+const bgLeadBs = { tool: "subagent", sessionID: "ses_1", agent: "team", input: { agent: "brainstorm", prompt: "x" } }
+await fake.hook("tool.execute.before").fire(bgLeadBs)
+assert.strictEqual(bgLeadBs.input.background, true, "the lead may still dispatch brainstorm itself — forced background true, never refused")
 const untouched = { tool: "shell", sessionID: "ses_1", agent: "team", input: { command: "npm test" } }
 await fake.hook("tool.execute.before").fire(untouched)
 assert.deepEqual(untouched.input, { command: "npm test" }, "other tools are never rewritten")
 const noObj = { tool: "subagent", sessionID: "ses_1", agent: "team", input: null }
 await fake.hook("tool.execute.before").fire(noObj)
 assert.equal(noObj.input, null, "an input that is not an object is left alone rather than invented")
-console.log("   OK (background forced on every subagent call, nothing else touched)")
+console.log("   OK (lead → background true, brainstorm → background false, team/brainstorm targets refused, nothing else touched)")
 
 console.log("7c2. non-lead Team calls may not background their own work — the mirror of the force")
 let BGD_PINNED = 0
@@ -1703,15 +1733,54 @@ let BGD_PINNED = 0
   }
   assert.strictEqual(bgd.report.leadSkipped, 3, "(c) the lead skip is COUNTED, not silent")
   B(rows.length === 5, "(c) the lead's backgrounded calls logged nothing new — the deny rows are still exactly the five rewrites so far: (a)'s one plus (b)'s four spellings, ALL of them the implementer's (the per-role sweep is leg (f) below)")
-  // (d) the existing subagent force survives the mirror untouched.
+  // (d) the force branches by caller: the lead's dispatch → true, brainstorm's
+  //     nested dispatch → false; the mirror still skips `subagent` for both.
   const kid = { tool: "subagent", sessionID: "ses_lead", agent: "team", input: { agent: "implementer", prompt: "x" } }
   await fireBoth(kid)
-  assert.strictEqual(kid.input.background, true, "(d) subagent dispatches stay forced to true — applyV2BackgroundForce is not the mirror's target")
-  const kidFalse = { tool: "subagent", sessionID: "ses_impl", agent: "implementer", input: { agent: "tester", prompt: "x", background: false } }
-  await fireBoth(kidFalse)
-  assert.strictEqual(kidFalse.input.background, true, "(d) the subagent exception is UNCONDITIONAL — a non-lead subagent call is the force's, not the mirror's")
-  assert.strictEqual(bgd.report.subagentSkipped, 2, "(d) both subagent calls skipped, counted")
+  assert.strictEqual(kid.input.background, true, "(d) the lead's subagent dispatch is forced to true")
+  const kidSpec = { tool: "subagent", sessionID: "ses_bs", agent: "brainstorm", input: { agent: "architect", prompt: "x", background: true } }
+  await fireBoth(kidSpec)
+  assert.strictEqual(kidSpec.input.background, false, "(d) brainstorm's nested dispatch is forced synchronous (background:false) — a child's background wake-up has no receiver")
+  assert.strictEqual(bgd.report.subagentSkipped, 2, "(d) both subagent calls skipped by the mirror, counted")
   B(rows.every((r) => r.tool !== "subagent"), "(d) the mirror logged nothing against subagent")
+  assert.strictEqual(bgf.report.seen, 2, "(d) the force saw both subagent calls")
+  assert.strictEqual(bgf.report.forced, 1, "(d) one lead dispatch forced to true")
+  assert.strictEqual(bgf.report.forcedForeground, 1, "(d) one specialist dispatch forced to false")
+  //     …and the force resolves a nameless event through the scope's learned role,
+  //     the same way the mirror does.
+  scope.learn("brainstorm", "ses_bs_mystery")
+  const kidAnon = { tool: "subagent", sessionID: "ses_bs_mystery", input: { agent: "architect", prompt: "x" } }
+  await fireBoth(kidAnon)
+  assert.strictEqual(kidAnon.input.background, false, "(d) ours-by-session and nameless: the stored brainstorm role answers, so the force still lands false")
+  assert.strictEqual(bgf.report.forcedForeground, 2, "(d) …and lands on forcedForeground, not on a skip")
+  assert.strictEqual(bgf.report.noAgentSkipped, 0, "(d) …no-agent skip stays 0 when the store knows the caller")
+  //     …target seal: brainstorm may not re-enter `team` or `brainstorm` (its
+  //     `resource:"*"` allow would otherwise match both); six specialists and
+  //     foreign built-ins stay allowed, and lead dispatches are never target-checked.
+  const fireForce = (ev) => {
+    let msg = ""
+    try {
+      for (const h of f.hook("tool.execute.before").handlers) h(ev)
+    } catch (e) {
+      msg = String(e?.message ?? e)
+    }
+    return msg
+  }
+  const kidSelf = { tool: "subagent", sessionID: "ses_bs", agent: "brainstorm", input: { agent: "Brainstorm", prompt: "x" } }
+  assert.ok(fireForce(kidSelf).includes("只允许一层"), "(d) brainstorm → brainstorm is REFUSED (throws)")
+  assert.strictEqual(kidSelf.input.background, undefined, "(d) a refused call's input is not rewritten")
+  const kidTeam = { tool: "subagent", sessionID: "ses_bs", agent: "brainstorm", input: { agent: "Team", prompt: "x" } }
+  assert.ok(fireForce(kidTeam).includes("team"), "(d) brainstorm → team (any spelling) is REFUSED")
+  assert.strictEqual(bgf.report.refusedNested, 2, "(d) both refusals are counted")
+  const kidSpec2 = { tool: "subagent", sessionID: "ses_bs", agent: "brainstorm", input: { agent: "architect", prompt: "x" } }
+  assert.strictEqual(fireForce(kidSpec2), "", "(d) brainstorm → architect is allowed")
+  assert.strictEqual(kidSpec2.input.background, false, "(d) …and forced synchronous")
+  const kidForeignTarget = { tool: "subagent", sessionID: "ses_bs", agent: "brainstorm", input: { agent: "explore", prompt: "x" } }
+  assert.strictEqual(fireForce(kidForeignTarget), "", "(d) a foreign built-in target (explore) is left alone — not ours to refuse")
+  assert.strictEqual(kidForeignTarget.input.background, false, "(d) …still synchronous, because the caller is non-lead")
+  const leadToBrainstorm = { tool: "subagent", sessionID: "ses_lead", agent: "team", input: { agent: "brainstorm", prompt: "x" } }
+  assert.strictEqual(fireForce(leadToBrainstorm), "", "(d) lead → brainstorm is NOT refused — only non-lead callers are checked")
+  assert.strictEqual(leadToBrainstorm.input.background, true, "(d) …and keeps the lead's background:true")
   // (e) foreign is untouched and counted; an ours event that carries no `agent`
   //     falls back to the role the scope already learned for that sessionID.
   const foreign = { tool: "shell", sessionID: "ses_build", agent: "build", input: { command: "y", background: true } }
@@ -1740,13 +1809,35 @@ let BGD_PINNED = 0
     const f3 = makeFakeCtx({ directory: ws, agents: [] })
     const scope3 = shape === "no agentOf seam" ? { ...anonScope, agentOf: undefined } : { ...anonScope, agentOf: () => "" }
     const bgd3 = await applyV2NonLeadBackgroundDeny(f3.ctx, { scope: scope3 })
+    const bgf3 = await applyV2BackgroundForce(f3.ctx, { scope: scope3 })
     const ev3 = { tool: "shell", sessionID: "ses_unlearned", input: { command: "y", background: true } }
     for (const h of f3.hook("tool.execute.before").handlers) await h(ev3)
     assert.strictEqual(ev3.input.background, true, `(e) a scope that cannot name the caller (${shape}) → the args are NOT rewritten`)
     assert.strictEqual(bgd3.report.noAgentSkipped, 1, `(e) …and the pass is counted (${shape})`)
     assert.strictEqual(bgd3.report.denied, 0, `(e) …and nothing was denied (${shape})`)
-    for (const r of bgd3.registrations) await r.dispose()
+    const subEv3 = { tool: "subagent", sessionID: "ses_unlearned", input: { agent: "architect", prompt: "x" } }
+    for (const h of f3.hook("tool.execute.before").handlers) await h(subEv3)
+    assert.ok(!("background" in subEv3.input), `(e) the force leaves an unnameable caller's subagent call untouched (${shape}) — never guesses a direction`)
+    assert.strictEqual(bgf3.report.noAgentSkipped, 1, `(e) …and counts it (${shape})`)
+    assert.strictEqual(bgf3.report.forced + bgf3.report.forcedForeground, 0, `(e) …and forces nothing (${shape})`)
+    for (const r of [...bgd3.registrations, ...bgf3.registrations]) await r.dispose()
   }
+  //     …fail-open: a throwing scope seam is counted `threw` and the call is left
+  //     byte-exact, never broken by the guard.
+  const f4 = makeFakeCtx({ directory: ws, agents: [] })
+  const throwScope = { ...anonScope, decide: () => { throw new Error("scope died") }, agentOf: () => "" }
+  const bgf4 = await applyV2BackgroundForce(f4.ctx, { scope: throwScope })
+  const sub4 = { tool: "subagent", sessionID: "ses_x", agent: "brainstorm", input: { agent: "architect", prompt: "x" } }
+  let escaped4 = false
+  try {
+    for (const h of f4.hook("tool.execute.before").handlers) await h(sub4)
+  } catch {
+    escaped4 = true
+  }
+  assert.strictEqual(escaped4, false, "(e) a throwing scope is swallowed — fail-open, the call still runs")
+  assert.ok(!("background" in sub4.input), "(e) …with the input left untouched")
+  assert.strictEqual(bgf4.report.threw, 1, "(e) …and counted threw, never silent")
+  for (const r of bgf4.registrations) await r.dispose()
   // (f) the mirror is PER-ROLE, and every specialist has to be fired: (a), (b) and
   //     (e) above all ran as the implementer, so a role that quietly misses this
   //     gate is invisible to the counters — every specialist is a non-lead Team
@@ -1818,15 +1909,29 @@ let BGW_PINNED = 0
     await f.hook("tool.execute.before").fire(a)
     assert.strictEqual(a.input.background, false, "(a) setup's chain rewrote background to false — the guard is REACHED, not just written")
     assert.strictEqual(a.input.command, SECRET, "(a) the command bytes stay exact — only the flag moves")
-    // (b) the existing force keeps its own tool: the mirror skips `subagent`
-    //     unconditionally, so the two opposite directions cannot fight over one call.
-    const b = { tool: "subagent", sessionID: "ses_w_impl", agent: "implementer", input: { agent: "tester", prompt: "x", background: false } }
+    // (b) the force branches by caller through the full chain: the lead's subagent
+    //     dispatch → true, brainstorm's nested dispatch → false; the mirror skips
+    //     `subagent` unconditionally, so the two layers cannot fight over one call.
+    const bLead = { tool: "subagent", sessionID: "ses_w_lead", agent: "Team", input: { agent: "tester", prompt: "x" } }
+    await f.hook("tool.execute.before").fire(bLead)
+    assert.strictEqual(bLead.input.background, true, "(b) setup's chain forces the lead's subagent dispatch to true")
+    const b = { tool: "subagent", sessionID: "ses_w_bs", agent: "brainstorm", input: { agent: "architect", prompt: "x", background: true } }
     await f.hook("tool.execute.before").fire(b)
-    assert.strictEqual(b.input.background, true, "(b) a subagent dispatch still lands forced-to-true even from a specialist — force and mirror do not collide")
+    assert.strictEqual(b.input.background, false, "(b) setup's chain forces brainstorm's nested dispatch synchronous — force and mirror do not collide")
     // (c) the lead's same-shape call is untouched, end to end rather than unit-only.
     const c = { tool: "shell", sessionID: "ses_w_lead", agent: "Team", input: { command: "npm test", background: true } }
     await f.hook("tool.execute.before").fire(c)
     assert.strictEqual(c.input.background, true, "(c) the lead keeps its own background lever through the full chain")
+    // (b2) the depth seal arrives too: brainstorm targeting team is refused.
+    const refusedCall = { tool: "subagent", sessionID: "ses_w_bs", agent: "brainstorm", input: { agent: "team", prompt: "x" } }
+    let refusedMsg = ""
+    try {
+      await f.hook("tool.execute.before").fire(refusedCall)
+    } catch (e) {
+      refusedMsg = String(e?.message ?? e)
+    }
+    assert.ok(refusedMsg.includes("只允许一层"), "(b2) setup's chain REFUSES a brainstorm dispatch targeting team")
+    assert.strictEqual(refusedCall.input.background, undefined, "(b2) …leaving the refused input untouched")
     // (d) teardown writes the numbers, so the claim is readable after the fact.
     await boot.value()
     const rows = readDeathRows(tjRoot)
@@ -1854,10 +1959,16 @@ let BGW_PINNED = 0
     W(leaked.length === 0, `(d) no command text reached ANY byte under the store (${storeFiles.length} files scanned, ${leaked.length} carrying it) — R6 binds a diagnostic, payload dirs included`)
     W(!("input" in row) && !("args" in row) && !("command" in row), "(d) the row carries no args field at all")
     const shutdown = rows.find((r) => r.step_id === "v2-shutdown")
-    W(shutdown?.bg_deny_seen === 3, "(d) the shutdown row counts every named call the mirror looked at (3 fired)")
+    W(shutdown?.bg_deny_seen === 4, "(d) the shutdown row counts every named call the mirror looked at (4 fired)")
     W(shutdown?.bg_deny_forced_foreground === 1, "(d) …and the rewrite is a measured number, not a comment")
     W(shutdown?.bg_deny_lead_skipped === 1, "(d) the lead exemption is COUNTED, not silent")
-    W(shutdown?.bg_deny_subagent_skipped === 1, "(d) the subagent exception is COUNTED, not silent")
+    W(shutdown?.bg_deny_subagent_skipped === 2, "(d) the subagent exception is COUNTED, not silent")
+    W(shutdown?.subagent_seen === 3, "(d) the force saw all three subagent calls (lead + brainstorm + the refused one)")
+    W(shutdown?.subagent_forced === 1, "(d) …forced the lead's to true")
+    W(shutdown?.subagent_forced_foreground === 1, "(d) …and the brainstorm nested dispatch to false")
+    W(shutdown?.subagent_refused_nested === 1, "(d) …refused the brainstorm → team dispatch and counted it")
+    W(shutdown?.subagent_no_agent_skipped === 0, "(d) both callers were named; the skip stays 0")
+    W(shutdown?.subagent_threw === 0, "(d) no fail-open throw on a normal chain")
   } finally {
     clearCfg()
   }
@@ -1889,11 +2000,23 @@ let BGW_PINNED = 0
   ]) {
     W(ocBody.includes(`${k}: bgDeny.report.`), `(e) ${k} is inside observationCounters, so surface AND shutdown carry it`)
   }
+  for (const k of [
+    "subagent_seen",
+    "subagent_forced",
+    "subagent_forced_foreground",
+    "subagent_refused_nested",
+    "subagent_no_agent_skipped",
+    "subagent_threw",
+  ]) {
+    W(ocBody.includes(`${k}: bgForce.report.`), `(e) ${k} is inside observationCounters, so surface AND shutdown carry it`)
+  }
   W(/\.\.\.observationCounters\("surface"\)/.test(v2srcBg), '(e) the throttled v2-surface row still spreads that closure')
   W(/\.\.\.observationCounters\("shutdown"\)/.test(v2srcBg), '(e) the v2-shutdown row spreads it too — never one path only (#87)')
   const shStart = v2srcBg.indexOf('step_id: "v2-shutdown"')
   const shBlock = v2srcBg.slice(shStart, v2srcBg.indexOf('...observationCounters("shutdown")', shStart))
   W(/bg_deny_forced_foreground: bgDeny\.report\.denied/.test(shBlock), "(e) the shutdown row's own literal names the counter explicitly (n8: a field only the spread adds can silently drift)")
+  W(/subagent_forced_foreground: bgForce\.report\.forcedForeground/.test(shBlock), "(e) the shutdown row's own literal names the new brainstorm-synchronous counter explicitly")
+  W(/subagent_refused_nested: bgForce\.report\.refusedNested/.test(shBlock), "(e) the shutdown row's own literal names the nested-target refusal counter explicitly")
 }
 console.log(`   OK (${BGW_PINNED} arrival assertions — setup-chain rewrite, the trail row, counters on both rows; commenting the wiring goes red on (a))`)
 
@@ -1941,7 +2064,10 @@ console.log("7e. Team-scope isolation — nothing outside Team may be touched (#
   assert.ok(bgg.report.seen >= 0 && bgg.report.forced === 0, "and nothing was forced")
   const bOurs = { tool: "subagent", sessionID: "ses_team", agent: "team", input: { prompt: "x" } }
   await f.hook("tool.execute.before").handlers.forEach((h) => h(bOurs))
-  assert.equal(bOurs.input.background, true, "ours still gets it")
+  assert.equal(bOurs.input.background, true, "ours still gets it (the lead)")
+  const bOursSpec = { tool: "subagent", sessionID: "ses_bs", agent: "brainstorm", input: { prompt: "x" } }
+  await f.hook("tool.execute.before").handlers.forEach((h) => h(bOursSpec))
+  assert.equal(bOursSpec.input.background, false, "ours non-lead (brainstorm) gets the synchronous shape instead")
   // ③ somebody else's tool result is never rewritten, and never copied into our store
   const rForeign = { content: [{ type: "text", text: BIG }], metadata: { keep: 1 } }
   await f.hook("tool.execute.after").handlers.forEach((h) => h({ tool: "shell", sessionID: "ses_build", agent: "build", result: rForeign }))
@@ -2627,7 +2753,13 @@ for (const id of Object.keys(agents)) {
 assert.match(
   archMd,
   /action: "subagent"\s*\n\s*resource: "\*"\s*\n\s*effect: "deny"/,
-  "T3 rides the projection: a specialist may not launch children — the lead is the only dispatcher",
+  "T3 rides the projection: a specialist may not launch children — only the lead and brainstorm (one nested level) dispatch",
+)
+const brainstormMd = fs.readFileSync(path.join(genRoot, "agents", "brainstorm.md"), "utf8")
+assert.match(
+  brainstormMd,
+  /action: "subagent"\s*\n\s*resource: "\*"\s*\n\s*effect: "allow"/,
+  "brainstorm's projected subagent allow is the ONE nested dispatch level, and its children cannot dispatch further",
 )
 assert.ok(
   archMd.includes(agents.architect.prompt.trimEnd().slice(0, 80)),

@@ -183,6 +183,17 @@ console.log("  7. capability probe: SKIPPED — v1 createCapabilityProbe removed
     ok(bmd.includes("原生工具治理 开") && bmd.includes("卸载 1 次") && bmd.includes("省 12824 token"), "…and the JIT-over-native-tools evidence prints, not just persists")
     ok(bmd.includes("execute.before 见到：shell"), "…naming the tool ids the host actually routed")
     ok(bmd.includes("归一化完成") && !bmd.includes("agents_normalized"), "the transform-time record renders as a sentence, not as raw field names")
+    // Background-force counters: a brainstorm nested dispatch must not render as
+    // "强制后台 0/1" as if the gate broke — the branched counters print too.
+    const bgStats = summarizeEvents([
+      { ts: iso(0), tool: "host", step_id: "v2-shutdown", event: "personality", api: 2, counters_at: "shutdown", subagent_seen: 2, subagent_forced: 1, subagent_forced_foreground: 1, subagent_refused_nested: 1, subagent_no_agent_skipped: 1, subagent_threw: 0 },
+    ])
+    const bgMd = renderStats(bgStats, { runDirs: 1, roots: [] })
+    ok(bgMd.includes("子代理强制后台 1/2"), "…the lead's forced-background counter renders")
+    ok(bgMd.includes("子代理强制同步 1 次"), "…and brainstorm's forced-synchronous counter renders instead of reading as a broken gate")
+    ok(bgMd.includes("子代理拒绝嵌套 1 次"), "…and the team/brainstorm nested-target refusal renders")
+    ok(bgMd.includes("子代理无名跳过 1 次"), "…and the nameless caller skip renders")
+    ok(bgMd.includes("子代理门禁抛错 0 次"), "…and the fail-open throw counter renders")
     // A run appends an all-zero snapshot at attach; showing it beside (or instead
     // of) the informative one is how a working feature reads as a dead one.
     const { bootSnapshots } = await import("./dist/tm/stats.js")

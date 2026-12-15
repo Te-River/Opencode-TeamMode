@@ -388,7 +388,9 @@ for (const expert of EXPERTS) {
   // the agent picker shows Team alone; the /team-* commands name `agent: "Team"` and
   // dispatch the specialist (asserted above).  T3 ("only the lead dispatches") is NOT
   // held by mode: it is the `subagent: deny` triple asserted below, which every
-  // specialist keeps — narrowing the mode neither grants nor removes it.
+  // specialist keeps EXCEPT brainstorm (one nested dispatch level, user-approved
+  // 2026-12-15; its children are the six deny specialists) — narrowing the mode
+  // neither grants nor removes it.
   assert.equal(a.mode, "subagent", expert + " is subagent-only — the picker must list Team alone")
 
   assert.ok(a.prompt.includes("## Blackboard rules"), expert + " has blackboard rules")
@@ -421,6 +423,18 @@ assert.equal(cfg.agent["Team"].permission.bash, "allow", "lead bash granted — 
 console.log("4b. dead-popup guard: SKIPPED — v1 config hook removed; 2.x fails closed (test-envprotect §7, test-v2-adapter consent group)")
 assert.equal(cfg.agent["Team"].permission.edit, "allow", "lead edit allowed (<=10-line non-product edits)")
 assert.equal(cfg.agent["Team"].permission.task, "allow", "lead task dispatch allowed")
+assert.equal(
+  cfg.agent.brainstorm.permission.task,
+  "allow",
+  "brainstorm carries `task` — the ONE specialist allowed one nested dispatch level (T3 exception, 2026-12-15)",
+)
+for (const expert of ["architect", "implementer", "reviewer", "tester", "researcher", "computerUser"]) {
+  assert.equal(
+    cfg.agent[expert].permission.task,
+    "deny",
+    expert + " keeps the T3 task deny — brainstorm's children cannot dispatch further",
+  )
+}
 assert.deepEqual(cfg.agent["Team"].permission.tm_webfetch, { "*": "ask" }, "lead: web channel carries the ask-map (out-of-allowlist targets pop the official dialog)")
 assert.equal(cfg.agent["implementer"].permission.tm_webfetch, "deny", "implementer is NOT a network role")
 assert.deepEqual(cfg.agent["researcher"].permission.tm_webfetch, { "*": "ask" }, "researcher: web channel carries the ask-map")
@@ -442,6 +456,18 @@ assert.equal(cfg.agent.brainstorm.permission.browser, "deny", "Brainstorm has no
 assert.ok(
   cfg.agent.brainstorm.prompt.includes("deliberately wild option"),
   "Brainstorm's prompt names the deliberately wild option",
+)
+assert.ok(
+  cfg.agent.brainstorm.prompt.includes("ONE nested specialist via the `subagent` tool"),
+  "Brainstorm's prompt states its one-level nested dispatch and that it runs synchronously",
+)
+assert.ok(
+  cfg.agent.brainstorm.prompt.includes("your children cannot dispatch further"),
+  "Brainstorm's prompt states the depth stops at its children",
+)
+assert.ok(
+  cfg.agent.brainstorm.prompt.includes("refuses `team` or `brainstorm` as subagent targets"),
+  "Brainstorm's prompt names the guard's structural seal (team/brainstorm targets refused)",
 )
 assert.ok(
   cfg.agent.computerUser.prompt.includes("the only specialist allowed to drive the user's real desktop"),
