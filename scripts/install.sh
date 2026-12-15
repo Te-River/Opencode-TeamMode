@@ -22,7 +22,7 @@
 #   `opencode plugin add` (first-party: installs AND writes the global config,
 #   which is why steps 2 and 3 are obsolete there) → run the generator shipped
 #   INSIDE the installed package (a 2.x plugin cannot create an agent, so the
-#   six roles + six /team-* commands must be config files) → `default_agent:
+#   eight roles + six /team-* commands must be config files) → `default_agent:
 #   "team"`, LAST. The 2.x path also does not set
 #   OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS: background sub-agents are native
 #   there and the plugin forces `background: true` on every dispatch.
@@ -224,7 +224,7 @@ set_background_flag() {
 
 # ── the OpenCode 2.x install path ───────────────────────────────────────────
 # Why a separate branch (AGENTS.md, "The installer's v2 job is three things"):
-#   * a 2.x plugin CANNOT create an agent, so the six roles and six /team-*
+#   * a 2.x plugin CANNOT create an agent, so the eight roles and six /team-*
 #     commands are config FILES the installer must write — generated from the
 #     INSTALLED package by scripts/gen-v2-config.mjs, never hand-copied, or the
 #     v2 prompts drift away from what v1 injects;
@@ -889,7 +889,7 @@ install_v2() {
     exit 1
   fi
 
-  # ── 2. the seven roles and six commands, from the NEWEST package tree ────
+  # ── 2. the eight roles and six commands, from the NEWEST package tree ────
   # Candidates only, no recursive search. The npm cache layout is the one the host
   # installed into in the live probe above (a timestamped wrapper whose EXECUTED code
   # is the nested node_modules copy), the v1 cache layouts stay as a fallback for a
@@ -993,10 +993,11 @@ NODE
     exit 1
   fi
 
-  # ── 3. verify the twelve files actually arrived (the generator printing a
-  #        path is the claim; the file on disk is the evidence) ───────────────
+  # ── 3. verify every role and command file actually arrived (the generator
+  #        printing a path is the claim; the file on disk is the evidence) ─────
+  local role_list="Team architect implementer reviewer tester researcher computerUser brainstorm"
   local roles_missing="" cmds_missing=""
-  for role in Team architect implementer reviewer tester researcher ComputerUser; do
+  for role in $role_list; do
     if [ -f "${cfg_dir}/agents/${role}.md" ]; then
       echo "✔  role    ${role}"
     else
@@ -1020,7 +1021,7 @@ NODE
   if [ -n "$roles_missing" ]; then
     echo "!  Roles missing:${roles_missing} — refusing to write default_agent."
     echo "   A default naming an agent the host cannot find makes it fall back to 'build'"
-    echo "   with no explanation on screen. Re-run this installer once the six role files"
+    echo "   with no explanation on screen. Re-run this installer once the role files"
     echo "   exist under ${cfg_dir}/agents/."
     exit 1
   fi
@@ -1046,11 +1047,15 @@ NODE
   set_background_flag
 
   # ── 7. the 2.x checklist ──────────────────────────────────────────────────
-  local cmd_count env_note
+  local cmd_count env_note role_count=0 role_total=0 r
   cmd_count="$(find "${cfg_dir}/commands" -maxdepth 1 -name 'team-*.md' 2>/dev/null | grep -c . || true)"
+  for r in $role_list; do
+    role_total=$((role_total + 1))
+    if [ -f "${cfg_dir}/agents/${r}.md" ]; then role_count=$((role_count + 1)); fi
+  done
   echo ""
   echo "── 2.x checklist ─────────────────────────────────────────────────────────────"
-  echo "   roles    : 7/7 files under ${cfg_dir}/agents/"
+  echo "   roles    : ${role_count}/${role_total} files under ${cfg_dir}/agents/"
   echo "   commands : ${cmd_count:-0}/6 found under ${cfg_dir}/commands/team-*.md (a hand-written"
   echo "              file the generator refused to overwrite would show short here)"
   echo "   default  : default_agent = Team, read back from ${cfg}"
@@ -1064,7 +1069,7 @@ NODE
   echo "✔  Done! Restart OpenCode to activate (or run: opencode service restart)."
   echo "   Then check — all session-free (no 'opencode run', no new session):"
   echo "     1. opencode agents            → Team, architect, implementer, reviewer,"
-  echo "                                     tester, researcher, computerUser"
+  echo "                                     tester, researcher, computerUser, brainstorm"
   echo "     2. boot evidence              → the host log's 'loading plugin' line, or the"
   echo "                                     newest v2-boot row in the workspace's"
   echo "                                     .git/opencode-team/trajectory/runs/*/steps.jsonl"

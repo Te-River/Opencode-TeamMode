@@ -17,9 +17,9 @@
  *
  * Contract kept from T3 (no sub-agent spawns a sub-agent):
  *   - `tm_join` executes ONLY for the team lead (ctx.agent check here, plus an
- *     explicit deny for the five specialists in agents.ts — the tm_* wildcard
+ *     explicit deny for the seven specialists in agents.ts — the tm_* wildcard
  *     would otherwise hand it to everyone);
- *   - the children it knows about are the five named specialists, never "team";
+ *   - the children it knows about are the seven named specialists, never "team";
  *   - everything it touches is parented to the calling session (parentID), and
  *     parentage is READ BACK from the host before an id is claimed — this module
  *     never assumes a session belongs to the caller.

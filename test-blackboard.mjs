@@ -338,7 +338,7 @@ assert.ok(
 assert.ok(leadPrompt.includes("BLACKBOARD WRITE FAILED"), "lead fallback rule")
 assert.equal(lead.mode, "primary", "team visible in Desktop switcher")
 assert.ok(cfg.command["team-run"].template.includes("Approval gate"), "team-run template updated")
-/* The picker lists Team and nothing else: the six specialists are all `mode: "subagent"`
+/* The picker lists Team and nothing else: the seven specialists are all `mode: "subagent"`
  * (src/agents.ts — Team is the only `mode: "primary"`), so a
  * command naming one of them in `agent:` could not run it in the main session at all.
  * Every specialist command therefore runs as the LEAD and opens with a dispatch order
@@ -365,7 +365,7 @@ for (const [name, a] of Object.entries(cfg.agent)) {
   assert.equal(a.system, undefined, name + ": no stray system field — the body IS the prompt")
   assert.ok(a.permission && typeof a.permission === "object", name + ": permission map present (becomes action/resource/effect triples)")
 }
-const EXPERTS = ["architect", "implementer", "reviewer", "tester", "researcher"]
+const EXPERTS = ["architect", "implementer", "reviewer", "tester", "researcher", "brainstorm"]
 /* T2.1 whitelist (as revised by the T2.1 review): edit/write granted only
  * to implementer + tester; bash granted to the execution roles
  * (implementer / reviewer / tester, plus the team lead) so npm test / tsc /
@@ -430,8 +430,19 @@ assert.equal(cfg.agent["implementer"].permission.tm_memory, "allow", "memory sto
 assert.equal(cfg.agent["Team"].permission.tm_ledger, undefined, "the ledger is NOT named in the matrix — v2-permissions grants tm_ledger by role name, so a second source of the rule would drift")
 assert.equal(cfg.agent["Team"].permission.question, "allow", "lead: question granted (batched blocking questions)")
 assert.equal(cfg.agent["implementer"].permission.question, "deny", "specialists: question denied (lead-only)")
-assert.equal(Object.keys(cfg.agent).length, 7, "exactly 7 agents injected")
+assert.equal(Object.keys(cfg.agent).length, 8, "exactly 8 agents injected")
 assert.equal(cfg.agent.computerUser.mode, "subagent", "ComputerUser is a subagent only — the lead dispatches it, the picker never shows it")
+assert.equal(cfg.agent.brainstorm.mode, "subagent", "Brainstorm is a subagent only — the lead dispatches it, the picker never shows it")
+assert.equal(cfg.agent.brainstorm.permission.edit, "deny", "Brainstorm is read-only — no edit grant")
+assert.equal(cfg.agent.brainstorm.permission.bash, "deny", "Brainstorm is read-only — no bash grant")
+assert.equal(cfg.agent.brainstorm.permission["tm_*"], "allow", "Brainstorm keeps the governed tm_* set")
+assert.equal(cfg.agent.brainstorm.permission.tm_webfetch, "deny", "Brainstorm has no web grant")
+assert.equal(cfg.agent.brainstorm.permission.tm_search, "deny", "Brainstorm has no search grant")
+assert.equal(cfg.agent.brainstorm.permission.browser, "deny", "Brainstorm has no browser grant")
+assert.ok(
+  cfg.agent.brainstorm.prompt.includes("deliberately wild option"),
+  "Brainstorm's prompt names the deliberately wild option",
+)
 assert.ok(
   cfg.agent.computerUser.prompt.includes("the only specialist allowed to drive the user's real desktop"),
   "ComputerUser's prompt states the monopoly explicitly",
@@ -483,6 +494,10 @@ assert.ok(leadPrompt.includes("FIXED MINIMUM PIPELINES"), "lead: pipeline minimu
 assert.ok(leadPrompt.includes("ANTI-SPLITTING"), "lead: anti-splitting rule")
 assert.ok(leadPrompt.includes("Discovery gate"), "lead: pre-implementation discovery (kept)")
 assert.ok(leadPrompt.includes("Brevity discipline"), "lead: <=5-line planning text")
+assert.ok(
+  leadPrompt.includes("| Open-ended ideation / option exploration | brainstorm (subagent) → then the fitting row |"),
+  "lead: the routing table carries a brainstorm dispatch row (no dead-end role)",
+)
 
 /* T3: delegation guidance + pre-commit hygiene (lead side) */
 assert.ok(leadPrompt.includes("## Delegation"), "lead: delegation section present")
@@ -569,7 +584,7 @@ assert.ok(leadPrompt.includes("No fifth section"), "lead: the four sections are 
   // the bare section names (the shared sentence lists them with slashes, not colons).
   const specialistLabels = ["已落盘", "未开始", "验证", "提交与发布"]
   const specialists = Object.entries(cfg2.agent).filter(([n]) => n.toLowerCase() !== "team")
-  assert.equal(specialists.length, 6, "six specialist prompts were scanned (a vacuous loop is not a pass)")
+  assert.equal(specialists.length, 7, "seven specialist prompts were scanned (a vacuous loop is not a pass)")
   for (const [name, a] of specialists) {
     const p = String(a.prompt ?? "")
     assert.ok(p.includes("## Truncation handoff"), `${name}: the stop handoff section is appended`)
@@ -669,12 +684,12 @@ console.log("4d. the v2 projection ON DISK — a retired name may not survive th
     const md = ["agents", "commands"].flatMap((sub) =>
       fs.readdirSync(path.join(genRoot, sub)).map((f) => path.join(genRoot, sub, f)),
     )
-    assert.equal(md.length, 13, "the generator wrote 7 roles + 6 commands (a vacuous scan is not a pass)")
+    assert.equal(md.length, 14, "the generator wrote 8 roles + 6 commands (a vacuous scan is not a pass)")
     for (const file of md) {
       const hit = bannedHit(fs.readFileSync(file, "utf8"))
       assert.ok(!hit, `${path.basename(file)}: the generated markdown on disk never names a retired tool (${hit ?? ""})`)
     }
-    console.log("   OK (13 generated .md files scanned for the DERIVED retired set + `task tool`)")
+    console.log("   OK (14 generated .md files scanned for the DERIVED retired set + `task tool`)")
   } finally {
     fs.rmSync(genRoot, { recursive: true, force: true, maxRetries: 3 })
   }
@@ -1008,8 +1023,12 @@ let BRAINSTORM_PINNED = 0
   A(sec.includes("a lot of tokens and time"), "lead: the offer states the real price — a lot of tokens and time")
   A(sec.includes("deliberately wild option"), "lead: one bounded candidate is the deliberately wild option")
   A(
-    sec.includes("Yes → run the round; no → plan directly"),
+    sec.includes("Yes → run the round; no → proceed"),
     "lead: the ask has an explicit yes/no branch — no silent default",
+  )
+  A(
+    sec.includes("or a substantial answer") && sec.includes("a one-line question"),
+    "lead: SCOPE — plan-needing asks and substantial answers trigger the offer; a one-line question does not",
   )
   A(sec.includes("ask → brainstorm → align"), "lead: ORDER starts with the ask before brainstorm → align")
 }
@@ -1141,7 +1160,7 @@ let NOBG_PINNED = 0
   const SEC = "## No background execution (hard rule)"
   const BAN = "Never pass `background: true` to any tool"
   const specialists = Object.entries(cfg2.agent).filter(([n]) => n.toLowerCase() !== "team")
-  A(specialists.length === 6, `8e: six specialist roles expected, found ${specialists.length} — the ban must reach every one`)
+  A(specialists.length === 7, `8e: seven specialist roles expected, found ${specialists.length} — the ban must reach every one`)
   for (const [name, a] of specialists) {
     const p = flat(a.prompt)
     A(p.includes(SEC), `${name}: the no-background section is present`)
@@ -1322,7 +1341,7 @@ assert.ok(teamRun.includes("update AGENTS.md"), "team-run: docs sync step")
 assert.ok(teamRun.includes("TTL sweeper"), "team-run: TTL-only cleanup")
 assert.ok(cfg.command["team-review"].template.includes("Dimension"), "team-review: dimension selector")
 
-console.log("4. loader contract + definition surface: OK (v2-only export, 7 agents, 6 commands, note TTL)")
+console.log("4. loader contract + definition surface: OK (v2-only export, 8 agents, 6 commands, note TTL)")
 console.log("5. v1.4.7 contract: OK (routing, approval gate, skeleton, hybrid board, adaptive review, static verify)")
 console.log("6. opt-out default-agent promotion + triage/boundaries: OK")
 console.log("7. TTL-only reclamation + session-partitioned boards: OK")
@@ -1447,7 +1466,7 @@ console.log("\n8. board-write call shape (A5) + write-capable wording (A8)")
       "src/agents.ts: role comments name TM_TOOLS rather than a hand-written count")
     assert.match(sources["src/agents.ts"], /const TM_TOOLS = \[/, "src/agents.ts: TM_TOOLS is the single source the comments can point at")
   }
-  console.log("   OK (catalog shape + guard in all seven roles and the board note, v1 call shape intact, no tool-less overstatement left)")
+  console.log("   OK (catalog shape + guard in all eight roles and the board note, v1 call shape intact, no tool-less overstatement left)")
 }
 
 /* The computer-use install contract lives in docs/installation-v2.md, and that page

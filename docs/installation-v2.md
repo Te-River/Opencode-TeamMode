@@ -14,7 +14,7 @@
 >
 > 如果你的宿主是 OpenCode 2.x，请看本页而不是 `installation.md`：2.x 的插件**可以在 setup
 > 里注册** agent 和命令（`ctx.agent.transform` / `ctx.command.transform`，2.4.5 实测创建后
-> `ctx.agent.get` 能读回），但七个角色和六条 `/team-*` 命令仍以**配置文件**的形式由本包生成：
+> `ctx.agent.get` 能读回），但八个角色和六条 `/team-*` 命令仍以**配置文件**的形式由本包生成：
 > 权限矩阵只有写在文件里才是显式、可评审的，而 runtime 注册的 agent 能否活过配置目录合并、
 > 进入真实请求尚未验证；v1 的几处机制在 v2 上根本没有对应物。`installation.md` 讲的是 1.18.x 在 **1.6.x 时代 v1 包**下的
 > 装法：`server` 人格此后已被删除，本包现在只导出 `{id, setup}`，而 1.18.x 宿主根本不读
@@ -41,7 +41,7 @@ installs the package itself):
 
 ```bash
 opencode plugin add "@te-river/opencode-team-mode@latest"
-node <pkg>/scripts/gen-v2-config.mjs   # 7 roles + 6 commands → ~/.config/opencode
+node <pkg>/scripts/gen-v2-config.mjs   # 8 roles + 6 commands → ~/.config/opencode
 opencode service restart               # not `opencode reload` (#57719); then "default_agent": "Team" (Step 3)
 ```
 
@@ -97,7 +97,7 @@ about them are said rather than implied:
 
 | | OpenCode 1.18.x | OpenCode 2.x |
 |---|---|---|
-| The seven roles | injected by the plugin at boot — the 1.6.x-era v1 package shipped **six**; `computerUser`, the seventh, is a v2-line role | `~/.config/opencode/agents/*.md`, written by the generator below — a plugin cannot add an agent |
+| The eight roles | injected by the plugin at boot — the 1.6.x-era v1 package shipped **six**; `computerUser` and `brainstorm`, the seventh and eighth, are v2-line roles | `~/.config/opencode/agents/*.md`, written by the generator below — a plugin cannot add an agent |
 | The six `/team-*` commands | injected by the plugin | `~/.config/opencode/commands/*.md`, same generator |
 | Default agent | filled only if the user left it alone | **the installer writes `default_agent: "Team"`** — the 2.1.x plugin ctx has no `agent.default` at all (`typeof === "undefined"`), so a plugin cannot promote anything, and the boot row reports which role the installer named (`agents_default: installer:Team` / `installer:other`); `default_agent` in config is the checkable part. Opt out with `{ "package": "@te-river/opencode-team-mode@latest", "options": { "defaultAgent": false } }` in `plugins` — the object form, not the 1.x tuple (measured 2026-10-06: a tuple is rejected with `path=$.plugins.1 kind=invalid`, the object form is delivered) |
 | Non-blocking commands | `tm_pty` — **removed with v1 support** | **not registered at all** — the v2 plugin context has no pty domain, so the tool could only ever report its own missing seam. Run a slow step as its own `shell` call (one per call, each with its own `timeout`) and tee the output to a log you can read back |
@@ -126,7 +126,7 @@ above). Both continue at Step 2 and end at the same Step 4 checks.
 
 ```bash
 opencode plugin add "@te-river/opencode-team-mode@latest"
-node <pkg>/scripts/gen-v2-config.mjs        # 7 roles + 6 commands into ~/.config/opencode
+node <pkg>/scripts/gen-v2-config.mjs        # 8 roles + 6 commands into ~/.config/opencode
 # Step 3: write "default_agent": "Team" — LAST, once the role files exist
 opencode service restart
 ```
@@ -214,7 +214,7 @@ returning cleanly is not evidence the plugin loaded.
 3. Generate the roles and commands (Step 2). A 2.x plugin *can* register agents at
    runtime, but this package's contract is the generated files (explicit permissions; whether
    runtime registration survives the config-directory merge is unverified), so without these
-   thirteen files (7 roles + 6 commands) Team does not exist however well the plugin loaded.
+   fourteen files (8 roles + 6 commands) Team does not exist however well the plugin loaded.
 4. Set `default_agent: "Team"` **last** (Step 3) — a default naming agents that are not on
    disk makes the host fall back to `build` silently.
 5. Verify, in this order, and report what you actually saw. **Every check here is
@@ -242,7 +242,7 @@ returning cleanly is not evidence the plugin loaded.
    npm or from a local path — the Extensions panel cannot tell them apart (a loader file
    named `team-mode.js` and a directory whose plugin id is `@te-river/opencode-team-mode` print identically).
 
-### Step 2 — Generate the seven roles and the six commands
+### Step 2 — Generate the eight roles and the six commands
 
 This is the step 2.x exists for and the v1 installer never needed. Run the generator
 that ships **inside the installed package** — never copy the markdown by hand, or the
@@ -259,8 +259,8 @@ node …/scripts/gen-v2-config.mjs --print
 node …/scripts/gen-v2-config.mjs --dir ~/.config/opencode
 ```
 
-Expected output: `共 13 个文件（角色 7 + 命令 6）` — the generator projects every key of
-the `agents` export, and `computerUser` is the seventh role. It is idempotent — re-running
+Expected output: `共 14 个文件（角色 8 + 命令 6）` — the generator projects every key of
+the `agents` export, and `computerUser` and `brainstorm` are the seventh and eighth roles. It is idempotent — re-running
 writes nothing and prints `已是最新`. A file it did not generate (no marker) is
 **refused**, not overwritten, so your own `agents/Team.md` survives; `--force` overrides that.
 
@@ -334,8 +334,8 @@ they disagree on purpose (measured 2026-12-05 on host 2.4.5):
    @te-river/opencode-team-mode/dist/index.js`; our own `v2-boot` row carries
    `plugin_version`. Either is the running copy — a config entry, a `list` line or a cache
    directory only says what is on disk.
-4. `ls ~/.config/opencode/agents` shows the **seven** role files (`Team`, `architect`,
-   `implementer`, `reviewer`, `tester`, `researcher`, `computerUser`). The picker itself
+4. `ls ~/.config/opencode/agents` shows the **eight** role files (`Team`, `architect`,
+   `implementer`, `reviewer`, `tester`, `researcher`, `computerUser`, `brainstorm`). The picker itself
    lists `Team` only — every specialist is `mode: subagent`, so it runs in a child session
    rather than appearing as a picker entry. `opencode agents` prints the whole set.
    Re-running the generator reclaims `skills/team-*` directories a previous version created — only entries carrying our marker are deleted, your own skills are kept.
@@ -623,7 +623,7 @@ On the desktop, **Settings › Extensions › Plugins** can switch a plugin's de
 
 | Symptom | Cause and move |
 |---|---|
-| The seven role files are not under `~/.config/opencode/agents` | Step 2 never ran, or ran against a different `--dir`. `ls ~/.config/opencode/agents` — and note the picker itself only ever shows `Team`: the six specialists are `mode: subagent`, so "a specialist is missing" is a missing FILE, never a missing picker entry |
+| The eight role files are not under `~/.config/opencode/agents` | Step 2 never ran, or ran against a different `--dir`. `ls ~/.config/opencode/agents` — and note the picker itself only ever shows `Team`: the seven specialists are `mode: subagent`, so "a specialist is missing" is a missing FILE, never a missing picker entry |
 | The default silently became `build` | `default_agent` names an agent that does not exist — re-run Step 2, then Step 3 |
 | A hand-written `agents/Team.md` was not updated | By design: the generator refuses files it did not create. Move yours aside, or pass `--force` |
 | The picker shows the lead as `team`, or Team is not the default | The host takes an agent's ID from the FILE NAME. A machine that ever carried the pre-1.7 `team.md` registers the lead as `team`, while the installer writes `default_agent: "Team"` — and the documented behaviour for a default naming an agent it cannot find is a silent fall back to `build`. **Fixed in 1.7.2**: the generator renames a case-only entry it has proven is the same file to the canonical spelling. On 1.7.1 or older a re-run does NOT fix it (a write through `Team.md` keeps the old spelling on Windows) — rename by hand in two steps: `team.md` → `Team.md` |
@@ -650,7 +650,7 @@ On the desktop, **Settings › Extensions › Plugins** can switch a plugin's de
 
 ```bash
 opencode plugin add "@te-river/opencode-team-mode@latest"
-node <pkg>/scripts/gen-v2-config.mjs   # 7 角色 + 6 命令 → ~/.config/opencode
+node <pkg>/scripts/gen-v2-config.mjs   # 8 角色 + 6 命令 → ~/.config/opencode
 opencode service restart               # 不要用 `opencode reload`（#57719）；再写 "default_agent": "Team"（第 3 步）
 ```
 
@@ -688,7 +688,7 @@ opencode service restart
 
 | | OpenCode 1.18.x | OpenCode 2.x |
 |---|---|---|
-| 七个角色 | 插件启动时注入——1.6.x 时代的 v1 包发的是**六个**，第七个 `computerUser` 是 v2 线才有的角色 | `~/.config/opencode/agents/*.md`，由下面的生成器写出——插件没有"造 agent"的接口 |
+| 八个角色 | 插件启动时注入——1.6.x 时代的 v1 包发的是**六个**，第七、第八个 `computerUser` 与 `brainstorm` 是 v2 线才有的角色 | `~/.config/opencode/agents/*.md`，由下面的生成器写出——插件没有"造 agent"的接口 |
 | 六条 `/team-*` 命令 | 插件注入 | 同一个生成器写 `commands/*.md` |
 | 默认 agent | 只在用户没动过时补位 | **由安装器写 `default_agent: "Team"`**——2.1.x 插件 ctx 根本没有 `agent.default`（`typeof === "undefined"`），插件提不了默认；启动行会报安装器写的是谁（`agents_default: installer:Team` / `installer:other`），配置里的 `default_agent` 才是可核对的那一条。退出方式：`plugins` 里写 `{ "package": "@te-river/opencode-team-mode@latest", "options": { "defaultAgent": false } }`——必须是对象形状，不是 1.x 的元组（2026-10-06 实测：元组被拒 `path=$.plugins.1 kind=invalid`，对象形状能送达） |
 | 读文件 / 搜代码 / 跑命令 | `tm_read` / `tm_grep` / `tm_bash`——**已随 v1 支持一起移除** | 宿主的 `read` / `grep` / `glob` / `shell`，**治理照旧**：超大结果照样在 `tool.execute.after` 被卸载成预览 + 句柄，跨出项目的路径走宿主自己的 `external_directory` 权限（v1 是硬拒，v2 是弹窗） |
@@ -717,7 +717,7 @@ OpenCode 2.x（桌面版或 CLI），以及 PATH 上可用的 Node.js（插件�
 
 ```bash
 opencode plugin add "@te-river/opencode-team-mode@latest"
-node <pkg>/scripts/gen-v2-config.mjs        # 7 角色 + 6 命令写进 ~/.config/opencode
+node <pkg>/scripts/gen-v2-config.mjs        # 8 角色 + 6 命令写进 ~/.config/opencode
 # 第 3 步：写 "default_agent": "Team"——最后写，在角色文件已存在之后
 opencode service restart
 ```
@@ -789,7 +789,7 @@ Git 支持托管简写（`github:acme/plugin#main`）、HTTPS 与 SSH（私有�
    就写在那里）。别人家的条目一条都不许动，注释保留，`)`/`]` 前不要留悬挂逗号——宿主容忍它，
    下一个手工编辑的人未必容忍。
 3. 生成角色与命令（第 2 步）。2.x 的插件能在 runtime 注册 agent，但本包的契约是生成出来的文件
-   （权限显式可评审；runtime 注册能否活过配置目录合并尚未验证），所以这十三个文件（7 角色 + 6 命令）不在，
+   （权限显式可评审；runtime 注册能否活过配置目录合并尚未验证），所以这十四个文件（8 角色 + 6 命令）不在，
    Team 就不存在，插件加载得再好也没用。
 4. 最后一步才写 `default_agent: "Team"`（第 3 步）——默认值指向不存在的 agent 会让宿主
    静默退回 `build`。
@@ -813,7 +813,7 @@ Git 支持托管简写（`github:acme/plugin#main`）、HTTPS 与 SSH（私有�
 6. 明确说清你留下的是哪种写法、包来自 npm 还是本地路径 —— 扩展面板分不出来：一个叫
    `team-mode.js` 的 loader 文件，和一个插件 id 恰好是 `@te-river/opencode-team-mode` 的目录条目，显示出来一模一样。
 
-### 第 2 步 — 生成七个角色和六条命令
+### 第 2 步 — 生成八个角色和六条命令
 
 这一步就是 2.x 存在、而 v1 安装脚本从不需要的那件事。请运行**已安装包里**自带的那个生成器
 ——不要手抄 markdown，否则生成出去的配置文件和 `dist/agents.js` 真正导出的提示词会悄悄分叉（v1 那条注入路径已经不存在了，没有第二个地方可以对照）：
@@ -827,8 +827,8 @@ node …/scripts/gen-v2-config.mjs --print
 node …/scripts/gen-v2-config.mjs --dir ~/.config/opencode
 ```
 
-期望输出 `共 13 个文件（角色 7 + 命令 6）`——生成器投影的是 `agents` 导出的每一个键，第七个角色就是
-`computerUser`。它是幂等的：再跑一次什么都不写，只报
+期望输出 `共 14 个文件（角色 8 + 命令 6）`——生成器投影的是 `agents` 导出的每一个键，第七、第八个角色是
+`computerUser` 与 `brainstorm`。它是幂等的：再跑一次什么都不写，只报
 `已是最新`。不是它生成的文件（没有标记）会被**拒绝覆盖**，所以你自己手写的
 `agents/Team.md` 安全；要强行覆盖才用 `--force`。
 
@@ -889,8 +889,8 @@ opencode plugin list --builtin                                # 本地装的是�
    `msg="loading plugin" id=<我们的条目> entrypoint=file:///…/<时间戳>/node_modules/
    @te-river/opencode-team-mode/dist/index.js`；我们自己的 `v2-boot` 行带着 `plugin_version`。
    这两处才是正在运行的副本——配置条目、`list` 的一行、缓存目录只说明磁盘上有什么。
-4. `ls ~/.config/opencode/agents` 里应有**七个**角色文件（`Team`、`architect`、`implementer`、
-   `reviewer`、`tester`、`researcher`、`computerUser`）。选择器本身只列 `Team`——六个专家都是
+4. `ls ~/.config/opencode/agents` 里应有**八个**角色文件（`Team`、`architect`、`implementer`、
+   `reviewer`、`tester`、`researcher`、`computerUser`、`brainstorm`）。选择器本身只列 `Team`——七个专家都是
    `mode: subagent`，它们在子会话里运行，不会成为选择器条目；`opencode agents` 打出来的是全集。
    重跑生成器会回收旧版本生成的 `skills/team-*` 目录（带我们 marker 的才会删，用户自己的技能保留）。
 5. 配置，从磁盘回读：`opencode.json` + `opencode.jsonc` 两个文件里指向本包的条目加起来
@@ -1118,7 +1118,7 @@ env 文件的**路径**红线不被它关掉——`.env` / shell rc 家族在任
 
 | 现象 | 原因与处置 |
 |---|---|
-| `~/.config/opencode/agents` 下没有那七个角色文件 | 第 2 步没跑，或者 `--dir` 指到了别处。`ls ~/.config/opencode/agents`——另外记住：选择器本来就只显示 `Team`，六个专家都是 `mode: subagent`，所以"少了某个专家"看的是文件在不在，不是选择器里有没有 |
+| `~/.config/opencode/agents` 下没有那八个角色文件 | 第 2 步没跑，或者 `--dir` 指到了别处。`ls ~/.config/opencode/agents`——另外记住：选择器本来就只显示 `Team`，七个专家都是 `mode: subagent`，所以"少了某个专家"看的是文件在不在，不是选择器里有没有 |
 | 默认 agent 悄悄变成 `build` | `default_agent` 指向了一个不存在的角色——重跑第 2 步，再做第 3 步 |
 | 手写的 `agents/Team.md` 没被更新 | 这是设计：生成器拒绝覆盖不是它生成的文件。把你的文件挪开，或显式加 `--force` |
 | 选择器里领队显示成 `team`，或者 Team 不是默认 | 宿主按**文件名**取 agent id。机器上只要曾经有过 1.7 之前的 `team.md`，领队就以 `team` 注册，而安装器写的是 `default_agent: "Team"`——按文档，默认值指向一个找不到的 agent 时会**静默回退 build**。**1.7.2 已修**：生成器会把"已确认是同一个文件、仅大小写不同"的条目标成规范拼写。1.7.1 及更早版本重跑**修不好**（Windows 上从 `Team.md` 写入会保留旧拼写），需要手工两步改名：`team.md` → `Team.md` |

@@ -6,7 +6,7 @@
 [![npm downloads](https://img.shields.io/npm/dm/@te-river/opencode-team-mode.svg)](https://www.npmjs.com/package/@te-river/opencode-team-mode)
 [![license](https://img.shields.io/npm/l/@te-river/opencode-team-mode.svg)](./LICENSE)
 
-> 🤝 **Your OpenCode just hired a team.** Seven roles — a Lead, an Architect, an Implementer, a Reviewer, a Tester, a Researcher and a **ComputerUser** (dispatched only when a desktop-control MCP is present) — with governed tools, structured handoffs and a plan-first approval gate. One plugin, no files to copy.
+> 🤝 **Your OpenCode just hired a team.** Eight roles — a Lead, an Architect, an Implementer, a Reviewer, a Tester, a Researcher, a **ComputerUser** (dispatched only when a desktop-control MCP is present) and a **Brainstorm** (opens an open question up before the team commits) — with governed tools, structured handoffs and a plan-first approval gate. One plugin, no files to copy.
 
 > 💡 **Best for medium-to-large projects.** The governance layer (approval gate, context offload, tool allowlists) is an asset once a codebase has real surface area — and mostly overhead on tiny scripts and one-off questions. Use it where the work is.
 
@@ -36,7 +36,7 @@
 
 ```bash
 opencode plugin add "@te-river/opencode-team-mode@latest"
-node <pkg>/scripts/gen-v2-config.mjs   # 7 roles + 6 commands
+node <pkg>/scripts/gen-v2-config.mjs   # 8 roles + 6 commands
 opencode service restart               # not `opencode reload` (#57719); then "default_agent": "Team" (step 2 below)
 ```
 
@@ -56,7 +56,7 @@ Verify without creating a session (never `opencode run`): `opencode plugin list 
 > Install the OpenCode plugin @te-river/opencode-team-mode. This package supports **OpenCode 2.x
 > only** — the 1.18.x personality was removed in the 1.7.0 line. Follow
 > https://raw.githubusercontent.com/Te-River/Opencode-TeamMode/main/docs/installation-v2.md
-> (a 2.x plugin *can* register agents at runtime, but this package still ships the seven roles and six `/team-*` commands as generated files — the permission matrix is explicit there, and runtime registration surviving the config merge is unverified — so the generator step in that guide is not optional.) Then run its verification checks — they must be
+> (a 2.x plugin *can* register agents at runtime, but this package still ships the eight roles and six `/team-*` commands as generated files — the permission matrix is explicit there, and runtime registration surviving the config merge is unverified — so the generator step in that guide is not optional.) Then run its verification checks — they must be
 > session-free: do NOT run `opencode run` or start a new session (that leaves empty sessions in the user's
 > list); verify by reading the boot log/trajectory after a service restart instead.
 > If a URL is unreachable — common on mainland-China networks — retry with the mirror prefix
@@ -74,7 +74,7 @@ Verify without creating a session (never `opencode run`): `opencode plugin list 
 > version at startup and every 24 h (a version that fails to load leaves the old one running and installed);
 > opencode plugin update "@te-river/opencode-team-mode@latest" also upgrades it by hand.
 > The prompts and permission triples live in the generated files, so after any release that changed them
-> you MUST re-run node <pkg>/scripts/gen-v2-config.mjs to regenerate the seven roles and six /team-* commands.
+> you MUST re-run node <pkg>/scripts/gen-v2-config.mjs to regenerate the eight roles and six /team-* commands.
 > The installer (scripts/install.ps1 / install.sh) still does the whole job and is the only path that carries
 > migrations: it replaces (never appends) the plugin entry, rewrites + reads back default_agent, and regenerates
 > the role files.
@@ -117,11 +117,11 @@ Under the table sits the workflow discipline: deterministic routing, a ≤30-lin
 **1 · Install.** Paste the [TL;DR](#tldr--skip-the-docs) block, run an installer, or follow [docs/installation-v2.md](./docs/installation-v2.md) by hand. Two things decide whether it works:
 
 - The key is **`plugins` (plural)**, and a 2.x entry is a string or `{ "package": …, "options": { … } }`. Entries across config files are **applied lowest→highest rather than replacing one another**, so keep exactly one Team entry — writing ours into both `opencode.json` and `opencode.jsonc` loads the plugin twice.
-- A 2.x plugin **can** register agents at runtime (`ctx.agent.transform`; `editor.update` is an upsert, and 2.4.5 measured create → `ctx.agent.get` read-back), but this package still ships the seven roles and six `/team-*` commands as generated files: their permission matrix is explicit and reviewable there, and whether a runtime-registered agent survives the config-directory merge into the real request is unverified. `node <pkg>/scripts/gen-v2-config.mjs` writes them into the config directory (`agents/`, `commands/`). The installer does this; doing it by hand means doing this.
+- A 2.x plugin **can** register agents at runtime (`ctx.agent.transform`; `editor.update` is an upsert, and 2.4.5 measured create → `ctx.agent.get` read-back), but this package still ships the eight roles and six `/team-*` commands as generated files: their permission matrix is explicit and reviewable there, and whether a runtime-registered agent survives the config-directory merge into the real request is unverified. `node <pkg>/scripts/gen-v2-config.mjs` writes them into the config directory (`agents/`, `commands/`). The installer does this; doing it by hand means doing this.
 
 Then restart with `opencode service restart` (or quit Desktop from the tray, not just the window). A restart is safe mid-session: the conversation survives, only an in-flight tool call is aborted.
 
-**2 · Team is your default.** The installer writes `default_agent: "Team"` **last**, after the role files exist — a default naming a missing agent silently falls back to `build`, which is why the order matters and why boot reports what it found. Team is the picker's default; the six specialists run as subagents (dispatched by the Lead) and do not appear in the picker. The `/team-*` commands run as Team and dispatch the named specialist.
+**2 · Team is your default.** The installer writes `default_agent: "Team"` **last**, after the role files exist — a default naming a missing agent silently falls back to `build`, which is why the order matters and why boot reports what it found. Team is the picker's default; the seven specialists run as subagents (dispatched by the Lead) and do not appear in the picker. The `/team-*` commands run as Team and dispatch the named specialist.
 
 **3 · Ask.** `/team-run <task>`, or `@team <task>`. If the run needs ≥2 dispatches you get a ≤30-line plan first and it waits for your approval.
 
@@ -141,7 +141,7 @@ opencode service restart
 All of it is outside this repo; the installer prints what it changed and reads the value back:
 
 - **Config entry** → `~/.config/opencode/opencode.jsonc` (created if missing; our entry is reclaimed from `opencode.json` — the two files merge, so exactly one Team entry is kept) — until you delete the line.
-- **Seven roles + six commands** → `~/.config/opencode/agents/*.md` and `~/.config/opencode/commands/*.md`, generated from the installed package (a 2.x plugin could register them at runtime, but the files are the contract — explicit permissions, and runtime registration's survival through the config merge is unverified — so this step is not optional).
+- **Eight roles + six commands** → `~/.config/opencode/agents/*.md` and `~/.config/opencode/commands/*.md`, generated from the installed package (a 2.x plugin could register them at runtime, but the files are the contract — explicit permissions, and runtime registration's survival through the config merge is unverified — so this step is not optional).
 - **Default agent** → `default_agent: "Team"` written last, after the role files exist, and read back from disk.
 - **Not touched:** the host's npm cache and `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS` — 2.x runs background sub-agents natively (host **2.3.0** made background the default, and the installer's 2.x path never sets the flag), so no env flag is needed on the tested **2.4.x** host line.
 - **Undo:** delete the `plugins` line (optionally the generated `agents/` / `commands/` files) and restart.
@@ -161,8 +161,9 @@ All of it is outside this repo; the installer prints what it changed and reads t
 | 🧪 **Tester** | Test engineer | Real edge-case tests, static verification, UI verification through the host's `browser_*` tools |
 | 🔎 **Researcher** | Knowledge finder | Local repo first, then the web — one of the two network roles |
 | 🖱️ **ComputerUser** | Desktop operator | Only when a computer-use MCP is installed: drives **one named window**, screenshots before acting, reports the verdict instead of assuming the click landed |
+| 🧠 **Brainstorm** | Ideation specialist | An open question to think through: up to 3 genuinely different options (one deliberately wild) with costs, consequences, assumptions and unknowns, then a recommendation — read-only, no edits |
 
-Grants follow the job, not seniority: Lead `task / edit / write / shell / question`, Implementer and Tester `edit / write / shell`, Reviewer `shell` only, Architect, Researcher and ComputerUser **nothing** beyond the governed tools; the desktop MCP itself is gated to Lead and ComputerUser. Only the Lead dispatches — no specialist can spawn a specialist.
+Grants follow the job, not seniority: Lead `task / edit / write / shell / question`, Implementer and Tester `edit / write / shell`, Reviewer `shell` only, Architect, Brainstorm, Researcher and ComputerUser **nothing** beyond the governed tools; the desktop MCP itself is gated to Lead and ComputerUser. Only the Lead dispatches — no specialist can spawn a specialist.
 
 Slash commands map onto the same specialists: `/team-plan` (Architect), `/team-implement` (Implementer), `/team-review` (Reviewer), `/team-test` (Tester), `/team-research` (Researcher), `/team-run` (Team Lead).
 
@@ -174,7 +175,7 @@ Slash commands map onto the same specialists: `/team-plan` (Architect), `/team-i
 
 **1.9.8 — the enforcement batch.** Everything below is a shipped fact; each bullet names what a pre-1.9.8 build did.
 
-- **The six specialists may no longer background their own work.** Three layers: a `SHARED_RULES` hard rule for every specialist, a self-awareness clause in the Lead's Delegation section, and a hard guard that rewrites a truthy `background` on a non-lead call to `false` and lets the call run in the foreground — enforcement, not a failure (the Lead is exempt: its own background wake-ups do come back). The mechanism: once a child settles, a later background wake-up reaches neither it nor the Lead, so the result would have no receiver. Every rewrite lands in `tm_stats` as `bg_forced_foreground`.
+- **The seven specialists may no longer background their own work.** Three layers: a `SHARED_RULES` hard rule for every specialist, a self-awareness clause in the Lead's Delegation section, and a hard guard that rewrites a truthy `background` on a non-lead call to `false` and lets the call run in the foreground — enforcement, not a failure (the Lead is exempt: its own background wake-ups do come back). The mechanism: once a child settles, a later background wake-up reaches neither it nor the Lead, so the result would have no receiver. Every rewrite lands in `tm_stats` as `bg_forced_foreground`.
 - **`envProtect: "off"` no longer lifts the env-file path red line** (`65f738f` + `3df9c2e`). `off` now governs only R6's fine-grained ask face + extra-deny; the `.env` / shell-rc family stays denied under every value, for `read` / `write` / `edit` / `glob` / `grep` and for env-file-bearing input fields — and the shipped refusal text says so verbatim. Releases before 1.9.8 let `off` short-circuit the path faces: that was a bug, now fixed.
 - **A computer-use upgrade takes one restart — and one restart is the floor** (`b3393a3`). Each version installs into its own versioned directory, so no running file is replaced and the install completes while OpenCode is up; the one restart is only what lets the host load the new MCP command. The 1.9.7 and earlier installers did the in-place `uv tool install --force` two-pass dance (history).
 - **The plugin no longer gates the host's built-in browser.** The 2026-11-07 user decision deleted `v2-browser-gate.ts` whole. **Accepted and stated consequence:** a role offered the `browser_*` catalog can reach cloud-metadata and private-space addresses through the browser — no interception, and no dialog (2.x gives a plugin none). What stays: `tm_webfetch` / `tm_search`'s own address red lines, the permission matrix's role visibility, and snapshot capping-keeping-addressing in `v2-offload`.
@@ -217,9 +218,9 @@ Sub-agents cannot message each other live, so coordination is a **structured rep
 | `tm_ledger` | The Lead's task ledger in the host's `ctx.storage` — 2.x gives a plugin no `todowrite`. | Lead only |
 | `tm_goal` | Reads the host's goal; forwards set / pause / resume / clear to `/goal`. **已提交 ≠ 已生效.** | read: every role · write: Lead only |
 
-**There is no plugin-side dispatcher.** `tm_dispatch` was removed (this sentence is history, not a current option): a child a plugin creates is a session you can neither open from a card nor stop from the interface. Delegation goes through the host's own `task` — for the Lead, `{ background: true }` is the standard shape (the plugin forces it), the card is visible and stoppable in the host, and `tm_join` is the collect side. Since **1.9.8** the six specialists may not background their own work: a truthy `background` on a non-lead call is rewritten to `false` and the call proceeds in the foreground — enforcement, not a failure, because once a child settles, its later background wake-up reaches neither side, so the result would have no receiver.
+**There is no plugin-side dispatcher.** `tm_dispatch` was removed (this sentence is history, not a current option): a child a plugin creates is a session you can neither open from a card nor stop from the interface. Delegation goes through the host's own `task` — for the Lead, `{ background: true }` is the standard shape (the plugin forces it), the card is visible and stoppable in the host, and `tm_join` is the collect side. Since **1.9.8** the seven specialists may not background their own work: a truthy `background` on a non-lead call is rewritten to `false` and the call proceeds in the foreground — enforcement, not a failure, because once a child settles, its later background wake-up reaches neither side, so the result would have no receiver.
 
-**Browser and network grants.** Interactive browsing is the host's `browser_*` catalog — the plugin stopped policing it with the 2026-11-07 decision that deleted `v2-browser-gate.ts`; who is offered the catalog at all stays the permission matrix's call. The Tester carries it for UI verification of your project; open web belongs to the Lead and the Researcher. Architect, Implementer and Reviewer have **no network grant** — a web question there is reported as a gap, never simulated. A host with no browser catalog (CLI / standalone) has no browser at all, and the agent says so.
+**Browser and network grants.** Interactive browsing is the host's `browser_*` catalog — the plugin stopped policing it with the 2026-11-07 decision that deleted `v2-browser-gate.ts`; who is offered the catalog at all stays the permission matrix's call. The Tester carries it for UI verification of your project; open web belongs to the Lead and the Researcher. Architect, Implementer, Reviewer and Brainstorm have **no network grant** — a web question there is reported as a gap, never simulated. A host with no browser catalog (CLI / standalone) has no browser at all, and the agent says so.
 
 ---
 
@@ -228,7 +229,7 @@ Sub-agents cannot message each other live, so coordination is a **structured rep
 An **optional** MCP server (`computeruse`, off by default, shipped as its own
 [release asset](https://github.com/Te-River/Opencode-TeamMode/releases/tag/computeruse-v0.0.9))
 that lets `Team` (the lead) and the **ComputerUser** specialist take screenshots and drive the
-mouse/keyboard. `researcher`, `tester`, `architect`, `implementer` and `reviewer` are turned away
+mouse/keyboard. `researcher`, `tester`, `architect`, `implementer`, `reviewer` and `brainstorm` are turned away
 at **three** layers — because the first one we built turned out to be a no-op on a live host:
 ① `permission.evaluate`, which the host **does** fire for MCP tools
 (`action=computeruse_control_status`, measured) and where a denied role is answered with
@@ -297,7 +298,7 @@ Every tool call runs under one pipeline. Under it sit the guards, and **each can
 - **Offload:** three outcomes, not two — offload (payload + preview + handle), **cap keeping addressing** (a browser snapshot keeps every `[ref=…]` line, drops prose, 1200-token budget), **cap keeping tables** (a report keeps its rows, 1600-token budget). A table with a row missing is not smaller, it is broken.
 - **Context pruning:** past 70% of the window a settled body becomes a one-line pointer — but only after it was offloaded, so the stub carries a real `tm_fetch` handle. Reply skeleton, GOAL/ACCEPTANCE, provenance, system messages and the board note are never cut.
 - **Retries:** a throttle is classified by name and text, then answered per request — 5s / 10s / 20s / 40s / 60s, never shared across requests; the host's own countdown wins when it has one. A hard quota is the billing family only and names no wait.
-- **Scope:** every hook fires for every session on the host, so each layer asks "is this one of our seven roles?" first. `build`, `plan` and your own agents stay exactly as a fresh install leaves them; calls whose owner was not identified are left alone and **counted**, and `tm_stats` prints 作用域: 我们 · 他人 · 未判定.
+- **Scope:** every hook fires for every session on the host, so each layer asks "is this one of our eight roles?" first. `build`, `plan` and your own agents stay exactly as a fresh install leaves them; calls whose owner was not identified are left alone and **counted**, and `tm_stats` prints 作用域: 我们 · 他人 · 未判定.
 
 > ⚠️ **When you approve the host's own dialog, pick "once" — not "always".** Verified live: "always" records a far broader rule than the command you saw (approving `Get-ChildItem env:PATH` stores `Get-ChildItem *`), and one saved web rule answers for **every agent session in that project**. The reply says which path let a page in — static allowlist, the dialog you just answered, or a saved rule that answered in milliseconds — because an agent that cannot tell them apart reports "no dialog" as "that site is allowed".
 
@@ -394,7 +395,7 @@ No DLLs harmed. Nothing was ever written to your working tree.
 [Apache License 2.0](./LICENSE)
 
 - [npm](https://www.npmjs.com/package/@te-river/opencode-team-mode) — `@te-river/opencode-team-mode`
-- [Install guide (**OpenCode 2.x**)](./docs/installation-v2.md) — the supported path; the seven roles and six commands are generated into the config directory (the plugin can register agents at runtime, but the files are the contract: explicit permissions, and runtime registration surviving the config merge is unverified); the page opens with a copy-paste install / update / verify TL;DR
+- [Install guide (**OpenCode 2.x**)](./docs/installation-v2.md) — the supported path; the eight roles and six commands are generated into the config directory (the plugin can register agents at runtime, but the files are the contract: explicit permissions, and runtime registration surviving the config merge is unverified); the page opens with a copy-paste install / update / verify TL;DR
 - [Install guide (1.18.x)](./docs/installation.md) — **historical only**: that personality was removed in the 1.7.0 line
 - [OpenCode](https://opencode.ai) · [docs](https://opencode.ai/docs) · [plugin API](https://opencode.ai/docs/plugins)
 - Module map, per-layer seams and every measured host fact: [AGENTS.md](./AGENTS.md); dated evidence behind each v2 claim: [docs/v2-port-notes.md](./docs/v2-port-notes.md)

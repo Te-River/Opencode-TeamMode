@@ -15,7 +15,7 @@
  * cannot drift from what the v1 personality injects.
  *
  * COMMANDS RUN AS THE LEAD, NOT AS A SPECIALIST: every /team-* command carries
- * `agent: "Team"` and opens with a dispatch order, and the five specialists are
+ * `agent: "Team"` and opens with a dispatch order, and the seven specialists are
  * `mode: "subagent"` — v2 documents that as "runs ONLY in a child session", which is
  * what keeps the agent picker down to Team.  A command naming a subagent-only role
  * could not run it in the main session at all, so the lead runs the command and

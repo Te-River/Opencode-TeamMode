@@ -21,7 +21,7 @@
 #   `opencode plugin add` (first-party: installs AND writes the global config,
 #   which is why steps 2 and 3 are obsolete there) → run the generator shipped
 #   INSIDE the installed package (a 2.x plugin cannot create an agent, so the
-#   six roles + six /team-* commands must be config files) → `default_agent:
+#   eight roles + six /team-* commands must be config files) → `default_agent:
 #   "team"`, LAST, read back off the file. The 2.x path also does not set
 #   OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS: background sub-agents are native
 #   there and the plugin forces `background: true` on every dispatch.
@@ -417,7 +417,7 @@ function Set-BackgroundFlag {
 
 # ── the OpenCode 2.x install path ──────────────────────────────────────────
 # Why a separate branch (AGENTS.md, "The installer's v2 job is three things"):
-#   * a 2.x plugin CANNOT create an agent, so the six roles and six /team-*
+#   * a 2.x plugin CANNOT create an agent, so the eight roles and six /team-*
 #     commands are config FILES the installer must write — generated from the
 #     INSTALLED package by scripts/gen-v2-config.mjs, never hand-copied, or the
 #     v2 prompts drift away from what v1 injects;
@@ -605,7 +605,7 @@ function Install-V2 {
             exit 1
         }
 
-        # ── 2. the seven roles and six commands, from the NEWEST package tree ──
+        # ── 2. the eight roles and six commands, from the NEWEST package tree ──
         # Candidates only, no recursive search. The npm cache layout is the one the host
         # installs into at startup (a timestamped wrapper whose EXECUTED code is the
         # nested node_modules\@te-river\ copy), the v1 `packages` layouts stay for a
@@ -680,11 +680,12 @@ function Install-V2 {
             exit 1
         }
 
-        # ── 3. verify the twelve files actually arrived (the generator printing
-        #        a path is the claim; the file on disk is the evidence) ────────
+        # ── 3. verify every role and command file actually arrived (the generator
+        #        printing a path is the claim; the file on disk is the evidence) ──
+        $v2Roles = @("Team", "architect", "implementer", "reviewer", "tester", "researcher", "computerUser", "brainstorm")
         $rolesMissing = @()
         $cmdsMissing = @()
-        foreach ($role in @("Team", "architect", "implementer", "reviewer", "tester", "researcher", "ComputerUser")) {
+        foreach ($role in $v2Roles) {
             if (Test-Path (Join-Path $cfgDir "agents\$role.md")) {
                 Write-Host "✔  role    $role" -ForegroundColor Green
             } else {
@@ -707,7 +708,7 @@ function Install-V2 {
         if ($rolesMissing.Count -gt 0) {
             Write-Host "!  Roles missing: $($rolesMissing -join ', ') - refusing to write default_agent." -ForegroundColor Yellow
             Write-Host "   A default naming an agent the host cannot find makes it fall back to 'build'" -ForegroundColor Yellow
-            Write-Host "   with no explanation on screen. Re-run this installer once the six role files" -ForegroundColor Yellow
+            Write-Host "   with no explanation on screen. Re-run this installer once the role files" -ForegroundColor Yellow
             Write-Host "   exist under $(Join-Path $cfgDir 'agents')." -ForegroundColor Yellow
             exit 1
         }
@@ -1012,7 +1013,8 @@ function Install-V2 {
     $cmdCount = @(Get-ChildItem (Join-Path $cfgDir "commands") -Filter "team-*.md" -ErrorAction SilentlyContinue).Count
     Write-Host ""
     Write-Host "── 2.x checklist ─────────────────────────────────────────────────────────────" -ForegroundColor Cyan
-    Write-Host "   roles    : 7/7 files under $(Join-Path $cfgDir 'agents')" -ForegroundColor DarkGray
+    $rolesFound = @($v2Roles | Where-Object { Test-Path (Join-Path $cfgDir "agents\$($_).md") }).Count
+    Write-Host "   roles    : $rolesFound/$($v2Roles.Count) files under $(Join-Path $cfgDir 'agents')" -ForegroundColor DarkGray
     Write-Host "   commands : $cmdCount/6 found under $(Join-Path $cfgDir 'commands\team-*.md') (a hand-" -ForegroundColor DarkGray
     Write-Host "              written file the generator refused to overwrite shows short here)" -ForegroundColor DarkGray
     Write-Host "   default  : default_agent = Team, read back from $cfgFile" -ForegroundColor DarkGray
@@ -1026,7 +1028,7 @@ function Install-V2 {
     Write-Host "✔  Done! Restart OpenCode to activate (or run: opencode service restart)." -ForegroundColor Green
     Write-Host "   Then check — all session-free (no 'opencode run', no new session):" -ForegroundColor DarkGray
     Write-Host "     1. opencode agents            → Team, architect, implementer, reviewer," -ForegroundColor DarkGray
-    Write-Host "                                     tester, researcher, computerUser" -ForegroundColor DarkGray
+    Write-Host "                                     tester, researcher, computerUser, brainstorm" -ForegroundColor DarkGray
     Write-Host "     2. boot evidence              → the host log's 'loading plugin' line, or the" -ForegroundColor DarkGray
     Write-Host "                                     newest v2-boot row in the workspace's" -ForegroundColor DarkGray
     Write-Host "                                     .git/opencode-team/trajectory/runs/*/steps.jsonl" -ForegroundColor DarkGray

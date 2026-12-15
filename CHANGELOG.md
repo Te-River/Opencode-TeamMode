@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning is semver (the 1.4.x train shipped under working labels; the
 registry saw 1.5.0 as the install-script fix release).
 
+## [Unreleased]
+
+### Added
+
+- **新增第 7 位专家组员 `brainstorm`**（用户批准 2026-12-15）：`src/prompts/specialists.ts` 新增 `BRAINSTORM_PROMPT`（先发散再收敛：最多 3 条真正不同的路径、`always include one deliberately wild option`、假设按 High / Medium / Low 标注、事实与猜测分离、必须给出推荐与下一步）；`src/agents.ts` 新增 `brainstorm` 子代理（`mode: "subagent"`，选择器仍只显示 Team；`whitelist()` 只读 + `tm_*`，无 edit/write/bash/task/网络/桌面授权），并与其他专家一样追加 `REPLY_CONTRACT + SHARED_RULES`；`src/prompts/lead.ts` 的 Step 0a 触发改为用户批准的 **C**（`When the user states a GOAL — or any request whose next step is a plan (≥2 dispatches) or a substantial answer`，`Yes → run the round; no → proceed`，`a one-line question` 不触发），路由表新增 `Open-ended ideation / option exploration | brainstorm (subagent) → then the fitting row` 行，`A team of seven`，并压缩同文件散文把 Team 实测回到 8,800 上限内；安装器 v2 角色清单纳入 `brainstorm`、计数由清单长度推导（不再硬编码 7/7），`opencode agents` 提示列表补 brainstorm；README / README.zh-CN 专家计数与授权名单补 Brainstorm，过期的角色计数注释统一更新；`test-blackboard` 8c 更新 Yes/No pin 并新增 C 触发与路由行断言，`test-v2-adapter` group 8 新增「安装器角色清单 = `Object.keys(agents)` 且计数非硬编码」断言。实测（本仓 `estimateTokens`）：Team **8,799**（压缩后距 8,800 上限 1 token）· architect 4,264 · implementer 4,571 · reviewer 4,734 · tester 4,638 · researcher 5,159 · computerUser 4,314 · brainstorm **4,227** · 合计 **40,706**（7 专家 / 8 角色 / 14 文件）。无版本号变更。
+
 ## [1.11.2] - 2026-12-15
 
 ### Removed

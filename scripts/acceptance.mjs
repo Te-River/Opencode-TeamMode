@@ -406,7 +406,7 @@ async function groupB() {
   // opencode.jsonc, and the workspace's own .git is where the store lands.
   rmrf(path.join(BASE, "team-mode.jsonc"))
   const bTraj = path.join(ws, ".git", "opencode-team", "trajectory")
-  // A v2 plugin cannot create agents — the six roles are config files.  `--agent team`
+  // A v2 plugin cannot create agents — the eight roles are config files.  `--agent team`
   // resolves only after the generator writes them into the sandbox config dir.
   const gen = await runProc(process.execPath, [path.join(COPY, "scripts", "gen-v2-config.mjs"), "--dir", BASE], {
     cwd: COPY,

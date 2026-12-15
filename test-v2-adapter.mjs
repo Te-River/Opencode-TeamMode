@@ -1120,9 +1120,9 @@ assert.ok(
   "the lead is explicitly allowed its own ledger tool",
 )
 assert.ok(
-  ["architect", "implementer", "reviewer", "tester", "researcher"].every((role) =>
+  ["architect", "implementer", "reviewer", "tester", "researcher", "computerUser", "brainstorm"].every((role) =>
     fake.agents.get(role).permissions.some((p) => p.action === "tm_ledger" && p.effect === "deny")),
-  "the five specialists this loop names are explicitly denied it (the sixth, computerUser, is not exercised here — it gets the same deny from the one rule `isLeadAgent ? allow : deny`) — the runtime onlyAgent gate now has a rule the user can read (that gate is UNREACHABLE on the real host: the request layer removes tm_ledger from every non-lead surface, so it is unit-covered only — see group 7g)",
+  "every specialist is explicitly denied tm_ledger — the runtime onlyAgent gate now has a rule the user can read (that gate is UNREACHABLE on the real host: the request layer removes tm_ledger from every non-lead surface, so it is unit-covered only — see group 7g)",
 )
 assert.ok(
   find("my_mcp_thing").some((p) => p.effect === "allow" && p.resource === "*"),
@@ -1400,7 +1400,7 @@ assert.ok(
 // A2.  The old line said `配置里缺角色：<six ids>` straight from
 // ctx.agent.transform — a snapshot that is blind by construction, because the
 // config directory has not merged when the callback runs.  Measured on 2.0.20 all
-// six role files exist and the host runs them, so that sentence was a false
+// every role file exists and the host runs them, so that sentence was a false
 // assertion about files.  It must not come back laundered as a fact either way:
 // a real gap and a blind snapshot are two different claims.
 assert.ok(
@@ -1409,7 +1409,7 @@ assert.ok(
 )
 assert.ok(
   second.warns.some((w) => Object.keys(agents).every((id) => w.includes(id))),
-  "the log names all seven roles the installer must provide",
+  "the log names all eight roles the installer must provide",
 )
 // This used to assert the OPPOSITE — that the promotion is withheld when
 // editor.get('team') finds nothing.  Both halves are gone: on 2.1.4 the plugin has
@@ -1577,11 +1577,10 @@ console.log("   OK (surface trimmed per role, no temperature written, board root
 // adds an explicit `tm_ledger: deny` triple for them (group 4).  So a specialist
 // never sees the tool, and the host answers `Unknown tool` if one is
 // hallucinated; the gate only fires in a unit test that calls `execute` directly
-// (group 26c).  This group pins the surface exclusion for the five specialists
-// it iterates (computerUser, the sixth, is not exercised here),
+// (group 26c).  This group pins the surface exclusion for every specialist,
 // so the "unreachable" claim is a measurement rather than a comment.
 {
-  for (const role of ["architect", "implementer", "reviewer", "tester", "researcher"]) {
+  for (const role of Object.keys(agents).filter((id) => id.toLowerCase() !== "team")) {
     const e = event(role)
     await fake.hook("session.context").fire(e)
     assert.ok(
@@ -1750,12 +1749,12 @@ let BGD_PINNED = 0
   }
   // (f) the mirror is PER-ROLE, and every specialist has to be fired: (a), (b) and
   //     (e) above all ran as the implementer, so a role that quietly misses this
-  //     gate is invisible to the counters — computerUser, the sixth specialist and a
-  //     non-lead Team session just like the others, was never exercised here at all.
-  //     The expected growth below is the LITERAL six, bound to a list that is itself
+  //     gate is invisible to the counters — every specialist is a non-lead Team
+  //     session just like the others, and each one must be exercised here.
+  //     The expected growth below is the LITERAL seven, bound to a list that is itself
   //     asserted to be the export's specialist family: drop one role from the list
-  //     and `denied + 6` goes red on the spot.
-  const SPECIALISTS = ["architect", "implementer", "reviewer", "tester", "researcher", "computerUser"]
+  //     and `denied + 7` goes red on the spot.
+  const SPECIALISTS = ["architect", "implementer", "reviewer", "tester", "researcher", "computerUser", "brainstorm"]
   B(
     JSON.stringify([...SPECIALISTS].sort()) ===
       JSON.stringify(Object.keys(agents).filter((id) => id.toLowerCase() !== "team").sort()),
@@ -1775,8 +1774,8 @@ let BGD_PINNED = 0
       `(f) the newest row is ${who}'s — tool + role + the session it fired as`,
     )
   }
-  assert.strictEqual(bgd.report.denied, deniedBefore + 6, "(f) exactly six more rewrites, one per specialist — this literal 6 is what the list above has to match")
-  B(rows.length === rowsBefore + 6, "(f) six new deny rows and no silent extra")
+  assert.strictEqual(bgd.report.denied, deniedBefore + 7, "(f) exactly seven more rewrites, one per specialist — this literal 7 is what the list above has to match")
+  B(rows.length === rowsBefore + 7, "(f) seven new deny rows and no silent extra")
   // fail-open: a throwing trajectory sink never breaks the guarded call.
   const f2 = makeFakeCtx({ directory: ws, agents: [] })
   const sinkBad = await applyV2NonLeadBackgroundDeny(f2.ctx, { scope, onDeny: () => { throw new Error("sink died") } })
@@ -2576,12 +2575,38 @@ const cmdFiles = fs.readdirSync(path.join(genRoot, "commands")).sort()
 assert.deepEqual(
   agentFiles,
   Object.keys(agents).map((id) => `${id}.md`).sort(),
-  `all seven roles are projected as markdown (got ${agentFiles.join(",")})`,
+  `all eight roles are projected as markdown (got ${agentFiles.join(",")})`,
 )
 assert.deepEqual(
   cmdFiles,
   Object.keys(commands).map((n) => `${n}.md`).sort(),
   `every /team-* command is projected (got ${cmdFiles.join(",")})`,
+)
+// The installers verify the generated roles against a hand-kept list.  A role added
+// to src/agents.ts and forgotten there is checked by neither installer, and a
+// hardcoded total in the summary lies about it — so both lists are bound to
+// Object.keys(agents) here, and the count must be derived, never a literal.
+const ps1Src = fs.readFileSync(new URL("./scripts/install.ps1", import.meta.url), "utf8")
+const shSrc = fs.readFileSync(new URL("./scripts/install.sh", import.meta.url), "utf8")
+const psRoleList = ps1Src.match(/\$v2Roles\s*=\s*@\(([^)]*)\)/)
+const shRoleList = shSrc.match(/local role_list="([^"]*)"/)
+assert.ok(psRoleList, "install.ps1: the v2 role check uses one named list")
+assert.ok(shRoleList, "install.sh: the v2 role check uses one named list")
+const psRoles = [...psRoleList[1].matchAll(/"([^"]+)"/g)].map((m) => m[1])
+const shRoles = shRoleList[1].trim().split(/\s+/)
+assert.deepEqual(
+  psRoles.slice().sort(),
+  Object.keys(agents).slice().sort(),
+  "install.ps1 role checklist matches Object.keys(agents) — a new role cannot be missed",
+)
+assert.deepEqual(
+  shRoles.slice().sort(),
+  Object.keys(agents).slice().sort(),
+  "install.sh role checklist matches Object.keys(agents) — a new role cannot be missed",
+)
+assert.ok(
+  !/roles\s*:\s*\d+\/\d+/.test(ps1Src) && !/roles\s*:\s*\d+\/\d+/.test(shSrc),
+  "the installers derive the role count from the list instead of hardcoding a total",
 )
 
 const teamMd = fs.readFileSync(path.join(genRoot, "agents", "Team.md"), "utf8")
@@ -2708,7 +2733,7 @@ assert.ok(!fs.existsSync(path.join(mixedSkillDir, "SKILL.md")), "our SKILL.md is
 assert.ok(fs.existsSync(path.join(mixedSkillDir, "notes.md")), "…and the user's other file in that dir survives")
 assert.match(reclaimOut, /回收/, "the reclaim is reported")
 assert.match(reclaimOut, /不是我生成的文件/, "the foreign skill is reported with the refusal wording, not silently kept")
-console.log("   OK (13 files, modes + triples projected, idempotent, foreign files respected, prompt forked, stale skills reclaimed, foreign skill kept)")
+console.log("   OK (14 files, modes + triples projected, idempotent, foreign files respected, prompt forked, stale skills reclaimed, foreign skill kept)")
 
 console.log("8b. the surface probe — names in, values never")
 const probeDir = workspace("probe")
@@ -2842,7 +2867,7 @@ console.log("8d. the event feed (#8): tm_join's settle detection on v2")
   assert.ok(/event_forwarded/.test(v2src) && /event_unknown_types/.test(v2src), "what it saw is written down at teardown")
   assert.ok(/事件流没接通/.test(v2src), "and a host that will not stream says so out loud at boot")
   // The probe field is named for what it MEASURES: the transform callback runs before the config
-  // directory merges, so it never sees our six roles. The old name implied "the editor's ids"
+  // directory merges, so it never sees our eight roles. The old name implied "the editor's ids"
   // and a filter made it look truncated (2 of 7) rather than early.
   assert.ok(/agents_editor_ids_at_transform/.test(v2src), "the probe field is named for what it measures")
   assert.ok(!/agents_editor_ids:/.test(v2src), "and the misleading name is gone")
@@ -4188,13 +4213,12 @@ console.log("21. the lead id is `Team`, and identity is case-insensitive (#38)")
   const spec = await byName.tm_join.execute({}, { agent: "architect", sessionID: "ses_spec" })
   assert.ok(textOf(spec).includes("能收集派发结果"), "a specialist is still refused the collect side")
 
-  // (c) tm_ledger: lead allow (both spellings), the five specialists this loop
-  // names deny (computerUser, the sixth, is not exercised here)
+  // (c) tm_ledger: lead allow (both spellings), every specialist denied
   const ledT = await byName.tm_ledger.execute({ action: "add", text: "x" }, { agent: "Team", sessionID: "ses_ledT" })
   const ledL = await byName.tm_ledger.execute({ action: "add", text: "x" }, { agent: "team", sessionID: "ses_ledL" })
   assert.ok(!textOf(ledT).includes("只有领队"), "tm_ledger allows `Team`")
   assert.ok(!textOf(ledL).includes("只有领队"), "…and `team`")
-  for (const who of ["architect", "implementer", "reviewer", "tester", "researcher"]) {
+  for (const who of ["architect", "implementer", "reviewer", "tester", "researcher", "computerUser", "brainstorm"]) {
     const r = await byName.tm_ledger.execute({ action: "add", text: "x" }, { agent: who, sessionID: "ses_" + who })
     assert.ok(textOf(r).includes("只有领队"), `tm_ledger denies ${who}`)
   }
@@ -6188,12 +6212,12 @@ console.log("41. computeruse MCP — 按角色删除的哨兵、两种拼写、�
     assert.equal(P.computerUseAllowed(role), true, `${role} 允许驱动桌面`)
     assert.ok(!S.toolsToRemove({}, role).includes(P.COMPUTER_USE_CATALOG), `${role}: 整个族不进删除集合`)
   }
-  for (const role of ["architect", "implementer", "reviewer", "researcher", "tester"]) {
+  for (const role of ["architect", "implementer", "reviewer", "researcher", "tester", "brainstorm"]) {
     assert.equal(P.computerUseAllowed(role), false, `${role} 不允许驱动桌面`)
     assert.ok(S.toolsToRemove({}, role).includes(P.COMPUTER_USE_CATALOG), `${role}: 整个 computeruse 族进删除集合`)
   }
   const cuPlan = S.removalPlan(agents)
-  for (const role of ["architect", "implementer", "reviewer", "researcher", "tester"]) {
+  for (const role of ["architect", "implementer", "reviewer", "researcher", "tester", "brainstorm"]) {
     assert.ok(cuPlan.get(role)?.has(P.COMPUTER_USE_CATALOG), `${role} 的 removalPlan 带哨兵`)
   }
   for (const role of ["team", "computeruser"]) {
@@ -6343,7 +6367,7 @@ console.log("41. computeruse MCP — 按角色删除的哨兵、两种拼写、�
     const CG = await import("./dist/host/v2-computeruse-gate.js")
     const { createTeamScope } = await import("./dist/host/v2-scope.js")
     const { RunStore } = await import("./dist/tm/store.js")
-    const cuScope = createTeamScope(["team", "architect", "implementer", "reviewer", "researcher", "tester", "computeruser"])
+    const cuScope = createTeamScope(["team", "architect", "implementer", "reviewer", "researcher", "tester", "computeruser", "brainstorm"])
     const gdir = workspace("cuGate")
     const gateFake = makeFakeCtx({ directory: gdir, agents: allAgents })
     // A REAL store: the leak row must land on disk, where tm_stats and the user can
@@ -6671,7 +6695,7 @@ console.log("43. host 2.4.x 的宿主内建命名空间门禁 — automation_* /
 {
   const { applyV2HostNsGate, classifyHostNsName, hostNsGateSummary, HOST_NS_PREFIXES } = await import("./dist/host/v2-hostns-gate.js")
   const { createTeamScope } = await import("./dist/host/v2-scope.js")
-  const ROLES = ["team", "architect", "implementer", "reviewer", "tester", "researcher", "computerUser"]
+  const ROLES = ["team", "architect", "implementer", "reviewer", "tester", "researcher", "computerUser", "brainstorm"]
   const mkGate = (sc) => {
     const hooks = []
     const rows = []
@@ -6713,11 +6737,11 @@ console.log("43. host 2.4.x 的宿主内建命名空间门禁 — automation_* /
     const { gate, rows } = mkGate(createTeamScope(ROLES))
     const thrown = ROLES.filter((r) => attempt(gate, { tool: "opencode_models", agent: r, sessionID: `s_${r}` }))
     assert.deepEqual(thrown, [], `a noun-shaped name is refused on no role (refusals: ${thrown.join(",") || "none"})`)
-    assert.equal(gate.report.unshapedSeen, 7, "…all seven pass through the UNSHAPED counter")
+    assert.equal(gate.report.unshapedSeen, ROLES.length, `…all ${ROLES.length} pass through the UNSHAPED counter`)
     assert.equal(gate.report.readSeen, 0, "…and NOT through the read counter: the layer does not claim it recognised a read verb it never saw")
     assert.equal(gate.report.refused, 0, "…nothing refused")
-    assert.equal(rows.filter((r) => r.event === "hostns_unshaped").length, 7, "one trajectory row per unshaped name — the shape is visible in the trail, not only in a counter")
-    assert.ok(/形状未识放行 7/.test(hostNsGateSummary(gate.report)), "the summary prints the unshaped count (放行 and 拦住 stay different readings of the same row)")
+    assert.equal(rows.filter((r) => r.event === "hostns_unshaped").length, ROLES.length, "one trajectory row per unshaped name — the shape is visible in the trail, not only in a counter")
+    assert.ok(new RegExp(`形状未识放行 ${ROLES.length}`).test(hostNsGateSummary(gate.report)), "the summary prints the unshaped count (放行 and 拦住 stay different readings of the same row)")
   }
   // 1c — `execute.after` separates 拒了没拦住 from 本来就没拒. The split keys on the CALL ID the
   //      layer refused: a write-shaped call that reaches `after` with no refusal on record is the
@@ -6740,13 +6764,13 @@ console.log("43. host 2.4.x 的宿主内建命名空间门禁 — automation_* /
     g3.gate.fireAfter({ tool: "opencode_models", agent: "tester", sessionID: "ses_u" })
     assert.equal(g3.gate.report.afterUnrefused, 0, "a name that is not write-shaped is not part of the leak accounting at all")
   }
-  // 2 — read-shaped names pass for ALL SEVEN roles (a refused probe costs a guessing round)
+  // 2 — read-shaped names pass for ALL roles (a refused probe costs a guessing round)
   {
     for (const tool of ["automation_list", "opencode_worktree_list", "opencode_list_mcp_events", "automation_get", "automation_status"]) {
       const { gate, rows } = mkGate(createTeamScope(ROLES))
       const thrown = ROLES.filter((r) => attempt(gate, { tool, agent: r, sessionID: `s_${r}` }))
       assert.deepEqual(thrown, [], `${tool} is allowed for every role (got refusals: ${thrown.join(",") || "none"})`)
-      assert.equal(gate.report.readSeen, 7, `${tool}: all seven reads counted, none refused`)
+      assert.equal(gate.report.readSeen, ROLES.length, `${tool}: all ${ROLES.length} reads counted, none refused`)
       assert.equal(gate.report.refused, 0, `${tool}: no refusal happened`)
       assert.equal(rows.length, 0, `${tool}: a pass writes no trajectory line (only decisions are recorded)`)
     }
@@ -6773,7 +6797,7 @@ console.log("43. host 2.4.x 的宿主内建命名空间门禁 — automation_* /
     assert.equal(gate.report.foreignSkipped, 0, "…and never folded into the foreign count")
     assert.equal(scope.report.unknown, 1, "the scope counts it too (没资格治理 is a number, not a rumour)")
   }
-  // 4 — the lead passes every write verb (the layer narrows six roles and nothing else)
+  // 4 — the lead passes every write verb (the layer narrows the specialist roles and nothing else)
   {
     const { gate } = mkGate(createTeamScope(ROLES))
     const msgs = ["automation_create", "automation_delete", "automation_pause", "automation_resume", "opencode_worktree_create", "opencode_worktree_remove", "opencode_session_move"]
@@ -6908,14 +6932,14 @@ console.log("43. host 2.4.x 的宿主内建命名空间门禁 — automation_* /
       fs.rmSync(nsDir, { recursive: true, force: true })
     }
   }
-  console.log("   OK (write verbs refused on six roles with both exits named; reads allowed on seven; foreign/unknown untouched and byte-exact; lead passes; generate_* unruled by evidence; fail-open on a broken analysis; leak + sink-failure counted; wired end to end)")
+  console.log("   OK (write verbs refused on seven roles with both exits named; reads allowed on eight; foreign/unknown untouched and byte-exact; lead passes; generate_* unruled by evidence; fail-open on a broken analysis; leak + sink-failure counted; wired end to end)")
 }
 
 console.log("44. 2.4.4 的传输层观测 — session.hook(\"http.request\") 只读键名与计数，绝不写 event.response")
 {
   const { applyV2HttpObserve, httpObserveFields } = await import("./dist/host/v2-http-observe.js")
   const { createTeamScope } = await import("./dist/host/v2-scope.js")
-  const ROLES = ["team", "architect", "implementer", "reviewer", "tester", "researcher", "computerUser"]
+  const ROLES = ["team", "architect", "implementer", "reviewer", "tester", "researcher", "computerUser", "brainstorm"]
   const hookCtx = (opts = {}) => {
     const seen = []
     return {
@@ -7168,7 +7192,7 @@ console.log("46. 2.4.4 三处修复的验收锚 — 已落地的钉成契约，�
   const { createTeamScope } = await import("./dist/host/v2-scope.js")
   const { childrenFromParentHistory, hostEnvelopeBody } = await import("./dist/tm/dispatch.js")
   const { httpObservationLines, toolDeliveryBits } = await import("./dist/tm/stats.js")
-  const ROLES = ["team", "architect", "implementer", "reviewer", "tester", "researcher", "computerUser"]
+  const ROLES = ["team", "architect", "implementer", "reviewer", "tester", "researcher", "computerUser", "brainstorm"]
   const fails = []
   const soft = (name, cond, detail = "") => { if (!cond) fails.push(`${name}${detail ? ` — ${detail}` : ""}`) }
   const gateWith = () => {
@@ -7193,7 +7217,7 @@ console.log("46. 2.4.4 三处修复的验收锚 — 已落地的钉成契约，�
     const { attempt, gate } = gateWith()
     soft(`P2 ${name} 判为写动词、专家被拒`, attempt({ tool: name, agent: "reviewer", sessionID: "ses_r" }).length > 0, `classify=${JSON.stringify(classifyHostNsName(name))}`)
     const { attempt: a2 } = gateWith()
-    soft(`P2b ${name} 对 lead 放行`, a2({ tool: name, agent: "Team", sessionID: "ses_team" }) === "", "the layer narrows six roles, never the lead")
+    soft(`P2b ${name} 对 lead 放行`, a2({ tool: name, agent: "Team", sessionID: "ses_team" }) === "", "the layer narrows seven roles, never the lead")
   }
   for (const name of ["automation_list", "opencode_worktree_list"]) {
     const { attempt } = gateWith()

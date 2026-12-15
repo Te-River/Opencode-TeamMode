@@ -31,6 +31,7 @@ import type { AgentConfig, AgentPermission } from "./types.js"
 import { TEAM_LEAD_PROMPT } from "./prompts/lead.js"
 import {
   ARCHITECT_PROMPT,
+  BRAINSTORM_PROMPT,
   COMPUTERUSER_PROMPT,
   IMPLEMENTER_PROMPT,
   RESEARCHER_PROMPT,
@@ -104,7 +105,7 @@ const NEVER_ALLOWED = [
  *  The ledger is NOT named here: this host registers no todo-writing built-in,
  *  and the tool that holds the list is `tm_ledger`, whose allow/deny triples
  *  `src/host/v2-permissions.ts` derives from the ROLE NAME (team → allow,
- *  the five specialists → deny).  Naming a tool the matrix cannot grant would
+ *  the specialists → deny).  Naming a tool the matrix cannot grant would
  *  be a second source of truth for a retired name — `V1_ONLY_TOOLS` there is
  *  the one list of what is gone. */
 const PER_AGENT_TOOLS = ["edit", "write", "task", "bash", "question"] as const
@@ -112,7 +113,7 @@ const PER_AGENT_TOOLS = ["edit", "write", "task", "bash", "question"] as const
 /** The governed tools this package still registers, named explicitly next to
  *  the "tm_*" wildcard (belt-and-braces: the explicit allows survive even if a
  *  host ever stops expanding the wildcard).  tm_memory is the project memory
- *  store — not a network channel, available to all six agents.  tm_stats reads
+ *  store — not a network channel, available to every role.  tm_stats reads
  *  this plugin's own trajectory (no network, no shell, no secrets) so any role
  *  can answer "what did we spend" — and after a host upgrade, "what broke".
  *
@@ -202,7 +203,7 @@ const WEB_ASK_MAP = { "*": "ask" } as const
  *  the tm_* wildcard so out-of-allowlist targets pop the official dialog); the
  *  TESTER carries the host's native browser catalog ONLY (governed UI
  *  verification — no open web fetching); architect / implementer /
- *  reviewer keep the whitelist deny. */
+ *  reviewer / computerUser / brainstorm keep the whitelist deny. */
 function applyNetworkPermission(permission: AgentPermission, isWebRole: boolean, isTester = false): void {
   permission["tm_webfetch"] = isWebRole ? { ...WEB_ASK_MAP } : "deny"
   permission["tm_search"] = isWebRole ? { ...WEB_ASK_MAP } : "deny"
@@ -219,7 +220,7 @@ function applyNetworkPermission(permission: AgentPermission, isWebRole: boolean,
 /* `mode` and who is allowed to run where (docs: https://opencode.ai/v2/docs/agents,
  * read 2026-10-25).  `mode: "subagent"` means "runs ONLY in a child session", and a
  * command's `agent:` key SWITCHES THE CURRENT SESSION's agent — so a command pointing
- * at a subagent-only role cannot run it in the main session.  The five specialists are
+ * at a subagent-only role cannot run it in the main session.  The specialists are
  * subagent-only ON PURPOSE: the agent picker must list Team and nothing else.  Every
  * /team-* command therefore names `agent: "Team"` and opens with a dispatch preamble
  * (see src/commands.ts), so the LEAD runs the command and dispatches the named
@@ -232,7 +233,7 @@ const teamLead: AgentConfig = {
   mode: "primary",
   description:
     "Team lead orchestrator — routes work to specialist agents " +
-    "(architect, implementer, reviewer, tester, researcher, computerUser) via a fixed " +
+    "(architect, implementer, reviewer, tester, researcher, computerUser, brainstorm) via a fixed " +
     "routing table, enforces the approval gate and review/test feedback " +
     "loop, and synthesizes their outputs into a coherent deliverable.  " +
     "Use when the task requires multi-step collaboration across " +
@@ -365,8 +366,22 @@ const computerUser: AgentConfig = {
   permission: whitelist(),
 }
 
+const brainstorm: AgentConfig = {
+  mode: "subagent",
+  description:
+    "Brainstorm specialist — opens a question up before the team commits: " +
+    "a few genuinely different options (one deliberately wild) with costs, " +
+    "consequences, assumptions and unknowns, then a recommendation.  Use when " +
+    "the direction is open or the options need exploring.",
+  prompt: BRAINSTORM_PROMPT,
+  color: "#34D399", // emerald
+  // Whitelist: TM_TOOLS only.  Read-only like the architect — no edit/write,
+  // no bash, no task (T3: only the lead dispatches), no network grant.
+  permission: whitelist(),
+}
+
 /* Append the reply contract and shared rules to every specialist prompt. */
-for (const a of [architect, implementer, reviewer, tester, researcher, computerUser]) {
+for (const a of [architect, implementer, reviewer, tester, researcher, computerUser, brainstorm]) {
   a.prompt = (a.prompt ?? "") + REPLY_CONTRACT + SHARED_RULES
 }
 
@@ -376,7 +391,7 @@ if (teamLead.permission) {
   applyNetworkPermission(teamLead.permission, true)
   applyDispatcherPermission(teamLead.permission, true)
 }
-for (const a of [architect, implementer, reviewer, tester, researcher, computerUser]) {
+for (const a of [architect, implementer, reviewer, tester, researcher, computerUser, brainstorm]) {
   if (a.permission) {
     // tester: native browser only (UI verification); researcher: full web grant
     applyNetworkPermission(a.permission, a === researcher, a === tester)
@@ -400,4 +415,5 @@ export const agents: Record<string, AgentConfig> = {
   tester,
   researcher,
   computerUser,
+  brainstorm,
 }

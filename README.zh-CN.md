@@ -6,7 +6,7 @@
 [![npm downloads](https://img.shields.io/npm/dm/@te-river/opencode-team-mode.svg)](https://www.npmjs.com/package/@te-river/opencode-team-mode)
 [![license](https://img.shields.io/npm/l/@te-river/opencode-team-mode.svg)](./LICENSE)
 
-> 🤝 **你的 OpenCode 刚刚招了一个团队。** 主脑（Lead）、架构师、实现者、评审、测试、研究员，外加一个**只在装了桌面控制 MCP 时才出动**的 ComputerUser——七个角色，配上受治理的工具、结构化交接和「先出计划、等你批准」的门禁。一个插件，没有文件要拷。
+> 🤝 **你的 OpenCode 刚刚招了一个团队。** 主脑（Lead）、架构师、实现者、评审、测试、研究员，外加一个**只在装了桌面控制 MCP 时才出动**的 ComputerUser，以及负责发散思考、先开题再收敛的 **Brainstorm**——八个角色，配上受治理的工具、结构化交接和「先出计划、等你批准」的门禁。一个插件，没有文件要拷。
 
 > 💡 **建议在中大型项目里用。** 审批门禁、上下文卸载、工具白名单这层治理，在代码库有真实体量时是资产；在两三个文件的小脚本和一次性问答上，它主要是开销。把团队用在该用的地方。
 
@@ -36,7 +36,7 @@
 
 ```bash
 opencode plugin add "@te-river/opencode-team-mode@latest"
-node <pkg>/scripts/gen-v2-config.mjs   # 7 角色 + 6 命令
+node <pkg>/scripts/gen-v2-config.mjs   # 8 角色 + 6 命令
 opencode service restart               # 不要用 `opencode reload`（#57719）；再写 "default_agent": "Team"（见下面第二步）
 ```
 
@@ -69,7 +69,7 @@ opencode service restart
 > 配置条目是 @te-river/opencode-team-mode@latest，所以宿主会在启动时和每 24 小时检查并热重载新版本
 > （新版本加载失败时旧版继续运行、保留安装）；也可手动执行 opencode plugin update "@te-river/opencode-team-mode@latest"。
 > 提示词和权限三元组住在生成出来的文件里，所以任何改过它们的版本都必须重跑
-> node <pkg>/scripts/gen-v2-config.mjs 重新生成七个角色和六条 /team-* 命令。
+> node <pkg>/scripts/gen-v2-config.mjs 重新生成八个角色和六条 /team-* 命令。
 > 安装器 scripts/install.ps1 / install.sh 仍会做完整套，并且是唯一带迁移的路径：替换而非追加插件条目、
 > 重写并回读 default_agent、顺带重新生成角色文件。
 > 最后 opencode service restart 让新版本生效（勿用 opencode reload），然后验证：
@@ -107,11 +107,11 @@ opencode service restart
 **第一步 · 安装。** 用[太长不看](#太长不看)那段话、跑安装脚本，或者照 [docs/installation-v2.md](./docs/installation-v2.md) 手动来。成败只取决于两件事：
 
 - 键名是 **`plugins`（复数）**，2.x 的条目是字符串或 `{ "package": …, "options": { … } }`。多个配置文件里的条目是**由低到高叠加、不是互相替换**，所以 Team 只能有一条——同时写进 `opencode.json` 和 `opencode.jsonc` 就是加载两遍。
-- 2.x 的插件**可以在 setup 里注册 agent**（`ctx.agent.transform`，`editor.update` 是 upsert；2.4.5 实测创建后 `ctx.agent.get` 能读回），但本包仍以生成文件为准：角色的权限矩阵只有写在文件里才是显式、可评审的，而 runtime 注册的 agent 能否活过配置目录合并、进入真实请求尚未验证。所以 `node <pkg>/scripts/gen-v2-config.mjs` 负责把七个角色和六条 `/team-*` 命令写进配置目录（`agents/`、`commands/`）。安装器替你做这一步；手动装就等于自己做这一步。
+- 2.x 的插件**可以在 setup 里注册 agent**（`ctx.agent.transform`，`editor.update` 是 upsert；2.4.5 实测创建后 `ctx.agent.get` 能读回），但本包仍以生成文件为准：角色的权限矩阵只有写在文件里才是显式、可评审的，而 runtime 注册的 agent 能否活过配置目录合并、进入真实请求尚未验证。所以 `node <pkg>/scripts/gen-v2-config.mjs` 负责把八个角色和六条 `/team-*` 命令写进配置目录（`agents/`、`commands/`）。安装器替你做这一步；手动装就等于自己做这一步。
 
 然后 `opencode service restart` 重启（桌面版从托盘退出，光关窗口不算）。会话中途重启是安全的：对话还在，只有正在跑的那次工具调用会被中断、需要重发。
 
-**第二步 · Team 就是默认角色。** 安装器在角色文件落盘**之后**才写 `default_agent: "Team"`——默认值指向一个不存在的 agent 时，宿主会安静地退回 `build`，所以顺序有讲究，boot 行也会报它到底读到了什么。Team 是选择器的默认项；六个专家以子代理运行（由 Lead 派发），不会出现在选择器里。`/team-*` 命令以 Team 身份运行，再派发给对应专家。
+**第二步 · Team 就是默认角色。** 安装器在角色文件落盘**之后**才写 `default_agent: "Team"`——默认值指向一个不存在的 agent 时，宿主会安静地退回 `build`，所以顺序有讲究，boot 行也会报它到底读到了什么。Team 是选择器的默认项；七个专家以子代理运行（由 Lead 派发），不会出现在选择器里。`/team-*` 命令以 Team 身份运行，再派发给对应专家。
 
 **第三步 · 提问。** `/team-run <任务>`，或者 `@team <任务>`。需要 ≥2 次派工时，你会先拿到一份 ≤30 行的计划，它等你批准。
 
@@ -131,7 +131,7 @@ opencode service restart
 改动全在仓库之外；安装器会打印改了什么，并把值读回来：
 
 - **配置条目** → `~/.config/opencode/opencode.jsonc`（不存在就创建；我们会把 Team 条目从 `opencode.json` 收回——两个文件会合并，所以只保留一个 Team 条目）——直到你删掉那一行。
-- **七个角色 + 六条命令** → `~/.config/opencode/agents/*.md` 和 `~/.config/opencode/commands/*.md`，由已安装的包生成（插件能在 runtime 注册 agent，但契约是这些文件：权限显式可评审，且 runtime 注册能否活过配置合并尚未验证——所以这一步不是可选的）。
+- **八个角色 + 六条命令** → `~/.config/opencode/agents/*.md` 和 `~/.config/opencode/commands/*.md`，由已安装的包生成（插件能在 runtime 注册 agent，但契约是这些文件：权限显式可评审，且 runtime 注册能否活过配置合并尚未验证——所以这一步不是可选的）。
 - **默认角色** → 在角色文件落盘之后才写 `default_agent: "Team"`，并从磁盘读回。
 - **不会碰：** 宿主的 npm 缓存和 `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS`——2.x 原生支持后台子代理（宿主 **2.3.0** 起后台就是默认，安装器的 2.x 路径从不设这个旗标），**2.4.x** 宿主线上不需要任何环境变量。
 - **撤销：** 删掉 `plugins` 那一行（可选：删掉生成的 `agents/` / `commands/` 文件）再重启。
@@ -151,8 +151,9 @@ opencode service restart
 | 🧪 **Tester** 测试 | 测试工程 | 真实边界用例、静态验证，以及用宿主的 `browser_*` 做 UI 验证 |
 | 🔎 **Researcher** 研究员 | 找知识 | 先本地仓库、后联网——两个联网角色之一 |
 | 🖱️ **ComputerUser** 桌面操作 | 驱动真实桌面 | 只在装了 computer-use MCP 时出场：**只操作一个指定窗口**，先截图再动手，读 verdict 而不是假设点击生效 |
+| 🧠 **Brainstorm** 头脑风暴 | 发散思考 | 方向未定或需要比较选项时：最多 3 条真正不同的路径（含一条故意狂想的选项），写清代价、后果、假设与未知，最后给出推荐——只读、不改文件 |
 
-授权按职责走，不按资历：Lead `task / edit / write / shell / question`；Implementer 和 Tester `edit / write / shell`；Reviewer 只有 `shell`；Architect、Researcher 和 ComputerUser 除了受治理工具**什么都没有**；桌面 MCP 本身只对 Lead 和 ComputerUser 开放。只有 Lead 能派工——专家不可能再生专家。
+授权按职责走，不按资历：Lead `task / edit / write / shell / question`；Implementer 和 Tester `edit / write / shell`；Reviewer 只有 `shell`；Architect、Brainstorm、Researcher 和 ComputerUser 除了受治理工具**什么都没有**；桌面 MCP 本身只对 Lead 和 ComputerUser 开放。只有 Lead 能派工——专家不可能再生专家。
 
 六条斜杠命令对应同样这些专家：`/team-plan`（架构师）、`/team-implement`（实现者）、`/team-review`（评审）、`/team-test`（测试）、`/team-research`（研究员）、`/team-run`（Team Lead）。
 
@@ -164,7 +165,7 @@ opencode service restart
 
 **1.9.8 —— 执法这一批。** 下面每一条都已是发布现实；括号里写明 1.9.8 之前的构建是什么行为。
 
-- **六个专家不得再把自己的工作后台化。** 三层：SHARED_RULES 的硬规则覆盖全部六专家、领队 Delegation 节的自知条款、以及硬守卫层——非领队调用里的 truthy `background` 被改写成 `false`，调用照常在前台执行（那是执法生效，不是故障；领队豁免——它自己的后台唤醒本来就回得来）。机理：子代理一结算，此后的后台唤醒既不回流给它、也不上传给领队，结果没有接收者。每次改写落一条 `tm_stats` 的 `bg_forced_foreground`。
+- **七个专家不得再把自己的工作后台化。** 三层：SHARED_RULES 的硬规则覆盖全部七专家、领队 Delegation 节的自知条款、以及硬守卫层——非领队调用里的 truthy `background` 被改写成 `false`，调用照常在前台执行（那是执法生效，不是故障；领队豁免——它自己的后台唤醒本来就回得来）。机理：子代理一结算，此后的后台唤醒既不回流给它、也不上传给领队，结果没有接收者。每次改写落一条 `tm_stats` 的 `bg_forced_foreground`。
 - **`envProtect: "off"` 不再抬 env 文件路径红线**（`65f738f` + `3df9c2e`）。`off` 如今只管 R6 的细粒度 ask 面 + extra-deny；`.env` / shell rc 家族在任何取值下照旧拒，覆盖 `read` / `write` / `edit` / `glob` / `grep` 与带 env 文件路径的输入字段——发布出去的拒绝语原话写明了这个范围。1.9.8 之前的发布版里 `off` 会把路径面一并短路：那是缺陷，现已修复。
 - **computer-use 升级只要一次重启——一次就是下限**（`b3393a3`）。每个版本装进自己的带版本目录，不替换任何正在运行的文件，安装可以在 OpenCode 开着时做完；那一次重启只是让宿主加载新的 MCP command。1.9.7 及更早的安装器走的是原地 `uv tool install --force` 的两趟程序（历史）。
 - **插件不再对宿主内置浏览器设任何墙。** 2026-11-07 用户决定把 `v2-browser-gate.ts` 整层删除。**已接受并写明的后果**：被提供 `browser_*` 目录的角色经浏览器可达云元数据与私网地址——插件既不拦截、也不弹窗（2.x 本来就没有对话框）。保留的东西：`tm_webfetch` / `tm_search` 自己的地址红线、权限矩阵的角色可见性、`v2-offload` 保留寻址行的快照截断。
@@ -207,9 +208,9 @@ opencode service restart
 | `tm_ledger` | Lead 的任务账本，存在宿主的 `ctx.storage` 里——2.x 不给插件 `todowrite`。 | 仅 Lead |
 | `tm_goal` | 读宿主目标；把 set / pause / resume / clear 转投 `/goal`。**已提交 ≠ 已生效。** | 读：全部角色 · 写：仅 Lead |
 
-**插件侧没有派发器。** `tm_dispatch` 已移除（这句是历史陈述，不是当前选项）：插件自己创建的子会话，你既不能从卡片打开，也不能从界面停掉。派工走宿主自己的 `task`——对领队来说 `{ background: true }` 就是标准形状（由插件强制），卡片可见、也能在宿主里停；`tm_join` 是收集侧。自 **1.9.8** 起，六个专家不得把自己的工作后台化：非领队调用里的 truthy `background` 会被改写成 `false`，调用照常在前台执行——那是执法，不是故障；机理是子代理一结算，此后的后台唤醒既不回流给它、也不上传给领队，结果没有接收者。
+**插件侧没有派发器。** `tm_dispatch` 已移除（这句是历史陈述，不是当前选项）：插件自己创建的子会话，你既不能从卡片打开，也不能从界面停掉。派工走宿主自己的 `task`——对领队来说 `{ background: true }` 就是标准形状（由插件强制），卡片可见、也能在宿主里停；`tm_join` 是收集侧。自 **1.9.8** 起，七个专家不得把自己的工作后台化：非领队调用里的 truthy `background` 会被改写成 `false`，调用照常在前台执行——那是执法，不是故障；机理是子代理一结算，此后的后台唤醒既不回流给它、也不上传给领队，结果没有接收者。
 
-**浏览器与联网授权。** 交互式浏览是宿主的 `browser_*` 目录——2026-11-07 用户决定删除 `v2-browser-gate.ts` 后，插件不再对它设墙；谁能被提供该目录，仍由权限矩阵决定。Tester 带着它是为了验证你的项目的 UI；开放联网属于 Lead 和研究员。架构师、实现者、评审**没有联网授权**——那边出现联网问题，报成缺口，绝不模拟。没有原生浏览器目录的宿主（CLI / standalone）就没有浏览器，agent 会直说。
+**浏览器与联网授权。** 交互式浏览是宿主的 `browser_*` 目录——2026-11-07 用户决定删除 `v2-browser-gate.ts` 后，插件不再对它设墙；谁能被提供该目录，仍由权限矩阵决定。Tester 带着它是为了验证你的项目的 UI；开放联网属于 Lead 和研究员。架构师、实现者、评审、Brainstorm**没有联网授权**——那边出现联网问题，报成缺口，绝不模拟。没有原生浏览器目录的宿主（CLI / standalone）就没有浏览器，agent 会直说。
 
 ---
 
@@ -218,7 +219,7 @@ opencode service restart
 一个**可选**的 MCP 服务器（`computeruse`，默认不装，作为独立的
 [Release 资产](https://github.com/Te-River/Opencode-TeamMode/releases/tag/computeruse-v0.0.9) 发布）：
 让 `Team`（主代理）和 **ComputerUser** 专家能截屏并用鼠标键盘操作。`researcher`、`tester`、
-`architect`、`implementer`、`reviewer` 在**三层**被挡住——因为第一层在真机上被证明是空操作：
+`architect`、`implementer`、`reviewer`、`brainstorm` 在**三层**被挡住——因为第一层在真机上被证明是空操作：
 ① `permission.evaluate`，宿主**确实**会对 MCP 工具触发（`action=computeruse_control_status`，
 实测），被拒角色拿到 `effect:"deny"`；② 宿主为这次调用单独抛出的内层 `execute` 事件（input 为空，
 角色在事件上）；③ 外层程序文本，匹配 `computer[\s._-]?use`——这是文本门禁，**不是沙箱**。
@@ -272,7 +273,7 @@ command；完全零重启做不到——宿主只在启动时读 MCP 连接，�
 - **卸载（offload）：** 三种结局而不是两种——卸载（载荷 + 预览 + 句柄）、**保留寻址的截断**（浏览器快照保留每一条 `[ref=…]` 行，丢掉散文，预算 1200 token）、**保留表格的截断**（报告保留行，预算 1600 token）。少一行的表格不是更小，是坏了。
 - **上下文裁剪：** 越过窗口 70% 后，已结算的消息体变成一行指针——但先卸载过，所以桩里带的是真 `tm_fetch` 句柄。回复骨架、GOAL/ACCEPTANCE、来源、系统消息和黑板注记永不被裁。
 - **重试：** 限流按名字和文本分类，然后按请求给阶梯——5s / 10s / 20s / 40s / 60s，跨请求不共享；宿主自己有倒计时就以宿主为准。硬配额只认计费那一族，且不给等待秒数。
-- **作用域：** 宿主的 hook 对每个会话都触发，所以每一层先问「这是我们七个角色之一吗」。`build`、`plan` 和你自己写的 agent 保持全新安装的样子；认不出归属的调用原样放过**并计数**，`tm_stats` 会打印 作用域：我们 · 他人 · 未判定。
+- **作用域：** 宿主的 hook 对每个会话都触发，所以每一层先问「这是我们八个角色之一吗」。`build`、`plan` 和你自己写的 agent 保持全新安装的样子；认不出归属的调用原样放过**并计数**，`tm_stats` 会打印 作用域：我们 · 他人 · 未判定。
 
 > ⚠️ **批宿主自己的对话框时，选「once」，别选「always」。** 实测：「always」记下的规则比你看的那条宽得多（批准 `Get-ChildItem env:PATH`，存下的是 `Get-ChildItem *`）；联网也一样，一条保存下来的规则对**那个项目里的每个 agent 会话**都算数。所以回复会说明这次页面是走静态白名单、走你刚答的对话框、还是走一条毫秒级就答完的保存规则——分不清这三者的 agent 会把「没弹窗」报成「那个站点是允许的」。
 
@@ -336,7 +337,7 @@ command；完全零重启做不到——宿主只在启动时读 MCP 连接，�
 
 ## ❓ 故障排查
 
-**会不会很烧 token？** 恰恰相反，省 token 才是目的。卸载、约 120 token 的预览、Code Mode，全都是因为七个角色的流水线要是裸接一个上下文窗口，那才叫烧 token。治理层是省的那一方，省了多少 `tm_stats` 会写出来。
+**会不会很烧 token？** 恰恰相反，省 token 才是目的。卸载、约 120 token 的预览、Code Mode，全都是因为八个角色的流水线要是裸接一个上下文窗口，那才叫烧 token。治理层是省的那一方，省了多少 `tm_stats` 会写出来。
 
 **我设的 `TM_*` 变量没反应。** 正常——配置已经搬到 JSON 了。把值搬进 `team-mode.jsonc` 里对应的注册表键，再跑一次 `tm_stats`：它的分层配置小节会点名每个键的来源文件，于是你以为被认了的那个值，来源栏会显示不是你改的那个文件。
 
@@ -369,7 +370,7 @@ command；完全零重启做不到——宿主只在启动时读 MCP 连接，�
 [Apache License 2.0](./LICENSE)
 
 - [npm 包](https://www.npmjs.com/package/@te-river/opencode-team-mode) — `@te-river/opencode-team-mode`
-- [安装指南（**OpenCode 2.x**）](./docs/installation-v2.md) — 受支持的装法；七个角色和六条命令要生成到配置目录（插件能在 runtime 注册 agent，但契约是这些文件：权限显式，且 runtime 注册能否活过配置合并尚未验证）；该页顶部有可直接复制的安装 / 更新 / 验证 TL;DR
+- [安装指南（**OpenCode 2.x**）](./docs/installation-v2.md) — 受支持的装法；八个角色和六条命令要生成到配置目录（插件能在 runtime 注册 agent，但契约是这些文件：权限显式，且 runtime 注册能否活过配置合并尚未验证）；该页顶部有可直接复制的安装 / 更新 / 验证 TL;DR
 - [安装指南（1.18.x）](./docs/installation.md) — **仅历史**：那个人格已在 1.7.0 线里移除
 - [OpenCode](https://opencode.ai) · [文档](https://opencode.ai/docs) · [插件 API](https://opencode.ai/docs/plugins)
 - 模块地图、每层接缝和所有实测到的宿主事实：[AGENTS.md](./AGENTS.md)；每条 v2 论断背后的带日期证据：[docs/v2-port-notes.md](./docs/v2-port-notes.md)

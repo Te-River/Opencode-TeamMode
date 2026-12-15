@@ -14,7 +14,7 @@
  * (#95). Those need this seam proven live first.
  *
  * Two host limits are stated rather than discovered later:
- *  - creating agents: `AgentEditor` has no `add`, so the six roles must come
+ *  - creating agents: `AgentEditor` has no `add`, so the eight roles must come
  *    from the user's config (the installer writes `agents/*.md`).
  *  - the default agent: NOT a plugin capability.  Probed on a live 2.1.4 host
  *    (2026-10-25), the plugin ctx `agent` domain carries `get / list / transform /
@@ -712,7 +712,7 @@ export const v2Personality: V2Plugin = {
     // until the real reader is installed, each one says "nothing observed yet"
     // instead of inventing a zero.
     /** How many times `ctx.agent.transform` actually handed us an editor.  Zero is
-     *  "nobody has looked", which is NOT the same fact as "all six roles found". */
+     *  "nobody has looked", which is NOT the same fact as "all eight roles found". */
     let agentsEditorRounds = 0
     /** The role ids the HOST resolved in a real request — the only observation that
      *  separates "installed but invisible to the snapshot" from "not installed". */
@@ -910,7 +910,7 @@ export const v2Personality: V2Plugin = {
           // Recorded HERE, at the moment of observation.  The host defers this
           // callback, so the boot record cannot claim anything about what has not
           // happened yet — least of all `agents_missing: ""`, which reads as
-          // "all six roles found" when the truth at that instant was "nobody has
+          // "all eight roles found" when the truth at that instant was "nobody has
           // looked".  `agents_default` is NOT part of the observation: it comes from
           // the installer's `default_agent` key (read synchronously at boot), because
           // 2.1.x gives the plugin no `editor.default` to call at all.
@@ -933,7 +933,7 @@ export const v2Personality: V2Plugin = {
               agents_unmapped: [...unmappedActions].join(" "),
               agents_merged_conflicts: [...mergeConflicts].join(" "),
               agents_normalized: true,
-              // Is "all six missing" the host having no roles, or the callback
+              // Is "all eight missing" the host having no roles, or the callback
               // firing before it loaded them?  Those need different fixes and the
               // difference is not guessable from the outside — the editor's own view
               // is the only witness.
@@ -945,7 +945,7 @@ export const v2Personality: V2Plugin = {
                 }
               })(),
               // The ids the transform callback can SEE — which is the set from BEFORE the config
-              // directory merges, so it never contains our six roles. Named for what it measures:
+              // directory merges, so it never contains our eight roles. Named for what it measures:
               // the old name implied "the editor's ids" and the filter made it look truncated
               // (2 of 7) when the truth is that the transform runs too early to see them.
               agents_editor_ids_at_transform: (() => {

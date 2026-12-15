@@ -348,14 +348,14 @@ export function bootSnapshots(
 
 /** A2: the sentence about roles the editor snapshot did not list — ONE definition,
  *  printed by both places that used to paste "配置里缺角色".  That phrase was a false
- *  assertion: measured on 2.0.20 all six role files exist and the host runs them
+ *  assertion: measured on 2.0.20 all eight role files exist and the host runs them
  *  (`--agent team` resolves, child sessions start), while `ctx.agent.transform` hands
  *  the agent set from BEFORE the config directory merged.
  *
  *  "已装" is a PER-ID observation, so the line is built per id.  The first version only
  *  required `agents_resolved_in_request` to be non-empty and then asserted "installed,
  *  snapshot blind" for the WHOLE unseen list — but on a cold 2.0.20 boot the pre-merge
- *  snapshot misses all six while the request has resolved just `team`, so five roles
+ *  snapshot misses all seven while the request has resolved just `team`, so six roles
  *  nobody had ever observed were written up as a conclusion.  Two strengths, never mixed
  *  inside one sentence; when both sets are non-empty the line says them as two segments:
  *   · unseen AND resolved in a request ⇒ installed, snapshot blind;

@@ -2,11 +2,11 @@
  * tm_board_write — the write side of the blackboard (2026-09-23).
  *
  * Why it exists: the board is the one place an oversized deliverable is
- * supposed to go, but reaching it needs a write-capable file tool, and three of
- * the six roles carry none: `architect` and `researcher` get no write/edit/bash
- * from `whitelist()` and `reviewer` has only the read-only bash whose redirects
- * P3 refuses — all three keep the read-capable tm_* set, so they are not
- * tool-less.  Every "write the design doc to the board" dispatch therefore ended
+ * supposed to go, but reaching it needs a write-capable file tool, and five of
+ * the eight roles carry none: `architect`, `researcher`, `computerUser` and
+ * `brainstorm` get no write/edit/bash from `whitelist()`, and `reviewer` has
+ * only the read-only bash whose redirects P3 refuses — all five keep the
+ * read-capable tm_* set, so they are not tool-less.  Every "write the design doc to the board" dispatch therefore ended
  * as `BLACKBOARD WRITE FAILED` with the document pasted inline anyway — the
  * reply shape this team exists to enforce (skeleton + path, never a wall of
  * text) was un-followable for exactly the two roles that produce the longest
