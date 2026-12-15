@@ -147,9 +147,6 @@ export interface TmConfig {
   splitAdvice: "on" | "off"
   splitBriefTokens: number
   splitMaxCriteria: number
-  /** Code Mode adoption hint after a run of native calls. */
-  probeChain: "on" | "off"
-  probeChainAfter: number
   /** Token budget a native browser snapshot keeps (addressing lines). */
   nativeSnapshotMaxTokens: number
   /** Token budget a native report keeps (tables). */

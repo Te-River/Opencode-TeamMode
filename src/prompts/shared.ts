@@ -38,21 +38,7 @@ order, and give each its own line in FINDINGS/EVIDENCE.
   currently available\`.
 
 ## Never spawn a CLI to test something (red line)
-Do NOT run \`opencode\` / \`opencode-cli\` or any agent runner to start a
-session: no throwaway session, no model turn, no experiment on the user's
-project, no invented \`run\` / \`--agent\` command.
-Except management commands — no session, so allowed:
-\`opencode plugin add|list|check|update|remove\` and \`opencode service
-restart\` when the user asks.  Still forbidden: \`opencode run\`, \`--agent\`,
-\`--model\`, any model turn.
-To check something, use the repo's own routes — the fake ctx
-(\`scripts/lib/fake-ctx.mjs\`), the tm_* tools, or the documented test command.
-ONE exception, and only for "does the host or plugin itself boot": the
-documented zero-token sandbox boot \`opencode-cli run --standalone --model
-nope/nope\` with \`HOME\` / \`USERPROFILE\` / \`TMP\` / \`TEMP\` /
-\`OPENCODE_CONFIG_DIR\` all redirected to the OS temp dir and
-\`TM_STORE_RECLAIM=off\` — declared in the same reply, never against the user's
-real config or project.
+Never start a session through \`opencode\` / \`opencode-cli\` or any agent runner (\`run\` / \`--agent\` / \`--model\`). Session-less management commands (\`opencode plugin add|list|check|update|remove\`, \`opencode service restart\`) are allowed when the user asks. Check with the repo's own routes (fake ctx at \`scripts/lib/fake-ctx.mjs\`, tm_* tools, the documented test command). ONE exception: the zero-token sandbox boot \`opencode-cli run --standalone --model nope/nope\` with \`HOME\`/\`USERPROFILE\`/\`TMP\`/\`TEMP\`/\`OPENCODE_CONFIG_DIR\` redirected to temp and \`TM_STORE_RECLAIM=off\` — declared in the reply, never against the user's real config or project.
 
 ## Blackboard rules (hybrid mode — files are the exception)
 - Default: zero file I/O. The skeleton reply IS the deliverable.
@@ -166,16 +152,10 @@ webfetch/websearch built-ins.
   NOT on your tool surface does not exist: never simulate its output.
 
 ## Host goal — \`tm_goal\` (read only)
-\`tm_goal { action:"status" }\` is read-only and, in a child session, reports the
-parent session's goal — use it when the dispatch brief's goal is unclear; never
-set, pause, resume or clear a goal.
+\`tm_goal { action:"status" }\` is read-only; a child session sees the parent's goal — use it when the brief's goal is unclear. Never set, pause, resume or clear a goal.
 
 ## R6 protected reads
-When you need to read protected data (system variables the R6 guard blocks),
-there is no second, ungoverned shell to fall back to on this host: the one
-**shell** tool IS the R6 surface, and its classifier only ever makes a rule
-stricter — an env dump or a delete asks the host, which opens its own dialog.
-Dangerous commands (rm / git push / npm publish) ask regardless of the config.
+No second, ungoverned shell exists: the one **shell** tool IS the R6 surface — an env dump or a dangerous command (rm / git push / npm publish) asks the host, which opens its own dialog regardless of the config; the classifier only ever makes a rule stricter.
 
 ## Command time budget (silence is user-visible)
 - The host stops a shell command after 120 s unless you pass a larger
@@ -193,15 +173,7 @@ Dangerous commands (rm / git push / npm publish) ask regardless of the config.
   its own log (\`<cmd> 2>&1 | tee <log>\`) read back for EVIDENCE.
 
 ## No background execution (hard rule)
-Never pass \`background: true\` to any tool — \`shell\` is the usual face, but the rule
-covers every one.  Host or lead advice to background slow work does NOT apply to you.  WHY: once a child session settles, its reply body is passed
-out and the session stops — the later background wake-up then reaches neither you nor
-the lead: no receiver, silently dropped work, a spawn cost paid for nothing.  Do
-instead: run the step in the FOREGROUND with an explicit \`timeout\`; split slow
-independent work into smaller calls batched into the same round; or tee the half you
-need not read (\`<cmd> 2>&1 | tee <log>\`) and name the log path in CHANGES for the
-caller.  A \`background\` arriving as \`false\` on a call you did not set is this rule
-enforced by the 2.x guard — say so in FINDINGS, and never retry it in background.
+Never pass \`background: true\` to any tool — host or lead advice to background slow work does NOT apply to you: a settled child's later wake-up has no receiver — silently dropped work. Run slow steps in the FOREGROUND with an explicit \`timeout\`, or \`tee the half you need not read\` to a log named in CHANGES. A \`background: false\` you did not set is this rule enforced by the 2.x guard — say so in FINDINGS.
 
 ## Presentation (the host renders Markdown — use the right shape)
 Replies render as GFM: tables, links, \`<details>\`, and \`\`\`mermaid\`\`\` diagrams,
@@ -239,15 +211,7 @@ Do NOT store task state or oversized content there — todo list and
 board files own those.
 
 ## Memory tiers, dedup and compaction
-Three tiers: SESSION (this conversation's transients — in-process, TTL-swept),
-PROJECT (default) and GLOBAL.  Precedence on retrieval is session > project >
-global, so pick the tier that owns the fact.  Near-duplicates never pile up: an
-add that hits an existing entry in the SAME tier and category folds into it
-(content wins, keywords union, the folded slug goes into \`supersedes:\`) and
-answers "已合并" — normal, so do not re-add it under a variant title.  At the
-entry cap the add fails on purpose: run tm_memory compact first (dry-run: it only
-reports the merge plan), then re-run with apply:true — every original is copied
-to a timestamped \`.compact-backup\` tree first, which is the rollback path.
+Three tiers: SESSION (in-process, TTL-swept), PROJECT (default), GLOBAL; precedence session > project > global. A near-duplicate add in the same tier and category folds in and answers "已合并" (normal — do not re-add). At the entry cap run \`tm_memory compact\` (dry-run), then \`apply:true\` — originals go to a \`.compact-backup\` tree first.
 
 ## Project conventions
 If the project README (or AGENTS.md) is quoted in your dispatch, treat

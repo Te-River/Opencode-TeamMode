@@ -414,11 +414,12 @@ const eq = (a, b, msg) => assert.strictEqual(a, b, msg)
 {
   // The registry count is pinned here: the 6 prune keys left with the
   // context-prune feature (65 → 59), host 2.4.4's namespace gate added
-  // `hostNamespaceGate` back (59 → 60), and the nested-CLI refusal at the host's
-  // shell-creation seam added `nestedCliGuard` (60 → 61). A silent re-add must
-  // fail loudly, and so must a new key nobody counted — the ALL-KEYS loop below
-  // covers its template.
-  assert.equal(CONFIG_KEYS.length, 61, "the registry carries 61 keys (59 after the prune removal + hostNamespaceGate from the 2.4.4 gate + nestedCliGuard from the shell create.before guard)")
+  // `hostNamespaceGate` back (59 → 60), the nested-CLI refusal at the host's
+  // shell-creation seam added `nestedCliGuard` (60 → 61), and the Code Mode
+  // adoption hint's two keys left with the feature (61 → 59). A silent re-add
+  // must fail loudly, and so must a new key nobody counted — the ALL-KEYS loop
+  // below covers its template.
+  assert.equal(CONFIG_KEYS.length, 59, "the registry carries 59 keys (59 after the prune removal + hostNamespaceGate + nestedCliGuard = 61, then −2 for the removed Code Mode adoption hint)")
   assert.ok(CONFIG_KEYS.some((k) => k.key === "hostNamespaceGate" && k.default === "on" && k.type === "string"), "hostNamespaceGate is registered as an on/off knob, default on")
   assert.ok(!CONFIG_KEYS.some((k) => k.redLine && k.key === "hostNamespaceGate"), "…and it is NOT a red line (a project may not flip the gate off, but the global layer can — the red-line table stays the five documented knobs)")
   // The nested-CLI guard's knob: default ON (a session must not silently lose the

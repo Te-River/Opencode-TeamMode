@@ -293,7 +293,7 @@ command；完全零重启做不到——宿主只在启动时读 MCP 连接，�
 
 这个走法和优先级是宿主自己的配置分层规则，照抄而不是自创。JSONC 注释在字节层被掩掉，所以注释掉的行不会被当成生效；某一层解析失败就**整层**跳过；单个坏键只损失它自己，未知键会告警且永不应用。
 
-**它会自己写一份。** 全局文件不存在时，插件在启动时创建它——原子写、绝不覆盖已有文件——把**全部 60 个**注册表键各写成一行带说明的**注释**。它解析出来是 `{}`，你取消注释之前什么都不设。`autoCreate: false`（或 `TM_CONFIG_AUTOCREATE=off`）可关。
+**它会自己写一份。** 全局文件不存在时，插件在启动时创建它——原子写、绝不覆盖已有文件——把**全部 59 个**注册表键各写成一行带说明的**注释**。它解析出来是 `{}`，你取消注释之前什么都不设。`autoCreate: false`（或 `TM_CONFIG_AUTOCREATE=off`）可关。
 
 **红线键**（`envProtect`、`r6FineAsk`、`privateSpace`、`webfetchAllowedDomains`、`bashReadonlyAllowed`）**只在 global 或 `system` 层被认**。项目文件可以写，但值会被忽略并报出来——一份提交进仓库的项目配置，不该替所有 clone 的人关掉守卫。这个集合从注册表推导，所以新加的红线键天然就是红线。**`hostNamespaceGate`（默认 `on`，不是红线键）** 收窄宿主内建命名空间工具（`automation_*` / `opencode_*`）：读形状的调用全角色放行，改状态的调用仅领队；认不出形状的调用放行并计数，而不是猜着拦。
 
@@ -328,7 +328,7 @@ command；完全零重启做不到——宿主只在启动时读 MCP 连接，�
 }
 ```
 
-你自己的定义优先，插件绝不覆盖。让这层配置值得信任的只有一条规则：**`CONFIG_KEYS` 就是注册表，也是唯一事实来源**（**61 个键**）——不在里面的键会被报成未知且永不应用；`tm_stats` 会渲染每个键的来源、被跳过的层、未知键，以及被它忽略掉的红线尝试。最新的非红线键是 `nestedCliGuard`（默认 `"on"`）：Team 会话里，第一条可执行 token 是 `opencode` / `opencode-cli` / `claude` / `codex` / `gemini` 的 shell 命令会被拒；`opencode plugin …` 管理命令与文档化的零 token 沙箱 boot（`--standalone --model nope/nope`）放行。
+你自己的定义优先，插件绝不覆盖。让这层配置值得信任的只有一条规则：**`CONFIG_KEYS` 就是注册表，也是唯一事实来源**（**59 个键**）——不在里面的键会被报成未知且永不应用；`tm_stats` 会渲染每个键的来源、被跳过的层、未知键，以及被它忽略掉的红线尝试。最新的非红线键是 `nestedCliGuard`（默认 `"on"`）：Team 会话里，第一条可执行 token 是 `opencode` / `opencode-cli` / `claude` / `codex` / `gemini` 的 shell 命令会被拒；`opencode plugin …` 管理命令与文档化的零 token 沙箱 boot（`--standalone --model nope/nope`）放行。
 
 **三个 `TM_*` 名字作为内部 / 测试开关存活，它们不是配置：** `TM_STORE_RECLAIM`（覆盖 `storeReclaim`）、`TM_V2_PROBE`（一个 JSONL 路径，表面探针把宿主真实的工具 id、权限动作名和参数键**名**记进去——只有名字和计数，绝不记命令行、路径、URL 或值）、`TM_CONFIG_AUTOCREATE`（`off` 抑制惰性模板的创建）。
 

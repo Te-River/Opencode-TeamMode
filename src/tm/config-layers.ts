@@ -181,12 +181,10 @@ export const CONFIG_KEYS: readonly ConfigKeySpec[] = [
   { key: "compactionContext", type: "string", default: "on", enum: ["on", "off"], doc: "（v1-only）压缩时推送必须存活的上下文清单。" },
   { key: "shellEnv", type: "string", default: "", doc: "（v1-only）注入 shell 的 K=V;K2=V2 白名单透传。" },
   { key: "ptcWebBridge", type: "string", default: "on", enum: ["on", "off"], doc: "（v1-only）tm_ptc_run 的 web 桥。" },
-  // ---- native offload / probe chain ----
+  // ---- native offload ----
   { key: "nativeOffload", type: "string", default: "on", enum: ["on", "off"], doc: "宿主原生工具（read/grep/shell…）的大结果是否按 JIT 治理卸载；off = 原样进上下文。" },
   { key: "nativeSnapshotMaxTokens", type: "number", default: 1200, min: 100, max: 20_000, doc: "原生浏览器快照按寻址行保留的 token 预算。" },
   { key: "nativeReportMaxTokens", type: "number", default: 1600, min: 200, max: 20_000, doc: "原生报告形结果按表格保留的 token 预算。" },
-  { key: "probeChain", type: "string", default: "on", enum: ["on", "off"], doc: "连续原生 read/grep/glob/shell 后追加一行 Code Mode 采用提示；off = 关闭。" },
-  { key: "probeChainAfter", type: "number", default: 3, min: 0, max: 1000, doc: "连续多少次原生调用后开始提示；0 = 关闭。" },
   // ---- v2 request layers ----
   { key: "v2CodeMode", type: "string", default: "", doc: "v2 工具交付：direct = 发送 options.codemode=false；空 = 目录模式。" },
   { key: "retry", type: "string", default: "on", enum: ["on", "off"], doc: "错峰重试：识别限流 + 注入等待 + 冷却，并管住 tm_webfetch/tm_search 的 HTTP 重试；固定阶梯 5s/10s/20s（第1/2/3次重试），off = 两处都关闭。" },

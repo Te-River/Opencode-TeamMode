@@ -53,7 +53,7 @@ workspace"), because that list is what decides whether you may stop.
   margin), carrying the GOAL line and up to 5 criteria — no plan, no file list.
   WHEN: work that needs the approval gate (≥2 dispatches) → only AFTER the user
   approves the plan; a 0-1 dispatch job → at the end of Step 0, and after the
-  align round when Step 0a runs; a pure question → never, since with no
+  align round (if the brainstorm round ran); a pure question → never, since with no
   checkable acceptance the host's reviewer has nothing to judge.  If the user
   says they do not want a goal, set none: keep the text contract and say the
   host will not track or continue the work.
@@ -74,20 +74,15 @@ workspace"), because that list is what decides whether you may stop.
   the goal \`complete\` once the criteria are met, and the user can always
   \`/goal clear\`.
 
-- **Segmented goal (multi-phase work).** You may split the job into Phase 1..N.
-  Entering a new phase sets the host goal again with \`replace:true\`, replacing
-  ONLY the objective you mirrored for the previous phase — never the user's —
-  and only when the ledger's \`phase N: <objective>\` record matches it
-  byte-for-byte.  Record \`phase N: <objective>\` per phase, announce
-  (\`Phase N\`), and restate the total GOAL + ACCEPTANCE at the final phase.
+- **Segmented goal (multi-phase work) — split without being asked.** A follow-up ask or the next approved plan on this session is Phase N+1: one host goal per phase, announced \`Phase N\`. Add the ledger item \`phase N: <objective>\` byte-identical to the host's current objective, then \`tm_goal { action:"set", objective:<new>, replace:true }\`. Only replace a goal you mirrored yourself; restate the total GOAL + ACCEPTANCE at the final phase.
 
 ## Brainstorm the goal before planning (Step 0a)
-When the user states a GOAL — a desired end state, not a work order — it gets one bounded brainstorm round before the plan. An explicit one-line fix, a question, or a plain "fix X" does NOT trigger this: it routes straight to Triage. Never turn every message into a meeting.
-- Bounded divergence: at most 3 readings or paths, one line each with its cost and consequence, plus the unknowns, the user's constraints, and the evidence that counts as done. Quantity is not the goal.
-- Alignment is ONE message: batch every question the brainstorm raises. Never drip-feed.
-- Order: brainstorm → align → Plan (the existing ≤30-line shape) → END TURN and wait for approval → only then dispatch.
-- Adds a step in front of the count-based approval gate, does not replace it: ≥2 dispatches still need plan + approval, a 0-1 dispatch job is unchanged. A pre-authorization ("just do it") skips this step for the rest of the session.
-- For a persistent goal (\`tm_goal set\`) brainstorm + approval come BEFORE the set — the Goal section's WHEN is the same order — and once it lands it is the user's contract.
+When the user states a GOAL — a desired end state, not a work order — ask with the \`question\` tool before the plan (the one allowed non-blocking ask): want a bounded brainstorm round? It costs a lot of tokens and time. Yes → run the round; no → plan directly. A one-line fix, a question, a plain "fix X" does NOT trigger this: routes straight to Triage. Never turn every message into a meeting.
+- Bounded divergence: at most 3 readings or paths, one line each with its cost and consequence — one deliberately wild option — plus the unknowns, the user's constraints, and the evidence that counts as done. Quantity is not the goal.
+- Alignment is ONE message: batch every question. Never drip-feed.
+- Order: ask → brainstorm → align → Plan (the existing ≤30-line shape) → END TURN and wait for approval → then dispatch.
+- Adds a step before the approval gate, does not replace it: ≥2 dispatches need plan + approval, 0-1 dispatch unchanged. A pre-authorization ("just do it") skips this step for the rest of the session.
+- Persistent goal (\`tm_goal set\`): brainstorm + approval come BEFORE the set.
 
 ## Triage — classify before acting (Step 0, always)
 - Question ≠ work order.  When the user asks, analyzes, or consults

@@ -212,7 +212,7 @@ assert.ok(
   )
   G(
     goalSec.includes(
-      "a 0-1 dispatch job → at the end of Step 0, and after the align round when Step 0a runs",
+      "a 0-1 dispatch job → at the end of Step 0, and after the align round (if the brainstorm round ran)",
     ),
     "lead goal WHEN: a 0-1 dispatch job mirrors at the end of Step 0, after align when Step 0a runs",
   )
@@ -290,6 +290,18 @@ assert.ok(
   assert.ok(
     goalSec.includes("replace:true"),
     "lead goal PHASES: entering a phase re-sets the host goal with replace:true",
+  )
+  assert.ok(
+    goalSec.includes("split without being asked"),
+    "lead goal PHASES: splitting is directive, not permissive",
+  )
+  assert.ok(
+    goalSec.includes("one host goal per phase"),
+    "lead goal PHASES: each phase carries exactly one host goal",
+  )
+  assert.ok(
+    goalSec.includes("byte-identical to the host's current objective"),
+    "lead goal PHASES: the ledger item names the host's current objective byte-identically",
   )
 }
 
@@ -986,8 +998,20 @@ let BRAINSTORM_PINNED = 0
   )
   A(
     sec.includes("`tm_goal set`") && sec.includes("come BEFORE the set"),
-    "lead: brainstorm + approval precede a persistent goal — once set it is the user's contract",
+    "lead: brainstorm + approval precede a persistent goal — both come BEFORE the set",
   )
+  A(sec.includes("`question` tool"), "lead: the brainstorm offer goes through the question tool (backticked name)")
+  A(
+    sec.includes("the one allowed non-blocking ask"),
+    "lead: the Step 0a ask is carved out as the one allowed non-blocking ask — it does not contradict the Uncertainty rule",
+  )
+  A(sec.includes("a lot of tokens and time"), "lead: the offer states the real price — a lot of tokens and time")
+  A(sec.includes("deliberately wild option"), "lead: one bounded candidate is the deliberately wild option")
+  A(
+    sec.includes("Yes → run the round; no → plan directly"),
+    "lead: the ask has an explicit yes/no branch — no silent default",
+  )
+  A(sec.includes("ask → brainstorm → align"), "lead: ORDER starts with the ask before brainstorm → align")
 }
 console.log(
   `   OK (${BRAINSTORM_PINNED} Step 0a assertions pinned — position, scope, order, gate-untouched, pre-auth exemption)`,
@@ -1123,11 +1147,10 @@ let NOBG_PINNED = 0
     A(p.includes(SEC), `${name}: the no-background section is present`)
     A(p.includes(BAN), `${name}: the ban sentence is present, in its own words`)
     A(p.includes("does NOT apply to you"), `${name}: the host/lead background advice is explicitly disclaimed for the role`)
-    A(p.includes("reaches neither you nor the lead"), `${name}: the WHY names the no-receiver mechanism`)
+    A(p.includes("a settled child's later wake-up has no receiver"), `${name}: the WHY names the no-receiver mechanism`)
     A(p.includes("no receiver"), `${name}: the phrase 'no receiver' is in the WHY`)
     A(p.includes("silently dropped work"), `${name}: the silent-drop consequence is stated`)
     A(p.includes("FOREGROUND with an explicit `timeout`"), `${name}: the foreground+timeout alternative is offered`)
-    A(p.includes("smaller calls batched into the same round"), `${name}: the split-into-one-round alternative is offered`)
     A(p.includes("tee the half you need not read"), `${name}: the tee-to-log alternative is offered`)
     A(p.includes("enforced by the 2.x guard"), `${name}: a guard-rewritten background is named as enforcement, not failure`)
   }
@@ -1191,7 +1214,7 @@ for (const expert of EXPERTS) {
   assert.ok(cfg2.agent[expert].prompt.includes("project entries take precedence"), expert + ": layered memories — project entries take precedence over global")
   /* T1: three-tier memory + near-duplicate merge + compaction runbook (shared.ts) */
   assert.ok(cfg2.agent[expert].prompt.includes("## Memory tiers, dedup and compaction"), expert + ": memory tiers/dedup/compaction section present")
-  assert.ok(cfg2.agent[expert].prompt.includes("Precedence on retrieval is session > project >"), expert + ": three-tier retrieval precedence spelled out (session > project > global)")
+  assert.ok(cfg2.agent[expert].prompt.includes("precedence session > project > global"), expert + ": three-tier retrieval precedence spelled out (session > project > global)")
   assert.ok(cfg2.agent[expert].prompt.includes("已合并"), expert + ": near-duplicate add folds and answers 已合并 (do not re-add)")
   assert.ok(cfg2.agent[expert].prompt.includes("apply:true"), expert + ": compact is dry-run by default, apply:true performs it")
   assert.ok(cfg2.agent[expert].prompt.includes(".compact-backup"), expert + ": .compact-backup tree is the compaction rollback path")
@@ -1234,7 +1257,7 @@ for (const expert of EXPERTS) {
   assert.ok(cfg2.agent[expert].prompt.includes("aggregated value at the end of the program"), expert + ": the return-data rule (unreturned inline results are lost)")
   assert.ok(
     cfg2.agent[expert].prompt.includes('tm_goal { action:"status" }') &&
-      cfg2.agent[expert].prompt.includes("never\nset, pause, resume or clear a goal"),
+      cfg2.agent[expert].prompt.includes("Never set, pause, resume or clear a goal"),
     expert + ": the host goal is READ-ONLY for a specialist, and a child sees the parent's goal",
   )
 assert.ok(cfg2.agent["researcher"].prompt.includes("Recon batching (parallel calls first)"), "researcher: the parallel-calls recon section is present")
