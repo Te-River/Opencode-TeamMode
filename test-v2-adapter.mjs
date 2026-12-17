@@ -33,6 +33,7 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 
 import plugin from "./dist/index.js"
 import { agents } from "./dist/agents.js"
+import { normalizeAgentName } from "./dist/identity.js"
 import { commands } from "./dist/commands.js"
 import { applyV2Probe, probeSummary } from "./dist/host/v2-probe.js"
 import { makeFakeCtx, withCapturedConsole } from "./scripts/lib/fake-ctx.mjs"
@@ -1684,7 +1685,7 @@ assert.deepEqual(untouched.input, { command: "npm test" }, "other tools are neve
 const noObj = { tool: "subagent", sessionID: "ses_1", agent: "team", input: null }
 await fake.hook("tool.execute.before").fire(noObj)
 assert.equal(noObj.input, null, "an input that is not an object is left alone rather than invented")
-console.log("   OK (lead → background true, brainstorm → background false, team/brainstorm targets refused, nothing else touched)")
+console.log("   OK (lead → background true, brainstorm → background false, non-specialist targets refused, nothing else touched)")
 
 console.log("7c2. non-lead Team calls may not background their own work — the mirror of the force")
 let BGD_PINNED = 0
@@ -1694,7 +1695,7 @@ let BGD_PINNED = 0
     assert.ok(cond, msg)
   }
   const { createTeamScope } = await import("./dist/host/v2-scope.js")
-  const { applyV2BackgroundForce, applyV2NonLeadBackgroundDeny, isBackgroundTruthy } = await import("./dist/host/v2-guard.js")
+  const { applyV2BackgroundForce, applyV2NonLeadBackgroundDeny, isBackgroundTruthy, NESTED_ALLOWED } = await import("./dist/host/v2-guard.js")
   const scope = createTeamScope(Object.keys(agents).map((id) => id.toLowerCase()))
   const f = makeFakeCtx({ directory: ws, agents: [] })
   const rows = []
@@ -1754,9 +1755,12 @@ let BGD_PINNED = 0
   assert.strictEqual(kidAnon.input.background, false, "(d) ours-by-session and nameless: the stored brainstorm role answers, so the force still lands false")
   assert.strictEqual(bgf.report.forcedForeground, 2, "(d) …and lands on forcedForeground, not on a skip")
   assert.strictEqual(bgf.report.noAgentSkipped, 0, "(d) …no-agent skip stays 0 when the store knows the caller")
-  //     …target seal: brainstorm may not re-enter `team` or `brainstorm` (its
-  //     `resource:"*"` allow would otherwise match both); six specialists and
-  //     foreign built-ins stay allowed, and lead dispatches are never target-checked.
+  //     …target seal is a WHITELIST (host 2.6.0): brainstorm may dispatch ONLY the
+  //     six Team specialists; `team`, `brainstorm`, the foreign built-ins (`general`,
+  //     `explore`), unknown names and a blank target are all refused — its
+  //     `resource:"*"` allow would otherwise match any of them, 2.6.0 defaults subagent
+  //     depth to 2, and `general` is a foreign session our scope never governs. Lead
+  //     dispatches are never target-checked.
   const fireForce = (ev) => {
     let msg = ""
     try {
@@ -1771,13 +1775,34 @@ let BGD_PINNED = 0
   assert.strictEqual(kidSelf.input.background, undefined, "(d) a refused call's input is not rewritten")
   const kidTeam = { tool: "subagent", sessionID: "ses_bs", agent: "brainstorm", input: { agent: "Team", prompt: "x" } }
   assert.ok(fireForce(kidTeam).includes("team"), "(d) brainstorm → team (any spelling) is REFUSED")
-  assert.strictEqual(bgf.report.refusedNested, 2, "(d) both refusals are counted")
-  const kidSpec2 = { tool: "subagent", sessionID: "ses_bs", agent: "brainstorm", input: { agent: "architect", prompt: "x" } }
-  assert.strictEqual(fireForce(kidSpec2), "", "(d) brainstorm → architect is allowed")
-  assert.strictEqual(kidSpec2.input.background, false, "(d) …and forced synchronous")
-  const kidForeignTarget = { tool: "subagent", sessionID: "ses_bs", agent: "brainstorm", input: { agent: "explore", prompt: "x" } }
-  assert.strictEqual(fireForce(kidForeignTarget), "", "(d) a foreign built-in target (explore) is left alone — not ours to refuse")
-  assert.strictEqual(kidForeignTarget.input.background, false, "(d) …still synchronous, because the caller is non-lead")
+  assert.strictEqual(kidTeam.input.background, undefined, "(d) a refused call's input is not rewritten")
+  for (const target of ["explore", "general", "some_custom_agent"]) {
+    const ev = { tool: "subagent", sessionID: "ses_bs", agent: "brainstorm", input: { agent: target, prompt: "x" } }
+    assert.ok(fireForce(ev).includes("只允许一层"), `(d) brainstorm → ${target} is REFUSED — the six-specialist whitelist, not a black-list`)
+    assert.strictEqual(ev.input.background, undefined, `(d) a refused ${target} call's input is not rewritten`)
+  }
+  const kidBlank = { tool: "subagent", sessionID: "ses_bs", agent: "brainstorm", input: { prompt: "x" } }
+  const blankMsg = fireForce(kidBlank)
+  assert.ok(blankMsg.includes("只允许一层"), "(d) a blank target is REFUSED too — an unnamed target is not one of the six")
+  assert.ok(blankMsg.includes("(空)") && !blankMsg.includes("undefined"), "(d) …and the refusal names it as (空), never `undefined`")
+  assert.strictEqual(kidBlank.input.background, undefined, "(d) a refused blank-target call's input is not rewritten")
+  assert.strictEqual(bgf.report.refusedNested, 6, "(d) every refusal is counted: brainstorm, team, explore, general, unknown, blank")
+  for (const target of ["architect", "implementer", "reviewer", "tester", "researcher", "computerUser"]) {
+    const ev = { tool: "subagent", sessionID: "ses_bs", agent: "brainstorm", input: { agent: target, prompt: "x" } }
+    assert.strictEqual(fireForce(ev), "", `(d) brainstorm → ${target} is allowed (the six-specialist whitelist)`)
+    assert.strictEqual(ev.input.background, false, `(d) …and ${target} is forced synchronous`)
+  }
+  //     …and the whitelist is BOUND to the export's specialist family: a role renamed,
+  //     added or removed in agents.ts turns this red instead of silently refusing (or
+  //     admitting) the stale name forever.
+  const WIN_SPECIALISTS = Object.keys(agents)
+    .map((id) => normalizeAgentName(id))
+    .filter((id) => id !== "team" && id !== "brainstorm")
+    .sort()
+  B(
+    JSON.stringify([...NESTED_ALLOWED].map((id) => normalizeAgentName(id)).sort()) === JSON.stringify(WIN_SPECIALISTS),
+    `(d) NESTED_ALLOWED IS the export's specialist family minus team/brainstorm (${WIN_SPECIALISTS.join(", ")})`,
+  )
   const leadToBrainstorm = { tool: "subagent", sessionID: "ses_lead", agent: "team", input: { agent: "brainstorm", prompt: "x" } }
   assert.strictEqual(fireForce(leadToBrainstorm), "", "(d) lead → brainstorm is NOT refused — only non-lead callers are checked")
   assert.strictEqual(leadToBrainstorm.input.background, true, "(d) …and keeps the lead's background:true")
@@ -2065,7 +2090,7 @@ console.log("7e. Team-scope isolation — nothing outside Team may be touched (#
   const bOurs = { tool: "subagent", sessionID: "ses_team", agent: "team", input: { prompt: "x" } }
   await f.hook("tool.execute.before").handlers.forEach((h) => h(bOurs))
   assert.equal(bOurs.input.background, true, "ours still gets it (the lead)")
-  const bOursSpec = { tool: "subagent", sessionID: "ses_bs", agent: "brainstorm", input: { prompt: "x" } }
+  const bOursSpec = { tool: "subagent", sessionID: "ses_bs", agent: "brainstorm", input: { agent: "architect", prompt: "x" } }
   await f.hook("tool.execute.before").handlers.forEach((h) => h(bOursSpec))
   assert.equal(bOursSpec.input.background, false, "ours non-lead (brainstorm) gets the synchronous shape instead")
   // ③ somebody else's tool result is never rewritten, and never copied into our store
@@ -6862,6 +6887,24 @@ console.log("43. host 2.4.x 的宿主内建命名空间门禁 — automation_* /
     assert.deepEqual(Object.keys(rows[0]), ["event", "agent", "hostns_tool"], "the trajectory row carries NAMES only, never arguments or cron expressions (R6 binds a diagnostic too)")
     assert.equal(rows[0].event, "hostns_denied", "…under its own event name")
   }
+  // 1a — 2.6.0 flat session write verbs take the SAME execute.before path: a
+  //      specialist (reviewer / architect) is refused + rowed, the lead passes.
+  for (const tool of ["opencode_session_prompt", "opencode_session_rename"]) {
+    const { gate, rows } = mkGate(createTeamScope(ROLES))
+    for (const agent of ["reviewer", "architect"]) {
+      const msg = attempt(gate, { tool, agent, sessionID: `ses_${agent}_${tool}` })
+      assert.ok(msg.length > 0, `${tool} on ${agent} is refused at execute.before`)
+      assert.ok(msg.includes("execute.before"), `${tool} refusal names the seam`)
+    }
+    assert.equal(gate.report.refused, 2, `${tool}: reviewer + architect refusals counted`)
+    assert.deepEqual(
+      rows.filter((r) => r.event === "hostns_denied").map((r) => [r.agent, r.hostns_tool]),
+      [["reviewer", tool], ["architect", tool]],
+      `${tool}: hostns_denied rows carry role + tool only`,
+    )
+    assert.equal(attempt(gate, { tool, agent: "Team", sessionID: `ses_lead_${tool}` }), "", `${tool} on the lead passes`)
+    assert.equal(gate.report.leadSeen, 1, `${tool}: the lead pass is counted`)
+  }
   // 1b — a NOUN-shaped name (no verb in either deciding slot) passes for every role and lands in
   //      its OWN counter and its OWN event. Refusing `opencode_models` as a fake write was the
   //      over-refusal this fixes; passing it silently would hide a naming shape nobody observed.
@@ -6932,7 +6975,7 @@ console.log("43. host 2.4.x 的宿主内建命名空间门禁 — automation_* /
   // 4 — the lead passes every write verb (the layer narrows the specialist roles and nothing else)
   {
     const { gate } = mkGate(createTeamScope(ROLES))
-    const msgs = ["automation_create", "automation_delete", "automation_pause", "automation_resume", "opencode_worktree_create", "opencode_worktree_remove", "opencode_session_move"]
+    const msgs = ["automation_create", "automation_delete", "automation_pause", "automation_resume", "opencode_worktree_create", "opencode_worktree_remove", "opencode_session_move", "opencode_session_create", "opencode_session_prompt", "opencode_session_rename"]
       .map((t) => attempt(gate, { tool: t, agent: "Team", sessionID: "ses_team" }))
     assert.ok(msgs.every((m) => m === ""), `the lead keeps every verb (refused: ${msgs.filter(Boolean).length})`)
     assert.equal(gate.report.leadSeen, msgs.length, "each is counted as a lead pass")
@@ -6944,6 +6987,11 @@ console.log("43. host 2.4.x 的宿主内建命名空间门禁 — automation_* /
       ["automation_list", "read"], ["automation_get", "read"], ["automation_status", "read"], ["opencode_list_mcp_events", "read"],
       ["opencode_worktree_list", "read"], ["opencode_worktree_create", "mutation"], ["automation_create", "mutation"],
       ["automation_delete", "mutation"], ["automation_pause", "mutation"], ["automation_resume", "mutation"], ["opencode_session_move", "mutation"],
+      ["opencode_session_create", "mutation"], ["opencode_session_prompt", "mutation"], ["opencode_session_rename", "mutation"],
+      ["opencode_session_search", "unshaped"], ["opencode_session_read", "read"],
+      // verbs with NO 2.6.0 probe evidence stay out of WRITE_SEGMENTS — the read tail
+      // (list) still decides, and a bare speculative verb is unshaped, never a guessed write.
+      ["opencode_session_fork_list", "read"], ["automation_archive_list", "read"], ["opencode_session_send", "unshaped"],
       // names with NO evidence at either seam get no rule from memory: `generate_*` never
       // reached execute.before or permission.evaluate on 2.4.4, so it is not this layer's business.
       ["generate_image", ""], ["generate_video", ""], ["browser_tabs_close", ""], ["browser_navigate", ""],

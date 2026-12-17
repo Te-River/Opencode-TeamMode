@@ -93,7 +93,8 @@ if command -v opencode >/dev/null 2>&1; then
   fi
 fi
 # The DESKTOP app does not put `opencode` on PATH — it ships the same server as a
-# bundled binary under its resources directory, and `command -v opencode` fails on a
+# bundled binary: at the app root from 2.6.0 (the Rune rewrite) on, under that root's
+# resources/ dir on older <=2.5.x installs — and `command -v opencode` fails on a
 # machine that is running 2.0.16 right now. Falling back to "assume v1" there would
 # install the wrong thing on the user's own machine, so probe the app itself:
 #   opencode-cli.version  — a file whose whole content is the bundled server version
@@ -101,6 +102,8 @@ fi
 # (both paths verified against the installed desktop app; nothing is written)
 if [ -z "$OPENCODE_VERSION" ]; then
   for CAND in \
+    "$LOCALAPPDATA/Programs/@opencode-aidesktop" \
+    "$HOME/AppData/Local/Programs/@opencode-aidesktop" \
     "$LOCALAPPDATA/Programs/@opencode-aidesktop/resources" \
     "$HOME/AppData/Local/Programs/@opencode-aidesktop/resources" \
     "$HOME/.local/share/opencode" \

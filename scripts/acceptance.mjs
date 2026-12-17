@@ -40,6 +40,10 @@ const MODEL = process.env.TM_ACCEPTANCE_MODEL || "lxns-uni/zai-org/GLM-5.3#max"
 function findCli() {
   const cands = [
     process.env.OPENCODE_CLI,
+    "C:\\Users\\34296\\AppData\\Local\\Programs\\@opencode-aidesktop\\opencode-cli.exe",
+    process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, "Programs", "@opencode-aidesktop", "opencode-cli.exe")
+      : null,
     "C:\\Users\\34296\\AppData\\Local\\Programs\\@opencode-aidesktop\\resources\\opencode-cli.exe",
     process.env.LOCALAPPDATA
       ? path.join(process.env.LOCALAPPDATA, "Programs", "@opencode-aidesktop", "resources", "opencode-cli.exe")

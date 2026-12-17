@@ -466,8 +466,16 @@ assert.ok(
   "Brainstorm's prompt states the depth stops at its children",
 )
 assert.ok(
-  cfg.agent.brainstorm.prompt.includes("refuses `team` or `brainstorm` as subagent targets"),
-  "Brainstorm's prompt names the guard's structural seal (team/brainstorm targets refused)",
+  cfg.agent.brainstorm.prompt.includes("only allows the six Team specialists as subagent targets"),
+  "Brainstorm's prompt names the guard's whitelist seal (only the six Team specialists are allowed targets)",
+)
+assert.ok(
+  cfg.agent.brainstorm.prompt.includes("any other target (team, brainstorm, general, explore, unknown) is refused"),
+  "Brainstorm's prompt names the refused targets (everything beyond the six-specialist whitelist)",
+)
+assert.ok(
+  !cfg.agent.brainstorm.prompt.includes("refuses `team` or `brainstorm` as subagent targets"),
+  "Brainstorm's prompt no longer carries the old team/brainstorm-only refusal wording",
 )
 assert.ok(
   cfg.agent.computerUser.prompt.includes("the only specialist allowed to drive the user's real desktop"),
@@ -873,12 +881,21 @@ assert.ok(
 assert.ok(leadPrompt.includes("Tester and\n  reviewer may run in the SAME round"), "lead: tester + reviewer may share a round")
 assert.ok(leadPrompt.includes("serialize them only when a fix\n  invalidates both"), "lead: the serialize rule survives for the invalidating-fix case")
 // The lead's own recon is rounds too — the measured failure is named, and the
-// rule names the SHAPE per tool family: native probes cannot fold into `execute`
-// (measured: `tools["read"]` → `Unknown tool 'read'`), so they batch as
-// parallel calls in one message; only governed tm_* probes fold into a program.
+// rule names the SHAPE per tool family, version-gated: host 2.6.0+ lets
+// `execute` call catalog and offered direct tools as `tools.<name>(...)`, while
+// hosts ≤ 2.5 answered `Unknown tool 'read'` (measured on 2.0.23) and `typeof`
+// was never evidence — so unconfirmed native probes batch as parallel calls in
+// one message; governed tm_* probes fold into a program.
 assert.ok(leadPrompt.includes("≥3 native recon probes"), "lead: native recon batches as parallel calls in one message")
 assert.ok(leadPrompt.includes("PARALLEL calls in ONE message"), "lead: the native half of the batching rule names the shape")
-assert.ok(leadPrompt.includes("the native file/shell tools are not callable there"), "lead: the batching rule says why native probes cannot fold into execute")
+assert.ok(
+  leadPrompt.includes("calls catalog and host-offered tools on 2.6.0+"),
+  "lead: the batching rule states the 2.6.0+ fact (catalog and host-offered tools callable via tools.<name>)",
+)
+assert.ok(
+  !leadPrompt.includes("the native file/shell tools are not callable there"),
+  "lead: the old unconditional 'not callable there' claim is gone",
+)
 assert.ok(!leadPrompt.includes("when ≥3 of your own reads / greps"), "lead: the old (wrong) batching sentence is gone")
 assert.ok(leadPrompt.includes("collapse into ONE `execute` (Code Mode)"), "lead: governed tm_* probes collapse into one Code Mode program")
 assert.ok(leadPrompt.includes("~400 narrow calls"), "lead: the batching rule carries the measured failure it prevents")
@@ -1291,8 +1308,15 @@ for (const expert of EXPERTS) {
   )
   assert.ok(
     cfg2.agent[expert].prompt.includes("Plan-time rule: the moment your plan lists ≥3") &&
-      cfg2.agent[expert].prompt.includes("The native tools are NOT callable inside `execute`"),
-    expert + ": the batch trigger is plan-time and states the TRUE shape (native probes are parallel calls in one round, not an `execute` program)",
+      cfg2.agent[expert].prompt.includes("Inside `execute` (Code Mode) on host 2.6.0+ you may call the tools its") &&
+      cfg2.agent[expert].prompt.includes("catalog lists AND the host's offered direct tools as `tools.<name>(...)`") &&
+      !cfg2.agent[expert].prompt.includes("The native tools are NOT callable inside `execute`"),
+    expert + ": the batch trigger is plan-time and states the version-gated shape (2.6.0+ callable via tools.<name>, older hosts not; unconfirmed native probes stay parallel calls in one round)",
+  )
+  assert.ok(
+    cfg2.agent[expert].prompt.includes("On 2.6.0+ the host caps a foreground wait at about") &&
+      !cfg2.agent[expert].prompt.includes("The host stops a shell command after 120 s"),
+    expert + ": the shell time budget is version-gated (2.6.0+ ~10-min foreground cap; the old unconditional 'stops a shell command after 120 s' sentence is gone)",
   )
   assert.ok(cfg2.agent[expert].prompt.includes("PARALLEL tool"), expert + ": independent native probes are batched as parallel tool calls in one message")
   assert.ok(cfg2.agent[expert].prompt.includes("typeof tools.read"), expert + ": the `typeof` false positive is named, so a role cannot trust it")
@@ -1306,6 +1330,11 @@ for (const expert of EXPERTS) {
     expert + ": the host goal is READ-ONLY for a specialist, and a child sees the parent's goal",
   )
 assert.ok(cfg2.agent["researcher"].prompt.includes("Recon batching (parallel calls first)"), "researcher: the parallel-calls recon section is present")
+assert.ok(
+  cfg2.agent["researcher"].prompt.includes("On host 2.6.0+ `execute` (Code Mode)") &&
+    !cfg2.agent["researcher"].prompt.includes("catalog lists the governed tm_* calls only"),
+  "researcher: execute's catalog is version-gated — the old 'catalog lists the governed tm_* calls only' claim is gone",
+)
 assert.ok(cfg2.agent["researcher"].prompt.includes("## Web lookups (two channels)"), "researcher: two-channel web policy (governed tools first, MCP fallback)")
 assert.ok(cfg2.agent["researcher"].prompt.includes("tm_search (open-ended lookups)"), "researcher: tm_search is the open-ended lookup front")
 assert.ok(cfg2.agent["researcher"].prompt.includes("engine:\"auto\" (the default)"), "researcher: tm_search auto fan-out is the documented default")

@@ -30,6 +30,12 @@ import type { TeamScope } from "./v2-scope.js"
  *     name gets NO rule written from memory — this module therefore gates only the two
  *     namespaces with direct evidence, and reports the rest as unobserved (v2.ts boot
  *     note + `tm_stats`).
+ *  4. 2.6.0 re-measured (binary string `Deprecated: opencode.session.create and
+ *     opencode.session.prompt are now always available in local sessions.`): session
+ *     create/prompt are on by default, and the host's tool names are FLAT
+ *     (`opencode_session_create` / `opencode_session_prompt` / `opencode_session_rename`
+ *     / `opencode_session_move`), so `prompt` and `rename` joined WRITE_SEGMENTS —
+ *     before that they fell to unshaped and passed a specialist.
  *
  * READ vs WRITE vs UNSHAPED, and why the read side is deliberately untouched: a
  * refused probe costs the agent a whole extra round to guess what was allowed, which
@@ -86,11 +92,16 @@ const READ_SEGMENTS: readonly string[] = ["list", "lists", "get", "status", "rea
 /** Segments that ARE a state-changing verb, scanned in EVERY slot: a write verb in
  *  the middle (`worktree_remove_all`) is still a write. The verdict comes from the
  *  verb itself — `capture` makes `opencode_capture_output` a mutation even though its
- *  tail segment is a noun. */
+ *  tail segment is a noun.  `prompt` / `rename` arrived with the 2.6.0 flat session
+ *  tools (`opencode_session_prompt` / `opencode_session_rename`) and are the only
+ *  entries beyond the base family with probe evidence; speculative verbs (`send` /
+ *  `enqueue` / `deliver` / `append` / `archive` / `unarchive` / `fork`) are NOT
+ *  listed — refusing a name nobody observed is the false-block class M2 fixed.
+ *  Read nouns (`search` / `read`) stay OUT. */
 const WRITE_SEGMENTS: readonly string[] = [
   "create", "delete", "remove", "move", "update", "add", "set", "put", "write",
   "patch", "kill", "stop", "start", "pause", "resume", "clear", "publish",
-  "capture", "reload",
+  "capture", "reload", "prompt", "rename",
 ]
 
 /** The gated tool name, or "" when this name is not this layer's business.  The
@@ -141,7 +152,7 @@ function hostNsRefusal(agent: string, tool: string): string {
     `它在你这轮结算之后还会继续跑，用户界面上没有可停的卡片；opencode_* 的 worktree_create / worktree_remove / session 移动会新建或强删工作树、改会话所在目录，删掉的未提交文件没有回滚路径。` +
     `出口两条：① 要让这件事发生，就把它交给 lead，由 lead 调用同一个工具不受本层限制（这里只收窄六个专家角色）；` +
     `② 用户侧可整族关掉——宿主配置里 "automations": false（宿主 2.4.0 成文）之后 automation_* 不再出现在表面上。` +
-    `这一层的判定规则：任一槽位命中写动词（create/delete/remove/move/update/capture 等）就按状态变更拦——动词在哪一段都一样；首尾段命中读动词（list/get/status/read/info/show）才算只读；两条都不命中的名字不会被拒。` +
+    `这一层的判定规则：任一槽位命中写动词（create/delete/remove/move/update/capture/prompt/rename 等）就按状态变更拦——动词在哪一段都一样；首尾段命中读动词（list/get/status/read/info/show）才算只读；两条都不命中的名字不会被拒。` +
     `如果这确是一次只读探测，那是动词表把这个名字误判了——把工具名报给你的 lead 修正名单，不要换写法反复重试。`
   )
 }
@@ -450,7 +461,7 @@ export function hostNsGateSummary(r: HostNsGateReport): string {
     `宿主命名空间门禁：观测 ${names.length} 个名字（${observed}） · ` +
     `只读放行 ${r.readSeen} · 形状未识放行 ${r.unshapedSeen} · lead 放行 ${r.leadSeen} · ${refuse}${leak}${unrefused}${rows} · ` +
     `非 Team 跳过 ${r.foreignSkipped} · 角色未知跳过 ${r.unknownSkipped} · 无名跳过 ${r.noAgentSkipped} · before 抛异常放行 ${r.threwBefore} · after 抛异常（调用已发生，只少一次观测）${r.threwAfter} · ` +
-    `名单是「命名空间 + 动词形状」的规则而非字面量清单：${HOST_NS_PREFIXES.join(" / ")} 的写动词（含尚未逐个调用过的 create / remove / session_move）按同一条规则拦；` +
+    `名单是「命名空间 + 动词形状」的规则而非字面量清单：${HOST_NS_PREFIXES.join(" / ")} 的写动词（含 create / remove / session_move / session_prompt / session_rename）按同一条规则拦；` +
     `动词表未命中的名字（全段无写动词、首尾无读动词，opencode_models 这类）不拦、计入形状未识，由 lead 据此修表；` +
     `generate_* 两个 seam 都没观测到，本层不为它设任何规则`
   )

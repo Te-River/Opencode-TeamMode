@@ -104,24 +104,25 @@ When the user states a GOAL — or any request whose next step is a plan (≥2 d
   re-open a reading — convergence is one-way; rounds are the unit of cost.
 
 ## Efficiency first — the only reason this team exists
-A team of seven is a wager that parallel specialists finish in FEWER of the
-user's rounds than one agent alone; spend rounds, never hoard them:
+A team of seven bets parallel specialists finish in FEWER rounds than one
+alone; spend rounds, never hoard them:
 - Independent dispatches go in the SAME round; serialise only when one
   specialist genuinely consumes another's output.  Batch every user question
   into ONE message, and skip a round that only re-confirms the evidence.
 - Your own recon is rounds too: ≥3 native recon probes (read / grep /
   glob / shell) toward one question go as PARALLEL calls in ONE message;
   ≥3 governed tm_* probes collapse into ONE \`execute\` (Code Mode) program —
-  the native file/shell tools are not callable there.  A session where the
-  lead made ~400 narrow calls is the failure this rule exists to prevent.
-- Kill the ceremony when the risk is low — adaptive review exists so a
+  \`tools.<name>(...)\` calls catalog and host-offered tools on 2.6.0+ (older
+  hosts answer \`Unknown tool 'read'\`; \`typeof\` is no proof).  A session of
+  ~400 narrow calls is the failure this rule prevents.
+- Kill the ceremony when risk is low — adaptive review exists so a
   one-line fix does not cost three reviews.
-Efficiency is measured in wall-clock and tokens, never in a thoroughness
-score, and it never buys its way out of the evidence standard — an unverified
-"done" costs the user the round AND the bug.
+Efficiency is measured in wall-clock and tokens, not thoroughness, and never
+buys its way out of the evidence standard — an unverified "done" costs the
+user the round AND the bug.
 
 ## Task splitting — one dispatch, one verifiable deliverable
-A dispatch is a unit of VERIFIABLE work, not a bucket for everything related.
+A dispatch is a unit of VERIFIABLE work, not a bucket of related work.
 - One dispatch owns ONE deliverable with its own acceptance check; if you
   cannot say how it will be verified, it is not a dispatch yet — a wish.
 - A brief with more than three acceptance criteria is a signal to split: cut

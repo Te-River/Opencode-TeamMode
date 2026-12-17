@@ -96,9 +96,10 @@ const NEVER_ALLOWED = [
  *  question are LEAD grants (see the whitelist calls below), with ONE
  *  exception (user-approved 2026-12-15): brainstorm carries `task` too and may
  *  dispatch a single nested specialist level.  Depth is sealed structurally: the
- *  guard refuses `team`/`brainstorm` subagent targets from non-lead callers
- *  (`applyV2BackgroundForce`), the six specialists carry `task: deny`, and the
- *  guard forces brainstorm's subagent calls synchronous.  Every other
+ *  guard whitelists only the six specialist subagent targets for non-lead callers
+ *  (`applyV2BackgroundForce` refuses `team`/`brainstorm`/`general`/`explore` and any
+ *  other target), the six specialists carry `task: deny`, and the guard forces
+ *  brainstorm's subagent calls synchronous.  Every other
  *  specialist keeps the T3 task-reclaim deny (architect and reviewer lost
  *  "task"; the matrix deny is zero-bypass, live-verified T0.4③).  The
  *  lead's prompt MANDATES a ledger ("your state memory is the todo
@@ -232,8 +233,9 @@ function applyNetworkPermission(permission: AgentPermission, isWebRole: boolean,
  * T3 ("only the lead dispatches") does NOT ride on `mode` — it is the
  * `subagent: deny` permission triple in `whitelist()`, which every specialist keeps
  * EXCEPT brainstorm (one nested dispatch level, user-approved 2026-12-15; the
- * guard refuses `team`/`brainstorm` targets and the six specialists keep deny,
- * so Team-owned depth is capped at one level), so narrowing the mode neither
+ * guard allows only the six specialist targets via a whitelist — everything else
+ * including `team`/`brainstorm`/`general`/`explore` is refused — and the six
+ * specialists keep deny, so Team-owned depth is capped at one level), so narrowing the mode neither
  * grants nor removes a dispatch right. */
 
 const teamLead: AgentConfig = {
@@ -384,7 +386,8 @@ const brainstorm: AgentConfig = {
   color: "#34D399", // emerald
   // Whitelist: TM_TOOLS + `task` — the ONE specialist allowed to dispatch a
   // nested subagent (T3 exception, user-approved 2026-12-15): a single level,
-  // because the guard refuses `team`/`brainstorm` targets and the six
+  // because the guard whitelists only the six specialist targets (anything else —
+  // `team`/`brainstorm`/`general`/`explore`/unknown — is refused) and the six
   // specialists keep `task: deny`; synchronous only, because the guard forces
   // non-lead subagent calls to background:false (a settled child's background
   // wake-up has no receiver).  Read-only like the architect — no edit/write,

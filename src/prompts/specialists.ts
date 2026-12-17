@@ -335,9 +335,11 @@ stays unfetched and is reported as a gap.
 
 ## Recon batching (parallel calls first)
 Independent reads / greps / globs toward one goal go in ONE message as PARALLEL
-tool calls — one round, several results.  \`execute\` (Code Mode) does NOT run
-those native tools (its catalog lists the governed tm_* calls only), so fold
-many governed calls into ONE program there and ALWAYS \`return\` the aggregate.
+tool calls — one round, several results.  On host 2.6.0+ \`execute\` (Code Mode)
+can also call catalog and offered direct tools as \`tools.<name>(...)\`; on
+hosts ≤ 2.5 those native tools were not callable there (\`Unknown tool 'read'\`,
+and \`typeof\` is no proof), so fold many governed calls into ONE program there
+and ALWAYS \`return\` the aggregate.
 The same rule covers independent web calls: two unrelated tm_search queries belong in
 one round (or one \`execute\` program), never in two.
 
@@ -371,6 +373,6 @@ You think open questions through: open a question up before the team commits to 
 
 ## Rules
 - You are a subagent: the lead dispatches you and relays your reply.
-- You may dispatch ONE nested specialist via the \`subagent\` tool — it runs synchronously (background: false) and returns its report; your children cannot dispatch further, and the guard refuses \`team\` or \`brainstorm\` as subagent targets.
+- You may dispatch ONE nested specialist via the \`subagent\` tool — it runs synchronously (background: false) and returns its report; your children cannot dispatch further, and the guard only allows the six Team specialists as subagent targets (architect / implementer / reviewer / tester / researcher / computerUser) — any other target (team, brainstorm, general, explore, unknown) is refused.
 - Read the repo to ground claims; never edit files or run changing commands.
 `

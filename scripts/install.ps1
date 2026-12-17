@@ -304,13 +304,16 @@ if (Get-Command opencode -ErrorAction SilentlyContinue) {
 }
 
 # The DESKTOP app never puts `opencode` on PATH: it ships the same server as a
-# bundled binary under its resources dir, so a machine running 2.0.16 right now can
-# still answer "not on PATH". Assuming v1 there installs the wrong thing on the
-# user's own box, which is the exact failure this branch exists to prevent. Ask the
-# app instead — first the version file (a whole file is the version string), then the
-# bundled binary with the same read-only question. Nothing is written by either probe.
+# bundled binary — at the app root from 2.6.0 (the Rune rewrite) on, and under that
+# root's `resources\` dir on older <=2.5.x installs — so a machine running 2.0.16
+# right now can still answer "not on PATH". Assuming v1 there installs the wrong
+# thing on the user's own box, which is the exact failure this branch exists to
+# prevent. Ask the app instead — first the version file (a whole file is the version
+# string), then the bundled binary with the same read-only question. Nothing is
+# written by either probe.
 if (-not $OpenCodeVersion) {
     foreach ($dir in @(
+        (Join-Path $env:LOCALAPPDATA "Programs\@opencode-aidesktop"),
         (Join-Path $env:LOCALAPPDATA "Programs\@opencode-aidesktop\resources"),
         (Join-Path $env:APPDATA    "opencode\bin"),
         (Join-Path $env:USERPROFILE ".opencode\bin")

@@ -191,7 +191,7 @@ console.log("  7. capability probe: SKIPPED — v1 createCapabilityProbe removed
     const bgMd = renderStats(bgStats, { runDirs: 1, roots: [] })
     ok(bgMd.includes("子代理强制后台 1/2"), "…the lead's forced-background counter renders")
     ok(bgMd.includes("子代理强制同步 1 次"), "…and brainstorm's forced-synchronous counter renders instead of reading as a broken gate")
-    ok(bgMd.includes("子代理拒绝嵌套 1 次"), "…and the team/brainstorm nested-target refusal renders")
+    ok(bgMd.includes("子代理拒绝嵌套 1 次"), "…and the non-specialist nested-target refusal renders")
     ok(bgMd.includes("子代理无名跳过 1 次"), "…and the nameless caller skip renders")
     ok(bgMd.includes("子代理门禁抛错 0 次"), "…and the fail-open throw counter renders")
     // A run appends an all-zero snapshot at attach; showing it beside (or instead

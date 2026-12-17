@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning is semver (the 1.4.x train shipped under working labels; the
 registry saw 1.5.0 as the install-script fix release).
 
+## [Unreleased]
+
+### Changed
+
+- **OpenCode 2.6.0 探针驱动的宿主兼容修正**（2026-12-17；本机 `opencode-cli.version` = 2.6.0，零 token 取证）：`src/host/v2-hostns-gate.ts` 的 `WRITE_SEGMENTS` 加入 `prompt` / `rename`——2.6.0 的会话工具是扁平名 `opencode_session_prompt` / `opencode_session_rename`（二进制 `Deprecated: opencode.session.create and opencode.session.prompt are now always available in local sessions.`；上游 `tool/runtime.ts` effectiveName），此前落 `unshaped` 被专家放行，现在都判 `mutation`（非 lead 拒绝）；**无探针证据的动词不写入**（`opencode_session_fork_list` 这类读形工具仍判 `read`）。`src/host/v2-guard.ts` 的 `applyV2BackgroundForce` 把非领队 ours 的 `subagent` 目标封口从黑名单（`team`/`brainstorm`）改为**六专家白名单 `NESTED_ALLOWED`**（`architect` / `implementer` / `reviewer` / `tester` / `researcher` / `computeruser`，强制 `background:false`；其余 `team` / `brainstorm` / `general` / `explore` / 未知 / 空一律抛错拒绝并计 `refusedNested`）——2.6.0 把子代理默认嵌套深度 1→2 且内置 `general` 可派子代理，而 `general` 是 foreign 会话、scope 层看不见；`NESTED_ALLOWED` 导出并加「== `Object.keys(agents)` 归一化去掉 team/brainstorm」绑定断言。`src/prompts/shared.ts` / `lead.ts` / `specialists.ts`：Code Mode 措辞按宿主版本分（2.6.0+ `execute` 可经 `tools.<name>(...)` 调 catalog / offered direct 工具；≤2.5 旧观测 `Unknown tool 'read'` + `typeof` 非证据）；shell 时限改为「默认前台 120 s，可设 `timeout`；2.3.1+ 超时转后台，2.6.0+ 前台约 10 分钟上限后转后台」；brainstorm 目标白名单句；researcher 旧 Code Mode 断言。`scripts/install.ps1` / `install.sh` / `acceptance.mjs`：desktop 版本探测候选加 `@opencode-aidesktop` 根目录（2.6.0 Rune 重写后无 `resources\` 子目录），旧 `resources\` 候选保留（≤2.5.x）。文档同步：`AGENTS.md`（§3 重测：Team **8 799** ≤ 8 800 · architect 4 369 · implementer 4 676 · reviewer 4 839 · tester 4 743 · researcher 5 293 · computerUser 4 419 · brainstorm 4 431 · 合计 **41 569**）、`docs/v2-port-notes.md`（2026-12-17 节：`opencode_session_*` 扁平名 / `subagent_depth` 默认 2 / `claude/openai-context-caps` 已进 `limit.context` / HKLM Policies 与 `CONFIG_KEYS` 零交集 / Console workspace `default_agent` 盲区 / `tools.shell()` 不再返回 `shellID`、`pid` / `experimental.step` 存在）、`README.md`、`README.zh-CN.md`、`docs/installation-v2.md`；测试：`test-v2-adapter`（session 分类表、白名单放行/拒绝、`NESTED_ALLOWED` 绑定、lead 放行表、`opencode_session_prompt`/`_rename` 端到端拒绝）、`test-blackboard`（新 prompt 锚点 + 旧句负向锚）、`test-hosthooks` 标签。未改：limit.context 占用率口径（随宿主 cap）、HKLM 不入层叠。无版本号变更。
+
 ## [1.11.4] - 2026-12-15
 
 ### Changed

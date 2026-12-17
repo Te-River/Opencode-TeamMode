@@ -197,13 +197,25 @@ export interface BackgroundForceReport {
   forced: number
   /** ours non-lead (brainstorm) dispatches rewritten to `background: false` */
   forcedForeground: number
-  /** ours non-lead nested dispatches refused: target normalised to `team` or `brainstorm` */
+  /** ours non-lead nested dispatches refused: target not one of the six specialists (whitelist seal) */
   refusedNested: number
   /** ours but no caller role could be named — left untouched, never guessed */
   noAgentSkipped: number
   /** the guard itself threw and the call was let through untouched */
   threw: number
 }
+
+/** The ONLY targets a non-lead (brainstorm) nested dispatch may name: the six Team
+ *  specialists.  Normalised the same way as every identity check (`normalizeAgentName`
+ *  lower-cases, so `computerUser` arrives as `computeruser`). */
+export const NESTED_ALLOWED: ReadonlySet<string> = new Set([
+  "architect",
+  "implementer",
+  "reviewer",
+  "tester",
+  "researcher",
+  "computeruser",
+])
 
 /**
  * Sub-agent dispatch background is branched by caller role, and the ONE nested
@@ -225,12 +237,16 @@ export interface BackgroundForceReport {
  * so the wake-up fires into a stopped session — and the nested dispatch returns
  * its report synchronously to brainstorm.
  *
- * DEPTH IS SEALED STRUCTURALLY: the host's `subagent` permission resource is the
- * TARGET agent id, so brainstorm's `resource:"*"` allow would also match `team`
- * and `brainstorm`. This hook therefore REFUSES (throws) a nested dispatch whose
- * target normalises to `team` or `brainstorm` (`refusedNested`); the six other
- * specialists carry `subagent: deny`, and foreign built-ins (`explore`, `general`)
- * are not ours and are left alone. Lead dispatches are never checked for a target.
+ * DEPTH IS SEALED STRUCTURALLY BY A WHITELIST: the host's `subagent` permission
+ * resource is the TARGET agent id, so brainstorm's `resource:"*"` allow would also
+ * match `team`, `brainstorm`, the host's built-ins (`general`, `explore`) and any
+ * user-defined subagent-mode agent. Host 2.6.0 raised the default subagent nesting
+ * depth to 2 and its built-in `general` can itself dispatch subagents — and
+ * `general` is a FOREIGN session our scope never governs, so a black-list that only
+ * refused `team`/`brainstorm` left that doorway wide open. This hook therefore
+ * ALLOWS only the six Team specialists (`NESTED_ALLOWED`) and REFUSES (throws) every
+ * other target — `team`, `brainstorm`, `general`, `explore`, unknown names, blank —
+ * counting `refusedNested`. Lead dispatches are never checked for a target.
  *
  * Foreign / unknown sessions are untouched (#22). The caller role comes from
  * `event.agent`, falling back to `scope.agentOf(sessionID)` exactly like
@@ -264,7 +280,7 @@ export async function applyV2BackgroundForce(
   const registrations = [
     await tool.hook("execute.before", (event) => {
       if (String(event?.tool ?? "") !== "subagent") return
-      const refusal = { target: "" }
+      const refusal: { target: string | null } = { target: null }
       try {
         // #22: rewriting the input of a call that is not ours is the clearest kind
         // of side effect — a user who chose a synchronous dispatch in build mode
@@ -295,12 +311,12 @@ export async function applyV2BackgroundForce(
           return
         }
         const target = normalizeAgentName(input.agent)
-        if (target === "team" || target === "brainstorm") {
-          refusal.target = target
-        } else {
+        if (NESTED_ALLOWED.has(target)) {
           if (input.background === false) return
           input.background = false
           report.forcedForeground++
+        } else {
+          refusal.target = target
         }
       } catch {
         report.threw++
@@ -308,10 +324,10 @@ export async function applyV2BackgroundForce(
       }
       // The throw sits OUTSIDE the try: an intentional refusal must not be swallowed
       // by the fail-open path, and an accidental throw must not be counted as a refusal.
-      if (refusal.target) {
+      if (refusal.target !== null) {
         report.refusedNested++
         throw new Error(
-          `brainstorm 的嵌套派发只允许一层：不能把 ${refusal.target} 作为 subagent 目标（请改派 architect / implementer / reviewer / tester / researcher / computerUser 之一）`,
+          `brainstorm 的嵌套派发只允许一层：目标只能是六个专家之一（architect / implementer / reviewer / tester / researcher / computerUser），不能把 ${refusal.target || "(空)"} 作为 subagent 目标`,
         )
       }
     }),

@@ -130,11 +130,13 @@ as a gap — never simulate web results, never retry the removed
 webfetch/websearch built-ins.
 - Plan-time rule: the moment your plan lists ≥3 probes toward one goal —
   read / grep / glob / shell alike — decide the SHAPE before the first call.
-  The native tools are NOT callable inside \`execute\` (Code Mode): measured on
-  this host, \`tools["read"]\` there answers \`Unknown tool 'read'\` while
-  \`typeof tools.read\` still reports \`"function"\` — a known false positive, so
-  never trust it.  Independent native probes therefore go as PARALLEL tool
-  calls in ONE message: one round, several results.
+  Inside \`execute\` (Code Mode) on host 2.6.0+ you may call the tools its
+  catalog lists AND the host's offered direct tools as \`tools.<name>(...)\`;
+  older hosts (≤ 2.5, measured on 2.0.23) answered \`tools["read"]\` with
+  \`Unknown tool 'read'\` while \`typeof tools.read\` still reported \`"function"\` —
+  \`typeof\` was never evidence of callability: check the catalog or offer list.
+  Unless catalog or host docs confirm a tool there, send independent native
+  probes as PARALLEL tool calls in ONE message: one round, several results.
 - \`execute\` (Code Mode) is ONE async program over the tools ITS CATALOG lists —
   fold N governed calls there, and ALWAYS \`return\` the
   aggregated value at the end of the program: bridged inline results never
@@ -158,8 +160,11 @@ webfetch/websearch built-ins.
 No second, ungoverned shell exists: the one **shell** tool IS the R6 surface — an env dump or a dangerous command (rm / git push / npm publish) asks the host, which opens its own dialog regardless of the config; the classifier only ever makes a rule stricter.
 
 ## Command time budget (silence is user-visible)
-- The host stops a shell command after 120 s unless you pass a larger
-  \`timeout\`.  Passing a large \`timeout\` does not make anything finish
+- A foreground shell command times out after 120 s by default unless you pass
+  a larger \`timeout\` (ms).  On 2.6.0+ the host caps a foreground wait at about
+  10 minutes and then moves the call to the background; on 2.3.1+ a timed-out
+  foreground command is detached to the background instead of killed (≤ 2.3
+  killed it).  Passing a large \`timeout\` does not make anything finish
   sooner — it only decides how long the user stares at a frozen turn; set it
   when you KNOW the step is slow, so a wrong guess fails fast.  A read-only
   command is never a 120-second command.

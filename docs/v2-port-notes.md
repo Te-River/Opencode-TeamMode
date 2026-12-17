@@ -238,7 +238,11 @@ this before treating any sentence above as platform-neutral.
   missing tool; and inside `execute` (Code Mode) the native names genuinely do not
   exist — `tools.read`/`tools.shell`/`tools.webfetch` return `Unknown tool` while
   `typeof` reports `"function"` for all three, so a probe that trusts `typeof` gets
-  a false positive. ② `todowrite` is gone, and the LEDGER rule now has a home anyway:
+  a false positive. **[2026-12-17 correction: that observation is 2.0.23's and
+  holds for hosts ≤ 2.5. Host 2.6.0's release notes say offered direct tools can
+  be called via `tools.<name>(...)`, and its source `codemode/tool.ts`
+  DirectOffers/offers lets `execute` call offered direct tools and catalog
+  tools; see the 2026-12-17 section at the end of this file.]** ② `todowrite` is gone, and the LEDGER rule now has a home anyway:
   `tm_ledger` keeps the lead's list in the host's own `ctx.storage`, and
   `tm_join`'s goal tripwire reads it (an empty list answers `ledger_empty`, never a
   silent pass).
@@ -976,3 +980,28 @@ PNG / JPEG / GIF / WebP / PDF（≤20 MiB）；其他二进制失败；**PDF 还
 - **同轮记录的 v2.5.0 / 2.5.1 无关变化**：远程 MCP 共享单连接（`pool: false` 可退）、Copilot Auto 三档、
   Home 跨服务器按标题搜索、blob hash 迁移在下次启动重试、Windows `.cmd`/`.bat` 参数含换行时跨平台修复、
   撤销回退位置修正。
+
+## 2026-12-17 — host 2.6.0 探针坐实的四件事实（含提示词/文档同步）
+
+- **`opencode_session_*` 是扁平名。** 2.6.0 的会话工具名是扁平拼写
+  （`opencode_session_create` / `_prompt` / `_rename` / `_move`；源码
+  `tool/runtime.ts` 的 `effectiveName`，另见二进制字符串
+  `Deprecated: opencode.session.create and opencode.session.prompt are now always available in local sessions.`）。
+  `v2-hostns-gate.ts` 因此把 `prompt` / `rename` 加进 `WRITE_SEGMENTS`——此前
+  `opencode_session_prompt` / `opencode_session_rename` 落到 `unshaped` 而放行了专家角色。
+- **`subagent_depth` 默认 1 → 2（二进制）。** 内置 `general` 自己也能派子代理，而
+  `general` 是 foreign 会话、我们的 scope 层看不见。`applyV2BackgroundForce` 的嵌套封口
+  因此从黑名单改成**白名单**：非领队 ours（brainstorm）的 `subagent` 目标只放行六个专家
+  （architect / implementer / reviewer / tester / researcher / computerUser，强制
+  `background:false`），其余目标（team / brainstorm / general / explore / 未知 / 空）一律
+  抛错拒绝（`refusedNested`）。
+- **`claude/openai-context-caps` 已进 `ctx.model.list()` 的 `limit.context`。**
+- **HKLM Policies 层与我们 `CONFIG_KEYS` 零交集**：它不进我们的三层层叠
+  （global < project < system）。
+- **Console workspace 配置是已知盲区（不修，只记）**：2.6.0 的 Console workspace 可下发
+  `model` / `default_agent` / `compaction` / `tool_output` / `media` / `warming` / `agents`
+  （远端 allow/request 规则被剥离）；`src/host/v2-default-agent.ts` 的 `agents_default`
+  只读磁盘 `opencode.json(c)`，Console 下发的 `default_agent` 对它不可见。
+- **`tools.shell()` 不再返回 `shellID` / `pid`；前台 `shell` 约 10 分钟后转后台**
+  （2.6.0；`shared.ts` 的时限措辞按版本限定）。
+- 同期探针记录到 `experimental.step` 存在（签名未在本轮复核，先记其存在）。
