@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning is semver (the 1.4.x train shipped under working labels; the
 registry saw 1.5.0 as the install-script fix release).
 
+## [1.11.6] - 2026-12-20
+
+### Changed
+
+- **Team Leader 提示词：思考强度按任务强度**（用户要求，2026-12-20）：`src/prompts/lead.ts` 的 `## Delegation` 段新增一条 bullet——派子代理时思考强度（宿主 `subagent` 的 `model` 参数 `"<providerID>/<modelID>#<variant>"` 里的 `#variant`）**按任务强度动态选，绝不按子代理角色/类型**；只用与会话相同的模型（`# Your Model`）、不换模型、省略 `model` 则继承会话默认；variant 名只取模型实际列出的 `variants`（`tools.opencode.models` 查；没出现过的名字不猜；无 variants 或查询失败就省略 `model`）；用「用户常设授权（standing authorization）」说明可传该 `model` 参数（宿主通用 `subagent` 描述要求的那个 explicit ask）；让领队自行判断任务强度（只给方向，不写档位表）。为守住 lead ≤ 8,800 token，同文件压缩等量非 pin 散文（10 处 186 字符）：实测 lead **8,787** · 合计 **41,557**。按用户决定未加 `test-blackboard` 断言、未改 `AGENTS.md` 计价/CHANGELOG 以外文档。无版本号变更。
+
 ## [1.11.5] - 2026-12-17
 
 ### Changed
