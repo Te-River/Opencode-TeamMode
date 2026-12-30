@@ -1,4 +1,4 @@
-"""MCP stdio server: 11 tools, one place where every reply is assembled.
+"""MCP stdio server: TOOL_SPECS declares the tools, one place where every reply is assembled.
 
 Transport: newline-delimited JSON-RPC 2.0 over stdio — one JSON object per line
 in, one per line out.  **stdout carries protocol bytes only.**  A dependency

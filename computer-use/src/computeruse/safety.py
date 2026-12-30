@@ -84,7 +84,7 @@ def _il_name(rid: int | None) -> str:
 # =========================================================================
 
 class ActionBudget:
-    """Counts the five mutating tools. Read-only tools are free."""
+    """Counts the mutating tools. Read-only tools are free."""
 
     def __init__(self, limit: int = 200):
         self.limit = max(1, int(limit))

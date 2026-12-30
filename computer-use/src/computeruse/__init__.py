@@ -1,9 +1,8 @@
 """computeruse — a minimal, auditable computer-use MCP server.
 
-Seven tools over stdio JSON-RPC: screenshot / click / type_text / key / scroll /
-drag / control_status.  Every mutating tool answers with a before/after frame
-hash and a change verdict, because "the injection was delivered" is not the
-same claim as "something happened".
+Tools are declared once in `server.TOOL_SPECS`.  Every mutating tool answers
+with a before/after frame hash and a change verdict, because "the injection
+was delivered" is not the same claim as "something happened".
 """
 
 # The wheel's metadata is the ONE source of truth for the version.  A hardcoded string
