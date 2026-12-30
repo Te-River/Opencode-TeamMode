@@ -28,12 +28,18 @@ Two hard rules, both from the design and both load-bearing:
    the evidence that the trail is over its cap and nothing was reclaimable —
    never a silent "cleaned up".
 
-Layout (per the dispatch)::
+Layout::
 
-    <root>/<yyyy-mm-dd>/<sid8>/actions.jsonl
-    <root>/<yyyy-mm-dd>/<sid8>/frames/<action_id>-before.jpg
-    <root>/<yyyy-mm-dd>/<sid8>/frames/<action_id>-after.jpg
-    <root>/<yyyy-mm-dd>/<sid8>/shots/<action_id>.png
+    <root>/<yyyy-mm-dd>/<pid>-<sid8>/s<session_seq:06d>/actions.jsonl
+    <root>/<yyyy-mm-dd>/<pid>-<sid8>/s<session_seq:06d>/frames/<action_id>-before.jpg
+    <root>/<yyyy-mm-dd>/<pid>-<sid8>/s<session_seq:06d>/frames/<action_id>-after.jpg
+    <root>/<yyyy-mm-dd>/<pid>-<sid8>/s<session_seq:06d>/shots/<action_id>.png
+
+`rotate_session(seq)` points the trail at the session's run directory; the
+pre-session run is `s000000`, and `stop` rotates back to it so the finished
+session run is evictable by the bytes cap.  Action ids are six-digit per
+session (`a000001`); `global_seq` is process-wide and monotonic across sessions.
+Legacy two-level `<day>/<sid>` runs are still recognised and swept.
 """
 
 from __future__ import annotations
@@ -41,6 +47,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -58,6 +65,7 @@ MAINTAIN_MIN_SECONDS = 60
 FRAME_MAX_WIDTH = 960
 FRAME_QUALITY = 60
 _DAY_FORMAT = "%Y-%m-%d"
+_SESSION_DIR_RE = re.compile(r"^s\d{6}$")
 
 
 def parse_day(name: str) -> date | None:
@@ -114,18 +122,21 @@ def fingerprint(value) -> dict:
     return {"len": len(text), "sha1_8": sha1_8(text)}
 
 
-# Tool arguments whose value can be user content.  `expect_title` is the
-# caller's copy of a window title, so it is exactly as sensitive as one.
-TITLE_FIELDS = ("expect_title", "title")
-_HIDDEN_FIELDS = ("text",) + TITLE_FIELDS
+# Tool arguments whose value can be user content.  `expect_title` and `window`
+# are the caller's copy of a window title, so they are exactly as sensitive as
+# one; `label` is a caller-chosen task label the start spec keeps only as a
+# fingerprint in the audit.
+TITLE_FIELDS = ("expect_title", "title", "window")
+_FINGERPRINT_FIELDS = TITLE_FIELDS + ("label",)
+_HIDDEN_FIELDS = ("text",) + _FINGERPRINT_FIELDS
 
 
 def redact_args(action: str, args: dict) -> dict:
     """The audit-safe echo of a tool's arguments.
 
-    `type_text` loses its body entirely and any `expect_title` / `title` loses its
-    text (see `TITLE_FIELDS`); everything else is kept (truncated) so a human
-    reviewer can reproduce the action.
+    `type_text` loses its body entirely and any `expect_title` / `title` /
+    `window` / `label` loses its text (see `_FINGERPRINT_FIELDS`); everything
+    else is kept (truncated) so a human reviewer can reproduce the action.
 
     Idempotent: callers pass an already-redacted echo in some paths, and
     re-redacting must not reset `text_len` to 0 (it did once — the row then said
@@ -133,7 +144,7 @@ def redact_args(action: str, args: dict) -> dict:
     """
     args = dict(args or {})
     safe = {k: _truncate(v) for k, v in args.items() if k not in _HIDDEN_FIELDS}
-    for field in TITLE_FIELDS:
+    for field in _FINGERPRINT_FIELDS:
         if field in args:
             fp = fingerprint(args.get(field))
             safe[f"{field}_len"] = fp["len"]
@@ -201,9 +212,12 @@ class AuditTrail:
         self.root = Path(root) if root is not None else default_root()
         self.ttl_days = max(0, int(ttl_days))
         self.sid = sid or secrets.token_hex(4)
+        self.pid = int(os.getpid())
         self.clock = clock
         self._today = today
         self._seq = 0
+        self._session_seq = 0
+        self._global_seq = 0
         self.last_sweep: dict = {"at": None, "removed": 0}
         self._rows = 0
         # -- total-bytes cap -------------------------------------------------
@@ -228,16 +242,33 @@ class AuditTrail:
         return self._today or datetime.fromtimestamp(self.clock()).date()
 
     @property
+    def run_id(self) -> str:
+        return f"{self.pid}-{self.sid}"
+
+    @property
+    def session_seq(self) -> int:
+        return self._session_seq
+
+    @property
     def action_dir(self) -> Path:
-        return self.root / self.day().strftime(_DAY_FORMAT) / self.sid
+        return self.root / self.day().strftime(_DAY_FORMAT) / self.run_id / f"s{self._session_seq:06d}"
 
     @property
     def rows_file(self) -> Path:
         return self.action_dir / "actions.jsonl"
 
+    def rotate_session(self, session_seq: int) -> None:
+        """Point the trail at a session run dir; the action seq restarts at 1.
+
+        `global_seq` is process-wide and is never reset, so a row can always be
+        ordered against every other row this process wrote.
+        """
+        self._session_seq = max(0, int(session_seq))
+        self._seq = 0
+
     def next_action_id(self) -> str:
         self._seq += 1
-        return f"a{self._seq:04d}"
+        return f"a{self._seq:06d}"
 
     # -- writes ------------------------------------------------------------
     def _ensure(self, sub: str | None = None) -> Path:
@@ -250,6 +281,9 @@ class AuditTrail:
         target = self._ensure()
         line = target / "actions.jsonl"
         try:
+            self._global_seq += 1
+            row = dict(row)
+            row.setdefault("global_seq", self._global_seq)
             with line.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
                 fh.flush()
@@ -325,13 +359,16 @@ class AuditTrail:
         return total, errors
 
     def _rel_name(self, path: Path) -> str:
-        """How a run is reported: `<day>/<sid>`, never an absolute path.
+        """How a run is reported: relative to the audit root, never absolute.
 
         The trail's own privacy rule (a row keeps file names relative to the
         audit dir) applies to the sweep reply too — an absolute path would
         print the user's folders into a status line for no reviewer benefit.
         """
-        return f"{path.parent.name}/{path.name}"
+        try:
+            return path.resolve().relative_to(self.root.resolve()).as_posix()
+        except Exception:
+            return f"{path.parent.name}/{path.name}"
 
     def _live_run(self) -> str:
         return os.path.normcase(str(self.action_dir.resolve()))
@@ -339,11 +376,12 @@ class AuditTrail:
     def _scan(self) -> tuple[list[dict], int, int]:
         """ONE walk of the root: (run dirs oldest-first, total bytes, error count).
 
-        Sizes are attributed per RUN directory (`<root>/<day>/<sid>`), because a
-        run is the eviction unit.  Anything the walk cannot name as a run — a
-        loose file at the root, a directory that is not a `YYYY-MM-DD`, a file
-        sitting directly in a day directory — is counted into the total but
-        never offered for eviction: we do not delete what we cannot describe.
+        A run is one session directory `<day>/<pid>-<sid>/s<seq>`; a legacy
+        two-level `<day>/<sid>` directory (written before sessions existed) is
+        still a run.  Anything the walk cannot name as a run — a loose file at
+        the root, a directory that is not a `YYYY-MM-DD` — is counted into the
+        total but never offered for eviction: we do not delete what we cannot
+        describe.
         """
         runs: list[dict] = []
         total = 0
@@ -368,28 +406,36 @@ class AuditTrail:
                 total += size
                 errors += err
                 continue
+            day_bytes, day_errors = self._tree_bytes(day_dir)
+            total += day_bytes
+            errors += day_errors
             try:
                 children = sorted(day_dir.iterdir(), key=lambda p: str(p).lower())
             except OSError:
                 errors += 1
                 continue
             for child in children:
-                if child.is_dir():
-                    size, err = self._tree_bytes(child)
-                    total += size
+                if not child.is_dir():
+                    continue
+                try:
+                    grandchildren = sorted(
+                        (g for g in child.iterdir() if g.is_dir()), key=lambda p: str(p).lower()
+                    )
+                except OSError:
+                    grandchildren = []
+                    errors += 1
+                sessions = [g for g in grandchildren if _SESSION_DIR_RE.match(g.name)]
+                for run_path in (sessions or [child]):
+                    size, err = self._tree_bytes(run_path)
                     errors += err
                     try:
-                        mtime = float(child.stat().st_mtime)
+                        mtime = float(run_path.stat().st_mtime)
                     except OSError:
                         mtime = 0.0
                         errors += 1
                     runs.append(
-                        {"path": child, "day": stamp, "bytes": size, "mtime": mtime}
+                        {"path": run_path, "day": stamp, "bytes": size, "mtime": mtime}
                     )
-                else:
-                    size, err = self._file_bytes(child)
-                    total += size
-                    errors += err
 
         # Oldest first: the day the directory lives in is the load-bearing key
         # (a filesystem mtime is a real clock and a copied tree resets it), the
@@ -442,17 +488,30 @@ class AuditTrail:
             self._evicted_runs += len(evicted)
             self._evicted_bytes += freed
             self._evict_failures += len(failed)
-            # An emptied day directory is a shell we named ourselves; `rmdir`
-            # refuses a non-empty one, so it cannot take anything but a shell.
-            for day_dir in touched:
-                if not day_dir.exists():
-                    continue
-                try:
-                    if not any(day_dir.iterdir()):
-                        day_dir.rmdir()
-                        emptied.append(day_dir.name)
-                except OSError:
-                    pass
+            # An emptied container (the run's pid dir, then its day dir) is a
+            # shell we named ourselves; `rmdir` refuses a non-empty one, so it
+            # cannot take anything but a shell.
+            ordered_parents: list[Path] = []
+            for parent in touched:
+                if parent not in ordered_parents:
+                    ordered_parents.append(parent)
+            for parent in ordered_parents:
+                current = parent
+                for _ in range(2):  # run dir -> <pid>-<sid> dir -> day dir
+                    if not current.exists():
+                        break
+                    try:
+                        if any(current.iterdir()):
+                            break
+                        current.rmdir()
+                    except OSError:
+                        break
+                    if parse_day(current.name) is not None:
+                        emptied.append(current.name)
+                        break
+                    if current == self.root or current.parent == self.root:
+                        break
+                    current = current.parent
 
         over = cap > 0 and remaining > cap
         if cap <= 0:

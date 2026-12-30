@@ -56,7 +56,7 @@ The installer downloads the pinned wheel, **verifies its sha256 before installin
 
 ```jsonc
 "mcp": { "computeruse": { "type": "local",
-  "command": ["<releases>/<版本>/computeruse-mcp/Scripts/computeruse.exe", "--budget", "200"],
+  "command": ["<releases>/<版本>/computeruse-mcp/Scripts/computeruse.exe"],
   "environment": {}, "enabled": true, "timeout": 60000 } }
 ```
 

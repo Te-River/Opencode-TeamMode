@@ -47,9 +47,11 @@ def make_server(tmp_path):
     server = cu_server.ComputerUseServer(
         budget=5, ttl_days=1, audit_root=str(tmp_path / "audit"), log=lambda _m: None
     )
-    # Skip start(): DPI setup and the panic HOTKEY REGISTRATION are real machine
-    # state, and this file's fakes never touch the real desktop.
-    server._started = True
+    # Skip _ensure_runtime(): DPI setup and the panic HOTKEY REGISTRATION are real
+    # machine state, and this file's fakes never touch the real desktop.
+    server._runtime_ready = True
+    # The session gate reads state only; a live session needs no desktop here.
+    server.session.state = "ACTIVE"
     return server
 
 

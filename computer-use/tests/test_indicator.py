@@ -309,9 +309,12 @@ class FakeIndicator:
 
 
 def _server(tmp_path, indicator):
-    return ComputerUseServer(
+    srv = ComputerUseServer(
         budget=5, ttl_days=1, audit_root=str(tmp_path), log=lambda _m: None, indicator=indicator
     )
+    # The session gate reads state only; a live session needs no desktop here.
+    srv.session.state = "ACTIVE"
+    return srv
 
 
 def test_control_status_carries_the_indicator_snapshot(tmp_path):
@@ -871,14 +874,14 @@ def test_server_start_with_an_already_started_indicator_does_not_hang(tmp_path):
     box = {}
 
     def run():
-        server.start()
+        server._ensure_runtime()
         box["ok"] = True
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     thread.join(10)
     try:
-        assert not thread.is_alive(), "server.start() hung on the second indicator.start()"
+        assert not thread.is_alive(), "server._ensure_runtime() hung on the second indicator.start()"
         assert box.get("ok") is True
     finally:
         indicator.stop()
@@ -1079,7 +1082,7 @@ def test_unverified_hide_does_not_claim_invisible_or_clean(tmp_path, monkeypatch
     server = ComputerUseServer(
         budget=5, ttl_days=1, audit_root=str(tmp_path), log=lambda _m: None, indicator=indicator
     )
-    server._started = True
+    server._runtime_ready = True
     monkeypatch.setattr(cu_server.capture, "grab", _one_pixel_grab)
     _frame, _image, clean, reason = server._shot()
     assert clean is False
@@ -1236,7 +1239,7 @@ def test_thirty_shots_in_hide_mode_are_clean_without_timeouts(tmp_path):
     server = ComputerUseServer(
         budget=100, ttl_days=1, audit_root=str(tmp_path), log=lambda _m: None, indicator=indicator
     )
-    server._started = True
+    server._runtime_ready = True
     try:
         indicator.pulse(100, 100)
         time.sleep(0.45)

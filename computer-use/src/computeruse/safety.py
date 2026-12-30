@@ -5,9 +5,11 @@ which agent is calling.  So every guard that has to exist *per action* lives
 here, in the server process, and the model has no parameter that can clear any
 of them:
 
-* **ActionBudget** — 200 mutating actions per process.  Reaching the limit is a
-  one-way door for this process: there is no `reset`, because the point of a
-  budget is that a human has to come back.
+* **ActionBudget** — unlimited by default (`--budget 0`); a human who sets a
+  finite `--budget N` gets a one-way door for this process: there is no
+  `reset`, because the point of a budget is that a human has to come back.
+* **Reserved hotkeys** — the human-only physical combinations (panic ladder,
+  confirmation, hand-off) are refused before they reach SendInput.
 * **PanicHotkey** — `Ctrl+Alt+Shift+F12` toggles control between the model and
   the human.  While the human holds it, every mutating tool refuses.  The model
   cannot toggle it back: `control_status` takes no arguments.
@@ -84,22 +86,33 @@ def _il_name(rid: int | None) -> str:
 # =========================================================================
 
 class ActionBudget:
-    """Counts the mutating tools. Read-only tools are free."""
+    """Counts the mutating tools. Read-only tools are free.
 
-    def __init__(self, limit: int = 200):
-        self.limit = max(1, int(limit))
+    `limit <= 0` means unlimited: the count still accumulates (`used` is the
+    honest reading of how much the session did) but the budget never refuses.
+    A positive limit is the human's explicit hard ceiling and never resets.
+    """
+
+    def __init__(self, limit: int = 0):
+        try:
+            self.limit = max(0, int(limit))
+        except (TypeError, ValueError):
+            self.limit = 0
         self.used = 0
+        self.unlimited = self.limit <= 0
         self._lock = threading.Lock()
 
     @property
     def exhausted(self) -> bool:
+        if self.unlimited:
+            return False
         with self._lock:
             return self.used >= self.limit
 
     def try_consume(self) -> bool:
-        """Reserve one action. False once the budget is spent (nothing consumed)."""
+        """Reserve one action. False once a finite budget is spent (nothing consumed)."""
         with self._lock:
-            if self.used >= self.limit:
+            if not self.unlimited and self.used >= self.limit:
                 return False
             self.used += 1
             return True
@@ -107,12 +120,71 @@ class ActionBudget:
     def snapshot(self) -> dict:
         with self._lock:
             used = self.used
+        if self.unlimited:
+            remaining, exhausted = -1, False
+        else:
+            remaining, exhausted = max(0, self.limit - used), used >= self.limit
         return {
             "used": used,
             "limit": self.limit,
-            "remaining": max(0, self.limit - used),
-            "exhausted": used >= self.limit,
+            "remaining": remaining,
+            "exhausted": exhausted,
+            "unlimited": self.unlimited,
         }
+
+
+# =========================================================================
+# Reserved hotkeys (human-only physical combinations)
+# =========================================================================
+
+VK_SHIFT = 0x10
+VK_CONTROL = 0x11
+VK_MENU = 0x12
+# F6..F12: panic ladder (F12/F11/F10), confirmation (F9/F8), hand-off (F7/F6).
+RESERVED_HOTKEY_F_VKS = frozenset({0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B})
+_RESERVED_MOD_VKS = frozenset({VK_SHIFT, VK_CONTROL, VK_MENU})
+_MOD_ALIASES = {
+    "ctrl": VK_CONTROL,
+    "control": VK_CONTROL,
+    "alt": VK_MENU,
+    "menu": VK_MENU,
+    "shift": VK_SHIFT,
+}
+
+
+def _vks_of(vk_list_or_mods) -> set[int]:
+    if isinstance(vk_list_or_mods, str):
+        items = [part.strip() for part in vk_list_or_mods.split("+") if part.strip()]
+    else:
+        items = list(vk_list_or_mods or [])
+    vks: set[int] = set()
+    for item in items:
+        if isinstance(item, bool):
+            raise ValueError(f"not a key: {item!r}")
+        if isinstance(item, int):
+            vks.add(item)
+            continue
+        name = str(item).strip().lower()
+        if name in _MOD_ALIASES:
+            vks.add(_MOD_ALIASES[name])
+        else:
+            vks.add(input_mod.vk_for(name))
+    return vks
+
+
+def is_reserved_hotkey(vk_list_or_mods) -> bool:
+    """True when the combination is one of the human-only physical hotkeys.
+
+    Accepts a key combo string (`"ctrl+alt+shift+f12"`), modifier names, or a
+    list of virtual-key codes.  Any combination that holds Ctrl+Alt+Shift plus
+    one of F6..F12 is reserved; a lone `esc` is NOT reserved (models need it to
+    dismiss dialogs, and the panic hook ignores injected keys).
+    """
+    try:
+        vks = _vks_of(vk_list_or_mods)
+    except Exception:
+        return False
+    return _RESERVED_MOD_VKS <= vks and bool(vks & RESERVED_HOTKEY_F_VKS)
 
 
 # =========================================================================
@@ -375,6 +447,42 @@ def own_integrity_rid() -> int | None:
         return _rid_from_token(token)
     finally:
         kernel32.CloseHandle(token)
+
+
+# --- terminal targets (the sensitive-target gate) -------------------------
+# Typing into a terminal can run any command the human's shell allows, so the
+# default is to refuse it and point at stop(reason="need_human"); the human
+# opts in with CU_ALLOW_TERMINAL_TYPING=1.
+TERMINAL_PROCESS_NAMES = frozenset({
+    "windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe",
+    "openconsole.exe", "mintty.exe", "bash.exe", "wsl.exe",
+})
+TERMINAL_WINDOW_CLASSES = frozenset({"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"})
+_TERMINAL_CLASSES_CF = frozenset(name.casefold() for name in TERMINAL_WINDOW_CLASSES)
+
+
+def window_class_of(hwnd: int) -> str:
+    """Top-level window class name (read-only), or "" when unreadable."""
+    if not IS_WINDOWS or not hwnd:
+        return ""
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        buf = ctypes.create_unicode_buffer(256)
+        length = int(user32.GetClassNameW(int(hwnd), buf, 256))
+        return buf.value if length else ""
+    except Exception:
+        return ""
+
+
+def is_terminal_target(process: str | None = None, window_class: str | None = None, hwnd: int | None = None) -> bool:
+    """True when the target window is a terminal (process name or window class)."""
+    proc = str(process or "").strip().lower().replace("\\", "/").rsplit("/", 1)[-1]
+    if proc in TERMINAL_PROCESS_NAMES:
+        return True
+    cls = window_class if window_class is not None else window_class_of(int(hwnd or 0))
+    return str(cls or "").strip().casefold() in _TERMINAL_CLASSES_CF
 
 
 def target_elevation(x: int, y: int) -> dict:

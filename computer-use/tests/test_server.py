@@ -7,10 +7,14 @@ import pytest
 
 from computeruse import SERVER_NAME
 from computeruse.server import (
+    COMPOSITE,
+    LIFECYCLE,
     MUTATING,
     NO_FOCUS,
     READ_ONLY,
+    REFUSAL_CODES,
     TOOL_SPECS,
+    WORKSPACE_SET,
     ComputerUseServer,
     ToolFailure,
     serve,
@@ -22,23 +26,91 @@ def server(tmp_path):
     return ComputerUseServer(budget=5, ttl_days=1, audit_root=str(tmp_path), log=lambda _m: None)
 
 
+def _activate(srv):
+    """A live session without touching the desktop: the gates read state only."""
+    srv.session.state = "ACTIVE"
+    return srv
+
+
 # --- the surface itself ---------------------------------------------------
 
-def test_exactly_eleven_tools_with_the_designed_names():
+def test_current_tools_with_the_designed_names():
     names = [t["name"] for t in TOOL_SPECS]
     assert names == [
-        "screenshot", "click", "type_text", "key", "scroll", "drag",
+        "start", "stop", "screenshot", "click", "type_text", "key", "scroll", "drag",
         "list_windows", "focus_window", "move", "wait", "control_status",
     ]
-    assert len(names) == 11
+    assert len(names) == len(TOOL_SPECS)
+
+
+def test_terminal_tool_contract_sets_are_disjoint_and_cover_eighteen_names():
+    sets = [LIFECYCLE, READ_ONLY, WORKSPACE_SET, MUTATING, COMPOSITE]
+    terminal = set().union(*sets)
+    assert len(terminal) == 18
+    for left in sets:
+        for right in sets:
+            if left is not right:
+                assert not (left & right), f"overlapping sets: {left & right}"
+    assert LIFECYCLE == {"start", "stop"}
+    assert READ_ONLY == {"screenshot", "control_status", "list_windows", "wait", "inspect"}
+    assert WORKSPACE_SET == {"workspace"}
+    assert MUTATING == {
+        "click", "type_text", "key", "scroll", "drag", "focus_window",
+        "move", "click_element", "set_value",
+    }
+    assert COMPOSITE == {"act"}
+
+
+def test_current_build_is_a_subset_of_the_contract_sets():
+    current_names = {t["name"] for t in TOOL_SPECS}
+    union = LIFECYCLE | READ_ONLY | WORKSPACE_SET | MUTATING | COMPOSITE
+    assert current_names <= union
+    for name in current_names:
+        owners = [
+            label
+            for label, group in (
+                ("LIFECYCLE", LIFECYCLE),
+                ("READ_ONLY", READ_ONLY),
+                ("WORKSPACE_SET", WORKSPACE_SET),
+                ("MUTATING", MUTATING),
+                ("COMPOSITE", COMPOSITE),
+            )
+            if name in group
+        ]
+        assert len(owners) == 1, f"{name} belongs to {owners}"
+    assert NO_FOCUS == (LIFECYCLE | READ_ONLY | WORKSPACE_SET | COMPOSITE | {"move"})
 
 
 def test_every_mutating_tool_is_in_the_budget_set():
-    assert MUTATING == {"click", "type_text", "key", "scroll", "drag", "focus_window", "move"}
-    assert READ_ONLY == {"screenshot", "control_status", "list_windows", "wait"}
-    assert not (MUTATING & READ_ONLY)
-    assert MUTATING | READ_ONLY == {t["name"] for t in TOOL_SPECS}
-    assert NO_FOCUS == {"screenshot", "control_status", "list_windows", "wait", "move"}
+    current_names = {t["name"] for t in TOOL_SPECS}
+    assert READ_ONLY & MUTATING == set()
+    assert current_names & MUTATING, "the current build must register at least one mutating tool"
+    # every current tool that is not lifecycle / read-only / workspace / act is mutating
+    assert current_names - LIFECYCLE - READ_ONLY - WORKSPACE_SET - COMPOSITE <= MUTATING
+    # the injected dry_run property is the observable marker of the budget set
+    for spec in TOOL_SPECS:
+        if spec["name"] in MUTATING:
+            assert "dry_run" in spec["inputSchema"]["properties"], spec["name"]
+        else:
+            assert "dry_run" not in spec["inputSchema"]["properties"], spec["name"]
+
+
+def test_refusal_codes_match_the_formal_table():
+    expected = {
+        "session-not-started", "session-busy", "budget-exhausted", "focus-mismatch",
+        "target-mismatch", "sensitive-target", "reserved-hotkey", "user-input-busy",
+        "user-took-control", "secure-desktop", "needs-elevation", "controller-busy",
+        "element-stale", "element-not-found", "element-disabled", "element-occluded",
+        "element-offscreen", "confirmation-timeout", "confirmation-denied",
+        "confirmation-stale", "confirmation-unavailable", "filter-unavailable",
+        "filter-capture-leak", "coord-basis-missing", "workspace-not-active",
+        "workspace-unavailable", "workspace-unverified", "workspace-switch-failed",
+        "workspace-error", "child-session-unavailable", "child-session-starting",
+        "child-session-disconnected",
+    }
+    assert len(expected) == 32
+    assert set(REFUSAL_CODES) == expected
+    assert len(REFUSAL_CODES) == 32
 
 
 def test_every_schema_rejects_extra_fields():
@@ -55,7 +127,7 @@ def test_type_text_and_key_require_expect_title():
 
 def test_tools_list_is_static_and_ready_on_the_first_call(tmp_path):
     response = server(tmp_path).handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    assert len(response["result"]["tools"]) == 11
+    assert len(response["result"]["tools"]) == len(TOOL_SPECS)
 
 
 # --- validation -----------------------------------------------------------
@@ -90,7 +162,8 @@ def test_valid_args_pass():
 
 
 def test_bad_args_come_back_as_is_error_not_as_a_crash(tmp_path):
-    response = server(tmp_path).handle(
+    srv = _activate(server(tmp_path))
+    response = srv.handle(
         {
             "jsonrpc": "2.0",
             "id": 2,
@@ -154,7 +227,7 @@ def test_serve_answers_line_delimited_requests(tmp_path):
     assert len(lines) == 2  # the notification produced no line
     replies = [json.loads(line) for line in lines]
     assert [r["id"] for r in replies] == [1, 2]
-    assert len(replies[1]["result"]["tools"]) == 11
+    assert len(replies[1]["result"]["tools"]) == len(TOOL_SPECS)
 
 
 def test_serve_survives_a_malformed_line(tmp_path):
@@ -167,7 +240,7 @@ def test_serve_survives_a_malformed_line(tmp_path):
 
 
 def test_control_status_is_read_only_and_names_the_budget(tmp_path):
-    srv = server(tmp_path)
+    srv = _activate(server(tmp_path))
     result = srv.call_tool("control_status", {})
     payload = json.loads(result["content"][0]["text"])
     assert result["isError"] is False
@@ -178,6 +251,14 @@ def test_control_status_is_read_only_and_names_the_budget(tmp_path):
     assert payload["panic_hotkey"] in ("Ctrl+Alt+Shift+F12", "Ctrl+Alt+Shift+F11", "Ctrl+Alt+Shift+F10")
     assert payload["panic_armed"] is True or payload["panic_error"], "either it armed, or it says why it did not"
     assert payload["budget"]["limit"] == 5
+    assert payload["budget"]["unlimited"] is False
+    assert set(srv._budget_block()) == {"used", "limit", "exhausted", "unlimited"}
+    assert srv._budget_block()["unlimited"] is False
+    assert payload["session"]["state"] == "ACTIVE"
+    assert payload["session"]["active"] is True
+    assert payload["session"]["session_seq"] == 0
+    assert payload["session"]["idle_limit_s"] >= 0
+    assert set(payload["session"]["filter"]) >= {"enabled", "backend", "capture_mode", "style", "affinity"}
     assert payload["verdict"] in ("ready", "budget-exhausted", "user-took-control")
     assert payload["runtime"]["dpi_aware"] is True
     # 附图治理与审计用量都在这一行里；control_status 是唯一权威的预算读数，

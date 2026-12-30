@@ -32,7 +32,7 @@ def write_run(root, day: str, sid: str, payload: int) -> Path:
     run = Path(root) / day / sid
     (run / "frames").mkdir(parents=True, exist_ok=True)
     (run / "actions.jsonl").write_bytes(b'{"action":"click"}\n')
-    (run / "frames" / "a0001-before.jpg").write_bytes(b"0" * payload)
+    (run / "frames" / "a000001-before.jpg").write_bytes(b"0" * payload)
     return run
 
 
@@ -116,9 +116,9 @@ def test_append_reports_the_row_number_and_file(tmp_path):
     assert "2026-01-10" in first["file"] and "abcd1234" in first["file"]
 
 
-def test_action_ids_increment_per_process(tmp_path):
+def test_action_ids_increment_per_session_with_six_digits(tmp_path):
     trail = make_trail(tmp_path)
-    assert [trail.next_action_id() for _ in range(3)] == ["a0001", "a0002", "a0003"]
+    assert [trail.next_action_id() for _ in range(3)] == ["a000001", "a000002", "a000003"]
 
 
 def test_sweep_drops_expired_days_and_keeps_everything_else(tmp_path):
@@ -145,11 +145,11 @@ def test_frames_and_shots_land_in_the_expected_places(tmp_path):
 
     trail = make_trail(tmp_path)
     image = Image.new("RGB", (1920, 1080), (10, 20, 30))
-    frame = trail.save_frame(image, "a0001", "before")
-    shot = trail.save_shot(image, "a0001")
-    assert frame.endswith("frames/a0001-before.jpg") or frame.endswith("frames\\a0001-before.jpg")
-    assert shot.endswith("a0001.png")
-    # JPEG frames are downscaled to 960 wide so 200 actions stay ~20-40 MB.
+    frame = trail.save_frame(image, "a000001", "before")
+    shot = trail.save_shot(image, "a000001")
+    assert frame.endswith("frames/a000001-before.jpg") or frame.endswith("frames\\a000001-before.jpg")
+    assert shot.endswith("a000001.png")
+    # JPEG frames are downscaled to 960 wide so a session's frames stay ~20-40 MB.
     with Image.open(frame) as opened:
         assert opened.width == 960
 
@@ -377,6 +377,41 @@ def test_eviction_leaks_neither_content_nor_absolute_paths(tmp_path):
     row = json.loads(trail.rows_file.read_text(encoding="utf-8").splitlines()[0])
     assert row["args_echo"]["text_len"] == len(CAP_MARKER)
     assert "text" not in row["args_echo"] and "title" not in row["focus"]
+
+
+def test_session_rotation_lands_in_pid_sid_run_dir_and_resets_action_seq(tmp_path):
+    trail = make_trail(tmp_path)
+    assert trail.action_dir.name == "s000000"
+    assert trail.action_dir.parent.name == f"{os.getpid()}-abcd1234"
+    trail.append({"action": "click"})
+    trail.rotate_session(1)
+    assert trail.action_dir.name == "s000001"
+    assert [trail.next_action_id() for _ in range(2)] == ["a000001", "a000002"]
+    trail.append({"action": "click"})
+    trail.append({"action": "key"})
+    rows = [json.loads(line) for line in trail.rows_file.read_text(encoding="utf-8").splitlines()]
+    assert [row["global_seq"] for row in rows] == [2, 3]
+    trail.rotate_session(0)
+    trail.append({"action": "wait"})
+    rows = [json.loads(line) for line in trail.rows_file.read_text(encoding="utf-8").splitlines()]
+    assert [row["global_seq"] for row in rows] == [1, 4]
+
+
+def test_new_session_layout_evicts_the_session_run_and_its_empty_containers(tmp_path):
+    old_run = tmp_path / "2026-01-05" / "1111-aaaa" / "s000001"
+    (old_run / "frames").mkdir(parents=True)
+    (old_run / "actions.jsonl").write_bytes(b'{"action":"click"}\n')
+    (old_run / "frames" / "a000001-before.jpg").write_bytes(b"0" * 4000)
+    trail = make_trail(tmp_path, ttl_days=30, max_bytes=3000)
+    live = fill_live_run(trail, 500)
+    result = trail.sweep()
+
+    assert not old_run.exists()
+    assert not old_run.parent.exists(), "the emptied <pid>-<sid> container is a shell and goes"
+    assert not (tmp_path / "2026-01-05").exists()
+    assert live.exists()
+    assert result["evicted"] == ["2026-01-05/1111-aaaa/s000001"]
+    assert "2026-01-05" in result["emptied_days"]
 
 
 def test_a_root_that_cannot_be_walked_is_named_not_reported_as_clean(tmp_path):

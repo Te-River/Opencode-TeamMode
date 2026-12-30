@@ -683,7 +683,7 @@ install_computer_use() {
   echo "✔  --selftest exited 0: the server runs here"
   # Built by node, not by string concatenation: an absolute path carrying quotes or
   # spaces must not be able to break the JSON (or smuggle a second key into it).
-  json="$(node -e 'process.stdout.write(JSON.stringify({type:"local",command:[process.argv[1],"--budget","200"],environment:{},enabled:true,timeout:60000}))' "$exe")" || {
+  json="$(node -e 'process.stdout.write(JSON.stringify({type:"local",command:[process.argv[1]],environment:{},enabled:true,timeout:60000}))' "$exe")" || {
     echo "!  Could not build the mcp entry JSON — nothing was written."
     return 1
   }

@@ -19,11 +19,17 @@ WINDOW = {"hwnd": 222, "title": "Target - Notepad", "process": "notepad.exe", "p
 OTHER = {"hwnd": 111, "title": "User window", "process": "explorer.exe", "pid": 7, "rect": [0, 0, 500, 400]}
 
 
+def _activate(srv):
+    """A live session without touching the desktop: the gates read state only."""
+    srv.session.state = "ACTIVE"
+    return srv
+
+
 def _server(tmp_path, budget=5):
     srv = ComputerUseServer(budget=budget, ttl_days=1, audit_root=str(tmp_path), log=lambda _m: None, indicator=None)
-    # Skip server.start(): no panic hotkey and no indicator thread in a unit test.
-    srv._started = True
-    return srv
+    # Skip runtime init: no panic hotkey and no indicator thread in a unit test.
+    srv._runtime_ready = True
+    return _activate(srv)
 
 
 def _body(result):
@@ -54,14 +60,26 @@ def _patch_mutate(monkeypatch, srv):
 # Schemas
 # =========================================================================
 
-def test_eleven_tools_and_the_window_property_everywhere():
-    assert len(TOOL_SPECS) == 11
+def test_current_tools_and_the_window_property_by_contract_set():
+    from computeruse.server import LIFECYCLE, MUTATING, READ_ONLY
+
+    current = {t["name"] for t in TOOL_SPECS}
+    assert len(TOOL_SPECS) == len(current)
+    assert current <= (LIFECYCLE | READ_ONLY | MUTATING | {"workspace", "act"})
     for spec in TOOL_SPECS:
-        prop = spec["inputSchema"]["properties"]["window"]
-        assert prop["type"] == "string" and prop["maxLength"] == 200
-        assert "focus it and restore" not in prop["description"] or spec["name"] in {
-            "click", "type_text", "key", "scroll", "drag"
-        }
+        props = spec["inputSchema"]["properties"]
+        if spec["name"] in (READ_ONLY | MUTATING):
+            prop = props["window"]
+            assert prop["type"] == "string" and prop["maxLength"] == 200
+            assert "focus it and restore" not in prop["description"] or spec["name"] in {
+                "click", "type_text", "key", "scroll", "drag"
+            }
+        else:
+            assert "window" not in props, f"{spec['name']} must not carry window"
+        if spec["name"] in MUTATING:
+            assert props["dry_run"]["type"] == "boolean"
+        else:
+            assert "dry_run" not in props, f"{spec['name']} must not carry dry_run"
 
 
 def test_new_tool_schemas_enforce_required_fields_and_limits():
@@ -91,7 +109,14 @@ def test_validation_rejects_bad_new_arguments():
 
 
 def test_window_descriptions_name_the_no_focus_behaviour():
-    props = {spec["name"]: spec["inputSchema"]["properties"]["window"]["description"] for spec in TOOL_SPECS}
+    from computeruse.server import MUTATING, READ_ONLY
+
+    props = {
+        spec["name"]: spec["inputSchema"]["properties"]["window"]["description"]
+        for spec in TOOL_SPECS
+        if spec["name"] in (READ_ONLY | MUTATING)
+        and "window" in spec["inputSchema"]["properties"]
+    }
     assert "IGNORED" in props["control_status"]
     assert "IGNORED" in props["move"]
     assert "EXTRA" in props["list_windows"]
@@ -248,7 +273,8 @@ def test_list_windows_excludes_our_own_indicator_window(tmp_path, monkeypatch):
     srv = ComputerUseServer(
         budget=5, ttl_days=1, audit_root=str(tmp_path), log=lambda _m: None, indicator=FakeIndicator()
     )
-    srv._started = True
+    srv._runtime_ready = True
+    _activate(srv)
     monkeypatch.setattr(input_mod, "visible_windows", lambda limit=20: [dict(own), dict(WINDOW)])
     monkeypatch.setattr(input_mod, "foreground_window", lambda: dict(WINDOW))
     body = _body(srv.call_tool("list_windows", {}))
@@ -513,7 +539,8 @@ def _install_contaminated(tmp_path, monkeypatch):
     srv = ComputerUseServer(
         budget=5, ttl_days=1, audit_root=str(tmp_path), log=lambda _m: None, indicator=ContaminatedIndicator()
     )
-    srv._started = True
+    srv._runtime_ready = True
+    _activate(srv)
     monkeypatch.setattr(
         cu_server.safety, "secure_desktop_probe",
         lambda frame_image=None: {"active": False, "reason": None},
@@ -600,7 +627,8 @@ def _five_hwnd_server(tmp_path):
     server = ComputerUseServer(
         budget=5, ttl_days=1, audit_root=str(tmp_path), log=lambda _m: None, indicator=FiveHwndIndicator()
     )
-    server._started = True
+    server._runtime_ready = True
+    _activate(server)
     own_rows = [
         {"hwnd": hwnd, "title": "computeruse-indicator-bottom", "process": "python.exe", "pid": 1, "rect": [0, 0, 10, 10]}
         for hwnd in FiveHwndIndicator.window_handles

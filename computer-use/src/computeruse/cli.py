@@ -2,18 +2,19 @@
 
 **Integration contract with the installer** (pinned by `tests/test_cli.py`):
 
-* the config's `command` array is `[<absolute exe>, "--budget", "200"]`, so
-  `--budget <int>` must be accepted, defaults to 200, and is described in
-  `--help`;
+* the config's `command` array is `[<absolute exe>]` (optionally with an
+  explicit `--budget N`), so `--budget <int>` must be accepted, defaults to 0
+  (unlimited), and is described in `--help`. `--shared` (or `CU_SHARED=1`)
+  bypasses the cross-process controller lease;
 * an unknown argument is a LOUD failure — argparse prints
   `unrecognized arguments: …` on **stderr** and exits 2. It is never ignored,
   because a typo'd flag that silently changes nothing is the failure mode this
   contract exists to prevent;
 * in server mode **stdout carries JSON-RPC and nothing else**. `main()` grabs
   the real stdout buffer and rebinds `sys.stdout` to stderr *before*
-  `server.start()`, so even a print from a dependency during start-up cannot
-  corrupt the stream. Everything the server says goes to stderr or to the
-  audit directory.
+  `server._ensure_runtime()`, so even a print from a dependency during start-up
+  cannot corrupt the stream. Everything the server says goes to stderr or to
+  the audit directory.
 
 `--selftest` is what the installer calls after `uv tool install`: it prints the
 version, the DPI state and the virtual-screen geometry in a form a shell script
@@ -365,9 +366,19 @@ def _print_selftest_text(payload: dict) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="computeruse",
-        description="Computer-use MCP server for OpenCode Team Mode (11 tools, before/after change verdicts).",
+        description="Session-governed computer-use MCP server (start/stop bracket, before/after evidence).",
     )
-    parser.add_argument("--budget", type=int, default=200, help="mutating actions allowed per process (default 200)")
+    parser.add_argument(
+        "--budget",
+        type=int,
+        default=0,
+        help="max mutating actions per process (0 = unlimited, default 0)",
+    )
+    parser.add_argument(
+        "--shared",
+        action="store_true",
+        help="allow bypassing the cross-process controller lease (same as CU_SHARED=1)",
+    )
     parser.add_argument("--audit-ttl-days", type=int, default=7, help="days of audit rows/frames to keep (default 7)")
     parser.add_argument("--audit-dir", default=None, help="override the audit root (default %%LOCALAPPDATA%%/te-river/computeruse/audit)")
     parser.add_argument("--selftest", action="store_true", help="print DPI + virtual screen and exit")
@@ -460,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
     from .server import ComputerUseServer, serve
 
     # stdout is the protocol channel from this point on — and that includes
-    # `server.start()`, which arms the panic hotkey and sweeps the audit dir.
+    # `server._ensure_runtime()`, which arms the panic hotkey and sweeps the audit dir.
     # Capture the real buffer FIRST, then point sys.stdout at stderr, so a stray
     # print anywhere below lands in the log instead of inside the JSON-RPC
     # stream (one unparsable line and the host drops the connection).
@@ -476,9 +487,10 @@ def main(argv: list[str] | None = None) -> int:
         audit_root=args.audit_dir,
         indicator_mode=args.indicator,
         indicator_sound=args.indicator_sound,
+        shared=args.shared,
     )
     try:
-        server.start()
+        server._ensure_runtime()
         return serve(server, stdout=protocol_out)
     except BrokenPipeError:
         return 0

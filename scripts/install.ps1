@@ -944,7 +944,7 @@ function Install-V2 {
         # directory; after ONE host restart the entry resolves to the new server.
         $mcpJson = ([ordered]@{
             type        = "local"
-            command     = @($exe, "--budget", "200")
+            command     = @($exe)
             environment = @{}
             enabled     = $true
             timeout     = 60000
@@ -958,7 +958,7 @@ function Install-V2 {
         finally { Remove-Item Env:\TM_MCP_SPEC -ErrorAction SilentlyContinue }
         if ($LASTEXITCODE -ne 0) {
             Write-Host "!  The mcp.computeruse entry is not in $cfgFile - nothing further is claimed." -ForegroundColor Yellow
-            Write-Host "   Add it by hand under `"mcp`": { `"computeruse`": { `"type`": `"local`", `"command`": [`"$exe`", `"--budget`", `"200`"], `"enabled`": true, `"timeout`": 60000 } }" -ForegroundColor Yellow
+            Write-Host "   Add it by hand under `"mcp`": { `"computeruse`": { `"type`": `"local`", `"command`": [`"$exe`"], `"enabled`": true, `"timeout`": 60000 } }" -ForegroundColor Yellow
             Write-Host "   条目没落地，所以 current.json / receipt.json 都不写：下一次安装会把这目录当作未验证的重装。" -ForegroundColor Yellow
             exit 1
         }

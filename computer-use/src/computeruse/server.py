@@ -18,15 +18,17 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import platform
 import sys
+import threading
 import time
 import traceback
 from datetime import datetime
 
-from . import SERVER_NAME, __version__, audit as audit_mod, capture, diff, dpi, indicator as indicator_mod, input as input_mod, safety
+from . import SERVER_NAME, __version__, audit as audit_mod, capture, diff, dpi, indicator as indicator_mod, input as input_mod, safety, session as session_mod
 
-DEFAULT_BUDGET = 200
+DEFAULT_BUDGET = 0
 DEFAULT_TTL_DAYS = 7
 
 _UNSET = object()
@@ -42,8 +44,28 @@ HINT_NO_CHANGE = (
     "或把 settle_ms 调大后重试。"
 )
 HINT_BUDGET = (
-    "动作预算已用尽（{used}/{limit}）。只读工具仍可用；恢复的唯一方式是让人重启本 MCP 服务器"
-    "（或改 --budget 后重跑安装器），本进程内不会重置。"
+    "The human-configured mutating-action budget is exhausted ({used}/{limit}). "
+    "Read-only tools still work, and there is no reset in this process: the human must "
+    "adjust --budget or restart this MCP server."
+)
+HINT_NOT_STARTED = "Call start() before any computeruse tool; stop() is always allowed."
+HINT_RESERVED_HOTKEY = (
+    "This key combination is reserved for the human (panic ladder / confirmation / hand-off). "
+    "Nothing was injected and the action budget was not charged; call stop(reason='need_human') "
+    "if the human needs to take over."
+)
+HINT_HANDOFF = "Human is operating inside the parallel session. Do not retry mutating calls; wait for hand-back or ask the user."
+HINT_OBSERVER = (
+    "This session is an observer: another process holds the controller lease. "
+    "Read-only tools and dry_run previews are allowed; a mutating call needs the controller."
+)
+HINT_FILTER = (
+    "The session screen filter could not be enabled or could not prove it stays out of AI captures "
+    "(CU_SCREEN_FILTER_FAIL_CLOSED=1). The session was rolled back to IDLE; nothing is armed."
+)
+HINT_SENSITIVE_TARGET = (
+    "The foreground window is a terminal; typing into a terminal is refused unless the human sets "
+    "CU_ALLOW_TERMINAL_TYPING=1. Call stop(reason=\"need_human\") if that step needs the human."
 )
 HINT_FOCUS = (
     "焦点窗口标题不含 expect_title，未注入任何输入。先 screenshot 读 active_window.title，"
@@ -98,6 +120,45 @@ class ToolFailure(Exception):
 _OBJECT = "object"
 
 TOOL_SPECS: list[dict] = [
+    {
+        "name": "start",
+        "description": (
+            "Start a computeruse session (idempotent). ALWAYS call start() before any other tool, "
+            "and call stop() when the task finishes or needs the human. Answers session_seq, role, "
+            "filter status and execution_mode."
+        ),
+        "inputSchema": {
+            "type": _OBJECT,
+            "additionalProperties": False,
+            "properties": {
+                "label": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80,
+                    "description": "optional task label; kept in memory and only fingerprinted in the audit",
+                },
+            },
+        },
+    },
+    {
+        "name": "stop",
+        "description": (
+            "End the computeruse session: takes the session filter down and releases the controller "
+            "lease. Always allowed (never gated by session/panic/budget). reason 'need_human' hands "
+            "control back for 2FA, CAPTCHA, passwords or logins."
+        ),
+        "inputSchema": {
+            "type": _OBJECT,
+            "additionalProperties": False,
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "enum": ["done", "abort", "need_human"],
+                    "default": "done",
+                },
+            },
+        },
+    },
     {
         "name": "screenshot",
         "description": (
@@ -312,18 +373,78 @@ TOOL_SPECS: list[dict] = [
     },
 ]
 
-# `window:` is accepted by EVERY tool and honoured in exactly ONE place
-# (`call_tool`), so adding it here keeps the hand-written schemas from drifting.
-# The description is short on purpose: the Code Mode catalog only shows the first
-# ~120 characters of a TOOL description, but a property's description is shown in
-# the schema, so this text does reach the model.
+# =========================================================================
+# Tool contract sets (final 18-tool surface; TOOL_SPECS grows into it)
+# =========================================================================
+
+LIFECYCLE = {"start", "stop"}
+READ_ONLY = {"screenshot", "control_status", "list_windows", "wait", "inspect"}
+WORKSPACE_SET = {"workspace"}
+MUTATING = {
+    "click", "type_text", "key", "scroll", "drag", "focus_window",
+    "move", "click_element", "set_value",
+}
+COMPOSITE = {"act"}
+
+# The formal refused-code enumeration (§3.4).  Every `refused` a tool replies
+# with must be one of these; tests pin the set to the table.
+REFUSAL_CODES = frozenset({
+    "session-not-started",
+    "session-busy",
+    "budget-exhausted",
+    "focus-mismatch",
+    "target-mismatch",
+    "sensitive-target",
+    "reserved-hotkey",
+    "user-input-busy",
+    "user-took-control",
+    "secure-desktop",
+    "needs-elevation",
+    "controller-busy",
+    "element-stale",
+    "element-not-found",
+    "element-disabled",
+    "element-occluded",
+    "element-offscreen",
+    "confirmation-timeout",
+    "confirmation-denied",
+    "confirmation-stale",
+    "confirmation-unavailable",
+    "filter-unavailable",
+    "filter-capture-leak",
+    "coord-basis-missing",
+    "workspace-not-active",
+    "workspace-unavailable",
+    "workspace-unverified",
+    "workspace-switch-failed",
+    "workspace-error",
+    "child-session-unavailable",
+    "child-session-starting",
+    "child-session-disconnected",
+})
+
+# `window:` is accepted by the READ_ONLY / MUTATING tools and honoured in
+# exactly ONE place (`_execute_local`), so adding it here keeps the hand-written
+# schemas from drifting.  start/stop/workspace/act never carry `window`; `act`
+# carries it inside its sub-step args.
 for _spec in TOOL_SPECS:
-    _spec["inputSchema"]["properties"]["window"] = {
-        "type": "string",
-        "minLength": 1,
-        "maxLength": 200,
-        "description": "substring of a window title; scopes this call to that window (screenshot crops to it, mutating tools focus it and restore the previous foreground window afterwards)",
-    }
+    if _spec["name"] in (READ_ONLY | MUTATING):
+        _spec["inputSchema"]["properties"]["window"] = {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "substring of a window title; scopes this call to that window (screenshot crops to it, mutating tools focus it and restore the previous foreground window afterwards)",
+        }
+
+# `dry_run` is injected on MUTATING tools only: full preflight, no injection,
+# no focus, no budget charge, no after-frame — it answers would_do.
+for _spec in TOOL_SPECS:
+    if _spec["name"] in MUTATING:
+        _spec["inputSchema"]["properties"]["dry_run"] = {
+            "type": "boolean",
+            "default": False,
+            "description": "true = run the full preflight and answer would_do without injecting, focusing, or charging the budget",
+        }
 
 # The generic sentence above is true for click/type_text/key/scroll/drag and wrong
 # for every tool that must never focus, or that uses the argument as a target
@@ -339,16 +460,10 @@ _WINDOW_DESCRIPTION_OVERRIDES = {
 for _name, _description in _WINDOW_DESCRIPTION_OVERRIDES.items():
     next(_t for _t in TOOL_SPECS if _t["name"] == _name)["inputSchema"]["properties"]["window"]["description"] = _description
 
-# Tools that consume the action budget and write an audit row.  The two new
-# read-only tools are in READ_ONLY, not here: they must not count against the
-# budget, and a set that includes them would make "mutating" a lie.
-# (5 original + focus_window + move = 7.)
-MUTATING = {"click", "type_text", "key", "scroll", "drag", "focus_window", "move"}
-READ_ONLY = {"screenshot", "control_status", "list_windows", "wait"}
-
-# `window:` is handled in exactly ONE place (`call_tool`).  These tools receive it
-# untouched and must never be focused/restored by the generic wrapper.
-NO_FOCUS = {"screenshot", "control_status", "list_windows", "wait", "move"}
+# `window:` is handled in exactly ONE place (`_execute_local`).  Every tool
+# outside the reading/execution focus path receives it untouched and must never
+# be focused/restored by the generic wrapper — derived from the contract sets.
+NO_FOCUS = LIFECYCLE | READ_ONLY | WORKSPACE_SET | COMPOSITE | {"move"}
 
 
 # =========================================================================
@@ -547,10 +662,23 @@ class ComputerUseServer:
         indicator=_UNSET,
         indicator_mode: str | None = None,
         indicator_sound: str | None = None,
+        shared: bool = False,
+        filter_backend: session_mod.FilterBackend | None = None,
     ):
         self.budget = safety.ActionBudget(budget)
         self.panic = safety.PanicHotkey()
         self.audit = audit_mod.AuditTrail(root=audit_root, ttl_days=ttl_days)
+        settings = session_mod.session_env_settings()
+        mode_setting = session_mod.execution_mode_setting()
+        self.session = session_mod.SessionController(
+            idle_timeout_s=settings["idle_timeout_s"],
+            max_lifetime_s=settings["max_lifetime_s"],
+            filter_backend=filter_backend,
+            shared=bool(shared) or settings["shared"],
+            requested_exec_mode=mode_setting["requested"],
+            exec_mode_warning=mode_setting["warning"],
+        )
+        self.session.executor = session_mod.LocalExecutor(self._execute_local)
         # Attached images are the only output that costs the CALLER's context again
         # on every later turn, so they carry their own per-process budget. Defaults
         # to the process singleton; a caller (or a test) may hand in a fresh one.
@@ -570,11 +698,14 @@ class ComputerUseServer:
             )
         self.indicator = indicator
         self._log = log
-        self._started = False
+        self._runtime_ready = False
+        self._lifecycle_lock = threading.Lock()
+        self._timer_thread: threading.Thread | None = None
+        self._timer_stop: threading.Event | None = None
 
-    # -- lifecycle ---------------------------------------------------------
-    def start(self) -> None:
-        if self._started:
+    # -- runtime init ------------------------------------------------------
+    def _ensure_runtime(self) -> None:
+        if self._runtime_ready:
             return
         state = dpi.ensure_dpi_aware()
         self._log(f"start sid={self.audit.sid} dpi_aware={state['dpi_aware']} method={state['method']}")
@@ -593,9 +724,16 @@ class ComputerUseServer:
             )
         self.audit.sweep()
         self._log(f"audit dir={self.audit.action_dir}")
-        self._started = True
+        self._runtime_ready = True
 
     def shutdown(self) -> None:
+        # A live session's filter must come down BEFORE the indicator thread is
+        # stopped, or the overlay outlives the server that owns it.
+        try:
+            self._teardown_session(trigger="shutdown", fast=True)
+        except Exception:
+            pass
+        self._stop_lease_timer()
         # The indicator goes first: it draws over the very desktop the audit sweep
         # and the panic teardown are about to touch, and its thread reads panic state.
         if self.indicator is not None:
@@ -670,7 +808,8 @@ class ComputerUseServer:
         return frame, frame.to_image(), clean, reason
 
     def _budget_block(self) -> dict:
-        return {k: self.budget.snapshot()[k] for k in ("used", "limit", "exhausted")}
+        snapshot = self.budget.snapshot()
+        return {k: snapshot[k] for k in ("used", "limit", "exhausted", "unlimited")}
 
     def _hint_user_control(self) -> str:
         """The refusal names the hotkey that ACTUALLY armed (the ladder may have
@@ -721,12 +860,15 @@ class ComputerUseServer:
 
     # -- refusals ----------------------------------------------------------
     def _refuse(self, action: str, refused: str, args_echo: dict, hint: str, extra: dict | None = None, redact_from: dict | None = None) -> dict:
+        # The reply echoes the same redacted args the audit row keeps: a refusal
+        # must not hand a typed password or window title back in clear text.
+        safe_args = audit_mod.redact_args(action, redact_from if redact_from is not None else args_echo)
         envelope = {
             "ok": False,
             "refused": refused,
             "action": action,
             "action_id": None,
-            "args_echo": args_echo,
+            "args_echo": safe_args,
             "budget": self._budget_block(),
             "hint": hint,
         }
@@ -737,7 +879,7 @@ class ComputerUseServer:
                 "ts": datetime.now().isoformat(timespec="milliseconds"),
                 "action_id": None,
                 "action": action,
-                "args_echo": audit_mod.redact_args(action, redact_from if redact_from is not None else args_echo),
+                "args_echo": safe_args,
                 "before_sha1": None,
                 "after_sha1": None,
                 "changed_pixels_pct": None,
@@ -753,6 +895,32 @@ class ComputerUseServer:
         return envelope
 
     # -- the mutating pipeline --------------------------------------------
+    def _pre_inject_refusal(self, action: str, args_echo: dict, pulse_xy, redact_from: dict | None = None) -> dict | None:
+        """Last-moment recheck just before SendInput (caller holds `session._inject_lock`).
+
+        Returns a refusal envelope, or None when the injection may proceed.
+        """
+        sess = self.session
+        if self.panic.state != "ai":
+            self._indicate(pulse_xy)
+            return self._refuse(
+                action, "user-took-control", args_echo, self._hint_user_control(),
+                {"state": self.panic.snapshot()}, redact_from=redact_from,
+            )
+        stop_event = sess.stop_event
+        if sess.state != session_mod.ACTIVE or (stop_event is not None and stop_event.is_set()):
+            return self._refuse(
+                action, "session-not-started", args_echo, HINT_NOT_STARTED,
+                {"session": {"state": sess.state, "active": False}}, redact_from=redact_from,
+            )
+        probe = safety.secure_desktop_probe()
+        if probe["active"]:
+            return self._refuse(
+                action, "secure-desktop", args_echo, HINT_SECURE,
+                {"detail": probe["reason"]}, redact_from=redact_from,
+            )
+        return None
+
     def _mutate(
         self,
         *,
@@ -787,7 +955,7 @@ class ComputerUseServer:
         if diff.is_black(first_img):
             # A second, frame-based secure-desktop signal. Checked BEFORE the
             # budget is charged so a locked session never burns the user's
-            # 200 actions.
+            # finite action budget.
             black_probe = safety.secure_desktop_probe(frame_image=first_img)
             if black_probe["active"]:
                 return self._refuse(action, "secure-desktop", args_echo, HINT_SECURE, {"detail": black_probe["reason"]})
@@ -829,21 +997,31 @@ class ComputerUseServer:
             baseline = {"changed_pixels_pct": None}
             floor = None
 
-        # 7) budget — consumed before the injection, never after
-        if not self.budget.try_consume():
-            snapshot = self.budget.snapshot()
-            return self._refuse(action, "budget-exhausted", args_echo, HINT_BUDGET.format(**snapshot), {"budget": snapshot})
-
-        # 8) inject — with the indicator showing WHERE, on the monitor the action
-        #    actually targets (the elevation point when the tool has one, else the
-        #    live cursor).
-        action_id = self.audit.next_action_id()
-        self._indicate(pulse_xy if pulse_xy is not None else elevation_xy)
-        injection_error = None
-        try:
-            inject()
-        except Exception as exc:
-            injection_error = f"{type(exc).__name__}: {exc}"
+        # 7+8) budget + inject in ONE critical section under the session's inject
+        # lock, with a last-moment recheck (panic / stop_event+state / secure
+        # desktop) right before SendInput — closing the stop() TOCTOU window.
+        with self.session._inject_lock:
+            refusal = self._pre_inject_refusal(
+                action, args_echo,
+                pulse_xy if pulse_xy is not None else elevation_xy,
+                redact_from=redact_from,
+            )
+            if refusal is not None:
+                return refusal
+            # budget — consumed before the injection, never after
+            if not self.budget.try_consume():
+                snapshot = self.budget.snapshot()
+                return self._refuse(action, "budget-exhausted", args_echo, HINT_BUDGET.format(**snapshot), {"budget": snapshot})
+            # inject — with the indicator showing WHERE, on the monitor the action
+            # actually targets (the elevation point when the tool has one, else
+            # the live cursor).
+            action_id = self.audit.next_action_id()
+            self._indicate(pulse_xy if pulse_xy is not None else elevation_xy)
+            injection_error = None
+            try:
+                inject()
+            except Exception as exc:
+                injection_error = f"{type(exc).__name__}: {exc}"
 
         # 9) settle, then the after-frame
         if settle_ms:
@@ -1108,7 +1286,7 @@ class ComputerUseServer:
         panic = self.panic.snapshot()
         if panic["state"] != "ai":
             verdict = "user-took-control"
-        elif budget["exhausted"]:
+        elif not budget["unlimited"] and budget["exhausted"]:
             verdict = "budget-exhausted"
         else:
             verdict = "ready"
@@ -1159,7 +1337,8 @@ class ComputerUseServer:
                 "scale": report["scale"],
                 "dpi_method": report["method"],
             },
-            "session": self.audit.sid,
+            "session": self._session_summary(),
+            "audit_sid": self.audit.sid,
             "version": __version__,
         }
         if probe_errors:
@@ -1283,22 +1462,25 @@ class ComputerUseServer:
             return _content(
                 self._refuse("move", "secure-desktop", args_echo, HINT_SECURE, {"detail": probe["reason"]})
             )
-        if not self.budget.try_consume():
-            snapshot = self.budget.snapshot()
-            return _content(
-                self._refuse("move", "budget-exhausted", args_echo, HINT_BUDGET.format(**snapshot), {"budget": snapshot})
-            )
-
-        started = time.perf_counter()
-        action_id = self.audit.next_action_id()
-        self._indicate((x, y))
-        cursor_before = input_mod.cursor_pos()
-        injection_error = None
-        try:
-            input_mod.move_to(x, y)
-        except Exception as exc:
-            injection_error = f"{type(exc).__name__}: {exc}"
-        cursor_after = input_mod.cursor_pos()
+        with self.session._inject_lock:
+            refusal = self._pre_inject_refusal("move", args_echo, (x, y))
+            if refusal is not None:
+                return _content(refusal)
+            if not self.budget.try_consume():
+                snapshot = self.budget.snapshot()
+                return _content(
+                    self._refuse("move", "budget-exhausted", args_echo, HINT_BUDGET.format(**snapshot), {"budget": snapshot})
+                )
+            started = time.perf_counter()
+            action_id = self.audit.next_action_id()
+            self._indicate((x, y))
+            cursor_before = input_mod.cursor_pos()
+            injection_error = None
+            try:
+                input_mod.move_to(x, y)
+            except Exception as exc:
+                injection_error = f"{type(exc).__name__}: {exc}"
+            cursor_after = input_mod.cursor_pos()
         moved = (int(cursor_before.get("x", 0)), int(cursor_before.get("y", 0))) != (
             int(cursor_after.get("x", 0)),
             int(cursor_after.get("y", 0)),
@@ -1410,22 +1592,227 @@ class ComputerUseServer:
             text["hint"] = "这段时间里没有等到匹配窗口；可以调大 timeout_ms，这不是错误。"
         return {"content": [{"type": "text", "text": _one_line(text)}], "isError": False}
 
+    # -- call entry: existence, lifecycle split, preflight, routing -------
     def call_tool(self, name: str, args: dict) -> dict:
-        """WINDOW SCOPE — the one place `window:` is honoured.
+        """The single entry point for one MCP tool call.
 
-        The default semantic is "this call is about that window": focus it, run the
-        tool, then put the previous foreground window back.  Three deliberate
-        exceptions keep the same argument from causing the wrong action:
-
-        * ``screenshot`` CROPS to the window instead of focusing it;
-        * ``NO_FOCUS`` tools (control_status / list_windows / wait / move) receive
-          ``window:`` untouched — as a filter, a wait target, or not at all — and
-          are never focused;
-        * ``focus_window`` uses ``window:`` as its title (when ``title`` is absent)
-          and does the focusing itself; the generic focus-then-restore wrapper
-          would immediately undo it.
+        1. existence check (`unknown tool: ...`);
+        2. LIFECYCLE tools (start / stop) validate their own schema and execute —
+           they never enter the session / budget / workspace / panic gates;
+        3. every other tool goes through `_preflight_and_dispatch` (pure memory /
+           read-only gates, zero focus) and only then reaches the executor.
         """
-        if not isinstance(args, dict) or not args.get("window"):
+        spec = next((t for t in TOOL_SPECS if t["name"] == name), None)
+        if spec is None:
+            raise ToolFailure(f"unknown tool: {name}")
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            raise ToolFailure("args: expected object")
+        if self.session.state == session_mod.ACTIVE:
+            # Any MCP call — refused or not — is activity for the idle lease.
+            self.session.refresh_lease()
+        if name in LIFECYCLE:
+            errors = validate(spec["inputSchema"], args)
+            if errors:
+                raise ToolFailure("; ".join(errors))
+            if name == "start":
+                return self._tool_start(args)
+            return self._tool_stop(args)
+        return self._preflight_and_dispatch(name, args, spec)
+
+    def _preflight_and_dispatch(self, name: str, args: dict, spec: dict) -> dict:
+        """Gates a-f in order, all pure memory / read-only: zero focus, zero injection."""
+        sess = self.session
+        # a. session gate
+        if sess.state != session_mod.ACTIVE:
+            return _content(self._refuse(
+                name, "session-not-started", args, HINT_NOT_STARTED,
+                {"session": {"state": sess.state, "active": False}}, redact_from=args,
+            ))
+        # b. schema validation (+ the key tool's whole-combo preflight)
+        validation_args = args
+        if name == "focus_window" and args.get("window") and not args.get("title"):
+            # `window:` is accepted as the title when `title` is omitted; fold it
+            # in before the schema check so the required title is satisfied.
+            validation_args = dict(args, title=str(args["window"]))
+        errors = validate(spec["inputSchema"], validation_args)
+        if errors:
+            raise ToolFailure("; ".join(errors))
+        if name == "key":
+            refusal = self._preflight_key(args)
+            if refusal is not None:
+                return refusal
+        elif name == "click":
+            if safety.is_reserved_hotkey(args.get("modifiers") or []):
+                return _content(self._refuse(
+                    name, "reserved-hotkey", args, HINT_RESERVED_HOTKEY, redact_from=args,
+                ))
+        dry_run = bool(args.get("dry_run", False)) and name in MUTATING
+        if name in ("type_text", "key") and not self._allow_terminal_typing():
+            terminal_detail = self._foreground_terminal_detail()
+            if terminal_detail is not None and not dry_run:
+                return _content(self._refuse(
+                    name, "sensitive-target", args, HINT_SENSITIVE_TARGET,
+                    {"target": terminal_detail}, redact_from=args,
+                ))
+        # c. human hand-off
+        if sess.session_mode == "human-handoff" and not (name in READ_ONLY or dry_run):
+            return _content(self._refuse(
+                name, "user-took-control", args, HINT_HANDOFF,
+                {"session": {"handoff": True}}, redact_from=args,
+            ))
+        # d. controller lease
+        if sess.role == "observer" and not (name in READ_ONLY or dry_run):
+            return _content(self._refuse(
+                name, "controller-busy", args, HINT_OBSERVER,
+                {"session": {"role": "observer", "session_seq": sess.session_seq}}, redact_from=args,
+            ))
+        # e. workspace gate — only virtual-desktop sessions bind a workspace, and
+        #    this build only runs coexist sessions.
+        # f. panic gate
+        if self.panic.state != "ai" and name not in READ_ONLY and not dry_run:
+            self._indicate_for_args(name, args)
+            return _content(self._refuse(
+                name, "user-took-control", args, self._hint_user_control(),
+                {"state": self.panic.snapshot()}, redact_from=args,
+            ))
+        if dry_run:
+            return self._dry_run_result(name, args)
+        # g. local-channel environment gates (coexist)
+        if name in MUTATING:
+            probe = safety.secure_desktop_probe()
+            if probe["active"]:
+                return _content(self._refuse(
+                    name, "secure-desktop", args, HINT_SECURE,
+                    {"detail": probe["reason"]}, redact_from=args,
+                ))
+            if not self.budget.unlimited and self.budget.exhausted:
+                snapshot = self.budget.snapshot()
+                return _content(self._refuse(
+                    name, "budget-exhausted", args, HINT_BUDGET.format(**snapshot),
+                    {"budget": snapshot}, redact_from=args,
+                ))
+        return sess.executor.execute(name, args)
+
+    def _preflight_key(self, args: dict) -> dict | None:
+        """Whole-combo key validation: every segment must resolve, reserved combos refuse."""
+        keys = str(args.get("keys") or "")
+        segments = [seg.strip() for seg in keys.split("+")]
+        if any(not seg for seg in segments):
+            raise ToolFailure(f"invalid keys: empty segment in {keys!r}")
+        vks: list[int] = []
+        for seg in segments:
+            try:
+                vks.append(input_mod.vk_for(seg))
+            except ValueError as exc:
+                raise ToolFailure(f"invalid keys: {exc}") from exc
+        if safety.is_reserved_hotkey(vks):
+            return _content(self._refuse("key", "reserved-hotkey", args, HINT_RESERVED_HOTKEY, redact_from=args))
+        return None
+
+    def _allow_terminal_typing(self) -> bool:
+        return str(os.environ.get("CU_ALLOW_TERMINAL_TYPING", "")).strip() == "1"
+
+    def _foreground_terminal_detail(self) -> dict | None:
+        """The foreground window's {process, class} when it is a terminal, else None."""
+        try:
+            fg = input_mod.foreground_window() or {}
+        except Exception:
+            return None
+        process = fg.get("process")
+        hwnd = int(fg.get("hwnd") or 0)
+        cls = safety.window_class_of(hwnd) if hwnd else ""
+        if safety.is_terminal_target(process=process, window_class=cls):
+            return {"process": process, "class": cls or None}
+        return None
+
+    def _indicate_for_args(self, name: str, args: dict) -> None:
+        """Pulse where the refused action WOULD have landed (panic-refusal feedback)."""
+        if name in ("click", "scroll", "move"):
+            try:
+                self._indicate((int(args["x"]), int(args["y"])))
+                return
+            except Exception:
+                pass
+        elif name == "drag":
+            frm = args.get("from")
+            if isinstance(frm, list) and len(frm) >= 2:
+                try:
+                    self._indicate((int(frm[0]), int(frm[1])))
+                    return
+                except Exception:
+                    pass
+        elif name in ("type_text", "key"):
+            self._indicate(self._focus_pulse_point())
+            return
+        self._indicate(None)
+
+    def _dry_run_result(self, name: str, args: dict) -> dict:
+        """would_do + preflight conclusion; no inject, no focus, no used, no frames."""
+        sess = self.session
+        redacted = audit_mod.redact_args(name, {k: v for k, v in args.items() if k != "dry_run"})
+        requires_focus = (name == "focus_window") or (
+            name not in NO_FOCUS and bool(args.get("window"))
+        )
+        would_do = {
+            "action": name,
+            "params": redacted,
+            "inject": name in MUTATING,
+            "requires_focus": requires_focus,
+        }
+        probe = safety.secure_desktop_probe()
+        audit_info = self.audit.append(
+            {
+                "ts": datetime.now().isoformat(timespec="milliseconds"),
+                "action_id": None,
+                "action": name,
+                "dry_run": True,
+                "args_echo": redacted,
+                "would_do": dict(would_do),
+                "before_sha1": None,
+                "after_sha1": None,
+                "changed_pixels_pct": None,
+                "refused": None,
+                "focus": None,
+                "duration_ms": 0,
+                "budget_used": self.budget.snapshot()["used"],
+            }
+        )
+        sensitive_target = bool(
+            name in ("type_text", "key")
+            and not self._allow_terminal_typing()
+            and self._foreground_terminal_detail() is not None
+        )
+        envelope = {
+            "ok": True,
+            "dry_run": True,
+            "action": name,
+            "action_id": None,
+            "args_echo": redacted,
+            "would_do": would_do,
+            "preflight": {
+                "session": {
+                    "state": sess.state,
+                    "session_seq": sess.session_seq,
+                    "role": sess.role,
+                    "mode": sess.session_mode,
+                },
+                "panic": self.panic.state,
+                "secure_desktop": bool(probe["active"]),
+                "sensitive_target": sensitive_target,
+                "execution_mode": sess.exec_mode_effective,
+                "budget": self.budget.snapshot(),
+            },
+            "budget": self._budget_block(),
+            "audit": audit_info,
+            "hint": None,
+        }
+        return _content(envelope)
+
+    def _execute_local(self, name: str, args: dict) -> dict:
+        """Post-preflight local routing: `window:` resolution, focus, dispatch, restore."""
+        if not args.get("window"):
             return self._dispatch_tool(name, args)
         window = str(args["window"])
         rest = {k: v for k, v in args.items() if k != "window"}
@@ -1445,24 +1832,543 @@ class ComputerUseServer:
         try:
             return self._dispatch_tool(name, rest)
         finally:
-            # Best effort, and deliberately not an error path: if the user
-            # grabbed the mouse mid-call we do not fight them for the focus.
-            if previous and previous.get("hwnd"):
+            # Restore only while the focus is still where we put it: if the human
+            # switched windows mid-call, their choice is the one we keep.
+            current = input_mod.foreground_window()
+            if (
+                previous
+                and previous.get("hwnd")
+                and int((current or {}).get("hwnd") or 0) == int(target["hwnd"])
+            ):
                 input_mod.focus_window(int(previous["hwnd"]))
 
+    # -- session lifecycle (start / stop) ---------------------------------
+    def _session_summary(self) -> dict:
+        sess = self.session
+        now = sess.clock()
+        started_age = None if sess.started_at_mono is None else round(max(0.0, now - sess.started_at_mono), 3)
+        idle_for = None if sess.last_activity_mono is None else round(max(0.0, now - sess.last_activity_mono), 3)
+        return {
+            "state": sess.state,
+            "active": sess.state == session_mod.ACTIVE,
+            "session_seq": sess.session_seq,
+            "role": sess.role,
+            "started_at_age_s": started_age,
+            "idle_for_s": idle_for,
+            "idle_limit_s": sess.idle_timeout_s,
+            "filter": sess.filter_status(),
+            "execution_mode": sess.exec_mode_effective,
+            "execution_mode_requested": sess.requested_exec_mode,
+            "execution_mode_warning": sess.exec_mode_warning,
+        }
+
+    def _workspace_status(self) -> dict:
+        return {
+            "entered": bool(self.session.workspace_entered_by_session),
+            "mode": self.session.exec_mode_effective,
+        }
+
+    def _already_active_envelope(self) -> dict:
+        sess = self.session
+        warnings: list[str] = []
+        if sess.exec_mode_warning:
+            warnings.append(sess.exec_mode_warning)
+        return {
+            "ok": True,
+            "already_active": True,
+            "state": sess.state,
+            "session_seq": sess.session_seq,
+            "role": sess.role,
+            "filter": sess.filter_status(),
+            "workspace": self._workspace_status(),
+            "execution_mode": sess.exec_mode_effective,
+            "execution_mode_requested": sess.requested_exec_mode,
+            "fallback_applied": sess.fallback_applied,
+            "session": {
+                "session_seq": sess.session_seq,
+                "mode": sess.session_mode,
+                "idle_limit_s": sess.idle_timeout_s,
+                "max_lifetime_s": sess.max_lifetime_s,
+            },
+            "budget": self._budget_block(),
+            "warnings": warnings,
+            "hint": None,
+        }
+
+    def _filter_fail_closed(self) -> bool:
+        raw = os.environ.get("CU_SCREEN_FILTER_FAIL_CLOSED")
+        if raw is None or not str(raw).strip():
+            return True
+        return str(raw).strip().lower() not in ("0", "false", "off", "no")
+
+    def _tool_start(self, args: dict) -> dict:
+        sess = self.session
+        with sess.cv:
+            if sess.state == session_mod.ACTIVE:
+                sess.refresh_lease()
+                return _content(self._already_active_envelope())
+            if sess.state in (session_mod.STARTING, session_mod.STOPPING):
+                settled = sess.cv.wait_for(
+                    lambda: sess.state in (session_mod.IDLE, session_mod.ACTIVE),
+                    timeout=session_mod.START_WAIT_S,
+                )
+                if not settled:
+                    return _content(self._refuse(
+                        "start", "session-busy", args,
+                        "Session state transition is still in progress; retry start() or stop().",
+                        redact_from=args,
+                    ))
+                if sess.state == session_mod.ACTIVE:
+                    sess.refresh_lease()
+                    return _content(self._already_active_envelope())
+            attempt_stop = threading.Event()
+            sess.session_seq += 1
+            sess.attempt_stop_event = attempt_stop
+            sess.label = args.get("label")
+            sess.state = session_mod.STARTING
+        lease = None
+        filter_started = False
+        try:
+            if self.panic.state != "ai":
+                return self._rollback_start(
+                    args, "user-took-control", self._hint_user_control(),
+                    {"state": self.panic.snapshot()},
+                )
+            if attempt_stop.is_set():
+                return self._rollback_start(args, "session-busy", "start aborted by stop()")
+            probe = safety.secure_desktop_probe()
+            if probe["active"]:
+                return self._rollback_start(
+                    args, "secure-desktop", HINT_SECURE, {"detail": probe["reason"]},
+                )
+            if attempt_stop.is_set():
+                return self._rollback_start(args, "session-busy", "start aborted by stop()")
+            lease = session_mod.ControllerLease().acquire(shared=sess.shared)
+            start_warnings: list[str] = []
+            # Only the documented "no mutex on this platform" case may fall back
+            # to controller; any other lease error fails closed to observer.
+            if sess.shared or lease.owned or lease.error == "not-windows":
+                role = "controller"
+            else:
+                role = "observer"
+            if lease.error:
+                if role == "controller":
+                    start_warnings.append(
+                        f"controller lease unavailable ({lease.error}); "
+                        "continuing without a cross-process lease"
+                    )
+                else:
+                    start_warnings.append(
+                        f"controller lease unavailable ({lease.error}); running as observer"
+                    )
+            with sess.cv:
+                sess.role = role
+                sess.owns_controller_mutex = bool(lease.owned) and not sess.shared
+                sess.lease = lease if (lease.owned and not sess.shared) else None
+                sess.recovered_from_crash = bool(lease.recovered_from_crash)
+            if role == "observer":
+                lease.release()
+            self.audit.rotate_session(sess.session_seq)
+            sess.exec_mode_effective = "coexist"
+            sess.execution_backend = "local"
+            sess.fallback_applied = None
+            if sess.requested_exec_mode != "coexist":
+                sess.fallback_applied = f"{sess.requested_exec_mode}->coexist"
+            if sess.exec_mode_warning:
+                start_warnings.append(sess.exec_mode_warning)
+            if role == "controller":
+                try:
+                    fres = sess.filter_backend.start_session_filter()
+                except Exception as exc:
+                    fres = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                if not isinstance(fres, dict):
+                    fres = {"ok": False, "error": "filter backend returned a non-object"}
+                if fres.get("ok", False):
+                    if fres.get("enabled"):
+                        sess.filter_active = True
+                        filter_started = True
+                else:
+                    if self._filter_fail_closed():
+                        refused = "filter-capture-leak" if fres.get("leak") else "filter-unavailable"
+                        return self._rollback_start(
+                            args, refused, HINT_FILTER,
+                            {"filter": fres, "detail": fres.get("error")},
+                            lease=lease, filter_started=filter_started,
+                        )
+                    sess.filter_active = False
+            if attempt_stop.is_set():
+                return self._rollback_start(
+                    args, "session-busy", "start aborted by stop()",
+                    lease=lease, filter_started=filter_started,
+                )
+            aborted = False
+            with sess.cv:
+                if attempt_stop.is_set():
+                    aborted = True
+                else:
+                    sess.state = session_mod.ACTIVE
+                    sess.started_at_mono = sess.clock()
+                    sess.last_activity_mono = sess.started_at_mono
+                    sess.session_mode = "running"
+                    sess.workspace_entered_by_session = False
+                    sess.stop_event = threading.Event()
+                    sess.attempt_stop_event = None
+                    sess.session_start_used = self.budget.used
+                    # Created under cv BEFORE notify_all so a waiting stop/start
+                    # cannot interleave between ACTIVE and the timer existing.
+                    self._start_lease_timer()
+                    sess.cv.notify_all()
+            if aborted:
+                return self._rollback_start(
+                    args, "session-busy", "start aborted by stop()",
+                    lease=lease, filter_started=filter_started,
+                )
+            audit_info = self.audit.append(
+                {
+                    "ts": datetime.now().isoformat(timespec="milliseconds"),
+                    "action_id": None,
+                    "action": "session-start",
+                    "session_seq": sess.session_seq,
+                    "role": sess.role,
+                    "args_echo": audit_mod.redact_args("start", args),
+                    "shared": sess.shared,
+                    "recovered_from_crash": sess.recovered_from_crash,
+                    "filter": sess.filter_status(),
+                    "execution_mode": sess.exec_mode_effective,
+                    "execution_mode_requested": sess.requested_exec_mode,
+                    "workspace": self._workspace_status(),
+                    "budget_used": self.budget.snapshot()["used"],
+                    "warnings": list(start_warnings),
+                }
+            )
+            envelope = {
+                "ok": True,
+                "already_active": False,
+                "state": sess.state,
+                "session_seq": sess.session_seq,
+                "role": sess.role,
+                "filter": sess.filter_status(),
+                "execution_mode": sess.exec_mode_effective,
+                "execution_mode_requested": sess.requested_exec_mode,
+                "execution_backend": sess.execution_backend,
+                "fallback_applied": sess.fallback_applied,
+                "workspace": self._workspace_status(),
+                "session": {
+                    "session_seq": sess.session_seq,
+                    "mode": sess.session_mode,
+                    "idle_limit_s": sess.idle_timeout_s,
+                    "max_lifetime_s": sess.max_lifetime_s,
+                    "shared": sess.shared,
+                    "recovered_from_crash": sess.recovered_from_crash,
+                    "lease_error": lease.error,
+                },
+                "budget": self._budget_block(),
+                "audit": audit_info,
+                "warnings": list(start_warnings),
+                "hint": None,
+            }
+            return _content(envelope)
+        except Exception as exc:
+            # A throwing step must never leave the state stuck in STARTING.
+            return self._rollback_start(
+                args, "session-busy", f"start failed: {type(exc).__name__}: {exc}",
+                lease=lease or sess.lease, filter_started=filter_started,
+            )
+
+    def _rollback_start(
+        self,
+        args: dict,
+        refused: str,
+        hint: str,
+        extra: dict | None = None,
+        lease=None,
+        filter_started: bool = False,
+    ) -> dict:
+        sess = self.session
+        with sess.cv:
+            current_state = sess.state
+        if current_state == session_mod.ACTIVE:
+            # start() had already committed ACTIVE when the exception fired:
+            # tear the live session down and report the rollback honestly.
+            result = self._teardown_session(trigger="start-rollback", reason=refused)
+            envelope = self._refuse("start", refused, args, hint, extra, redact_from=args)
+            envelope["rolled_back_from"] = "ACTIVE"
+            warnings = list(result.get("warnings") or [])
+            if warnings:
+                envelope["warnings"] = warnings
+            return _content(envelope)
+        warnings: list[str] = []
+        if filter_started or sess.filter_active:
+            try:
+                sess.filter_backend.hide_session_filter()
+            except Exception as exc:
+                warnings.append(f"filter hide failed: {type(exc).__name__}: {exc}")
+            sess.filter_active = False
+        if lease is not None:
+            try:
+                lease.release()
+            except Exception as exc:
+                warnings.append(f"lease release failed: {type(exc).__name__}: {exc}")
+        sess.lease = None
+        sess.owns_controller_mutex = False
+        sess.recovered_from_crash = False
+        try:
+            self.audit.append(
+                {
+                    "ts": datetime.now().isoformat(timespec="milliseconds"),
+                    "action_id": None,
+                    "action": "session-start-failed",
+                    "session_seq": sess.session_seq,
+                    "refused": refused,
+                    "args_echo": audit_mod.redact_args("start", args),
+                    "duration_ms": 0,
+                    "budget_used": self.budget.snapshot()["used"],
+                }
+            )
+        except Exception:
+            pass
+        try:
+            self.audit.rotate_session(0)
+        except Exception:
+            pass
+        self._stop_lease_timer()
+        with sess.cv:
+            if sess.state in (session_mod.STARTING, session_mod.STOPPING):
+                sess.state = session_mod.IDLE
+            sess.attempt_stop_event = None
+            sess.role = None
+            sess.session_mode = "running"
+            sess.cv.notify_all()
+        envelope = self._refuse("start", refused, args, hint, extra, redact_from=args)
+        if warnings:
+            envelope["warnings"] = warnings
+        return _content(envelope)
+
+    def _tool_stop(self, args: dict) -> dict:
+        reason = args.get("reason") or "done"
+        result = self._teardown_session(trigger="stop", reason=reason)
+        return _content(
+            {
+                "ok": True,
+                "stopped": bool(result.get("stopped", True)),
+                "was_active": bool(result.get("was_active")),
+                "reason": reason,
+                "result": result["result"],
+                "warnings": list(result.get("warnings") or []),
+            }
+        )
+
+    # -- teardown (stop / idle lease / shutdown all land here) ------------
+    def _hide_session_filter(self, warnings: list[str]) -> bool:
+        sess = self.session
+        if not sess.filter_active:
+            return True
+        ok = False
+        try:
+            res = sess.filter_backend.hide_session_filter()
+            ok = bool(res.get("ok", True)) if isinstance(res, dict) else bool(res)
+        except Exception as exc:
+            warnings.append(f"filter hide failed: {type(exc).__name__}: {exc}")
+        sess.filter_active = False
+        if not ok:
+            warnings.append("session filter did not confirm hidden; retrying once in the background")
+            threading.Thread(
+                target=self._retry_hide_filter,
+                args=(sess.filter_backend, sess.session_seq),
+                name="computeruse-filter-retry",
+                daemon=True,
+            ).start()
+        return ok
+
+    def _retry_hide_filter(self, backend, session_seq: int) -> None:
+        time.sleep(0.5)
+        sess = self.session
+        with sess.cv:
+            # A newer session may have started (and turned a filter back on):
+            # the retry is token-scoped to the session that failed to hide.
+            if sess.session_seq != session_seq or sess.state != session_mod.IDLE:
+                return
+        try:
+            backend.hide_session_filter()
+        except Exception:
+            pass
+
+    def _teardown_session(self, trigger: str = "stop", reason: str | None = None, fast: bool = False) -> dict:
+        sess = self.session
+        with self._lifecycle_lock:
+            with sess.cv:
+                if sess.state == session_mod.STARTING:
+                    if sess.attempt_stop_event is not None:
+                        sess.attempt_stop_event.set()
+                    wait_s = 0.2 if fast else session_mod.STOP_WAIT_S
+                    settled = sess.cv.wait_for(
+                        lambda: sess.state != session_mod.STARTING,
+                        timeout=wait_s,
+                    )
+                    if not settled:
+                        # The start is still unwinding: leave its state alone so
+                        # its own rollback owns STARTING -> IDLE, and only take
+                        # the filter down directly.
+                        warnings = [f"start still unwinding after {wait_s:g}s"]
+                        if sess.filter_active:
+                            self._hide_session_filter(warnings)
+                        return {
+                            "ok": True,
+                            "stopped": True,
+                            "was_active": False,
+                            "trigger": trigger,
+                            "reason": reason,
+                            "result": {
+                                "filter_off": not sess.filter_active,
+                                "workspace_left": "n/a",
+                                "lease_released": False,
+                            },
+                            "warnings": warnings,
+                        }
+                if sess.state == session_mod.IDLE:
+                    warnings: list[str] = []
+                    if sess.filter_active:
+                        self._hide_session_filter(warnings)
+                    lease_released = sess.release_lease() if sess.lease is not None else False
+                    sess.session_mode = "running"
+                    sess.role = None
+                    self._stop_lease_timer()
+                    return {
+                        "ok": True,
+                        "stopped": True,
+                        "was_active": False,
+                        "trigger": trigger,
+                        "reason": reason,
+                        "result": {
+                            "filter_off": not sess.filter_active,
+                            "workspace_left": "n/a",
+                            "lease_released": lease_released,
+                        },
+                        "warnings": warnings,
+                    }
+                was_active = sess.state == session_mod.ACTIVE
+                sess.state = session_mod.STOPPING
+                sess.role = None
+                if sess.stop_event is not None:
+                    sess.stop_event.set()
+            # Wait out any in-flight injection critical section; an injector that
+            # has not entered it yet will see the stop_event/state and abort.
+            with sess._inject_lock:
+                pass
+            warnings = []
+            sess.session_mode = "running"
+            filter_off = self._hide_session_filter(warnings)
+            workspace_left: bool | str = "n/a"
+            if sess.exec_mode_effective == "virtual-desktop" and sess.workspace_entered_by_session:
+                workspace_left = False
+                warnings.append("workspace leave is not available in this build")
+                sess.workspace_entered_by_session = False
+            held = sess.owns_controller_mutex
+            lease_released = sess.release_lease()
+            if held and not lease_released:
+                warnings.append("controller mutex was not released")
+            duration_ms = 0
+            if sess.started_at_mono is not None:
+                duration_ms = int(round(max(0.0, sess.clock() - sess.started_at_mono) * 1000))
+            used_delta = max(0, int(self.budget.used) - int(sess.session_start_used))
+            try:
+                self.audit.append(
+                    {
+                        "ts": datetime.now().isoformat(timespec="milliseconds"),
+                        "action_id": None,
+                        "action": "session-stop",
+                        "session_seq": sess.session_seq,
+                        "reason": reason or trigger,
+                        "trigger": trigger,
+                        "duration_ms": duration_ms,
+                        "used_delta": used_delta,
+                        "budget_used": self.budget.snapshot()["used"],
+                        "filter_off": bool(filter_off),
+                        "workspace_left": workspace_left,
+                        "warnings": list(warnings),
+                    }
+                )
+            except Exception as exc:
+                warnings.append(f"session-stop audit failed: {type(exc).__name__}: {exc}")
+            try:
+                self.audit.rotate_session(0)
+            except Exception as exc:
+                warnings.append(f"audit maintenance failed: {type(exc).__name__}: {exc}")
+            # Stop the timer BEFORE IDLE/notify_all: a woken start() creates the
+            # next session's timer, and this older teardown must not stop it.
+            self._stop_lease_timer()
+            with sess.cv:
+                sess.state = session_mod.IDLE
+                sess.stop_event = None
+                sess.attempt_stop_event = None
+                sess.role = None
+                sess.cv.notify_all()
+            if not fast:
+                try:
+                    self.audit.sweep()
+                except Exception as exc:
+                    warnings.append(f"audit maintenance failed: {type(exc).__name__}: {exc}")
+            return {
+                "ok": True,
+                "stopped": True,
+                "was_active": was_active,
+                "trigger": trigger,
+                "reason": reason,
+                "result": {
+                    "filter_off": bool(filter_off),
+                    "workspace_left": workspace_left,
+                    "lease_released": bool(lease_released),
+                },
+                "warnings": warnings,
+            }
+
+    # -- idle / max-lifetime lease timer -----------------------------------
+    def _start_lease_timer(self) -> None:
+        self._stop_lease_timer()
+        stop = threading.Event()
+        self._timer_stop = stop
+        thread = threading.Thread(
+            target=self._lease_timer_loop, args=(stop,), name="computeruse-session-lease", daemon=True
+        )
+        self._timer_thread = thread
+        thread.start()
+
+    def _stop_lease_timer(self) -> None:
+        stop = self._timer_stop
+        if stop is not None:
+            stop.set()
+        self._timer_stop = None
+        self._timer_thread = None
+
+    def _lease_timer_loop(self, stop: threading.Event) -> None:
+        sess = self.session
+        while not stop.is_set():
+            wait_s = sess.idle_poll_s
+            with sess.cv:
+                if sess.state != session_mod.ACTIVE:
+                    return
+                now = sess.clock()
+                deadlines: list[float] = []
+                if sess.idle_timeout_s > 0 and sess.last_activity_mono is not None:
+                    deadlines.append(sess.last_activity_mono + sess.idle_timeout_s - now)
+                if sess.max_lifetime_s > 0 and sess.started_at_mono is not None:
+                    deadlines.append(sess.started_at_mono + sess.max_lifetime_s - now)
+                if deadlines:
+                    wait_s = min(wait_s, max(0.0, min(deadlines)) + 0.01)
+            if stop.wait(max(0.0, wait_s)):
+                return
+            with sess.cv:
+                if sess.state != session_mod.ACTIVE:
+                    return
+                trigger = sess.lease_expired()
+            if trigger:
+                self._teardown_session(trigger=trigger, reason=trigger)
+                return
+
     def _dispatch_tool(self, name: str, args: dict) -> dict:
-        spec = next((t for t in TOOL_SPECS if t["name"] == name), None)
-        if spec is None:
-            raise ToolFailure(f"unknown tool: {name}")
-        # The contract table is production code, not a test-only list: every tool
-        # must be classified as budget-consuming or read-only.
+        """Run one tool body after preflight and routing.  No gates live here."""
         assert name in MUTATING or name in READ_ONLY, f"{name} is missing from the tool contract sets"
-        errors = validate(spec["inputSchema"], args)
-        if errors:
-            raise ToolFailure("; ".join(errors))
-
-        self.start()
-
+        self._ensure_runtime()
         if name == "screenshot":
             return self._screenshot(args)
         if name == "control_status":
@@ -1519,7 +2425,6 @@ class ComputerUseServer:
             keys = args["keys"]
             expect = args["expect_title"]
             repeat = int(args.get("repeat", 1))
-            input_mod.vk_for(keys.split("+")[-1].strip() or keys)  # fail fast on an unknown key name
             envelope = self._mutate(
                 action="key",
                 args_echo={"keys": keys, "expect_title": expect, "repeat": repeat},
@@ -1559,6 +2464,37 @@ class ComputerUseServer:
 
         return {"content": [{"type": "text", "text": _one_line(envelope)}], "isError": False}
 
+    def _instructions(self) -> str:
+        """The initialize instructions, generated from the live tool table and budget."""
+        if self.budget.unlimited:
+            budget_line = (
+                "There is no mutating-action count limit (unlimited); control_status() reports the live budget."
+            )
+        else:
+            budget_line = (
+                f"The human configured a finite limit of {self.budget.limit} mutating actions for this "
+                "process; control_status() reports the live budget."
+            )
+        start_name, stop_name = sorted(LIFECYCLE)
+        return (
+            f"{len(TOOL_SPECS)} tools, all under tools['computeruse']. "
+            f"ALWAYS call {start_name}() before any other tool, and call {stop_name}() when the task finishes or needs "
+            f"the human. {stop_name}(reason='need_human') hands control back for 2FA, CAPTCHA, passwords or logins. "
+            "Coordinates are in capture pixels (or pass coord_space='image' for coordinates read off the "
+            "attached JPEG). " + budget_line + " "
+            "type_text and key REQUIRE expect_title (a substring of the foreground window title) — a "
+            "mismatch refuses and types nothing; click, scroll and drag should pass window or expect_title "
+            "to name the target window. Every mutating call answers verdict 'changed', "
+            "'no-observable-change', or 'capture-contaminated'; the second means the screen did not move "
+            "(not a failure), and the third means the indicator could not be verified hidden so no pixel "
+            "verdict is given (read capture_reason/capture_timeouts and retry). include_image:true attaches "
+            "a JPEG that is re-sent on every later turn — use it only when you must SEE the layout; a frame "
+            "identical to the one just attached is not attached twice, and attachments share a per-process "
+            "byte budget (CU_IMAGE_BUDGET_BYTES). When the reply carries no image it names which rule "
+            "stopped it — read path + sha1 instead of assuming a blank screen. control_status() reports the "
+            "session, the budget, the attached-image counters, the panic state and the audit path."
+        )
+
     # -- JSON-RPC ----------------------------------------------------------
     def handle(self, message: dict) -> dict | None:
         if not isinstance(message, dict):
@@ -1585,23 +2521,7 @@ class ComputerUseServer:
                         "protocolVersion": protocol,
                         "capabilities": {"tools": {"listChanged": False}},
                         "serverInfo": {"name": SERVER_NAME, "version": __version__},
-                        "instructions": (
-                            "11 tools, all under tools['computeruse']. Start with screenshot(): it returns "
-                            "the PNG path, sha1 and the active window, and ITS pixel space is the coordinate "
-                            "space for click / scroll / drag. type_text and key REQUIRE expect_title (a "
-                            "substring of the foreground window title) — a mismatch refuses and types "
-                            "nothing. Every mutating call answers verdict 'changed', "
-                            "'no-observable-change', or 'capture-contaminated'; the second means the screen "
-                            "did not move (not a failure), and the third means the indicator could not be "
-                            "verified hidden so no pixel verdict is given (read capture_reason/capture_timeouts "
-                            "and retry). include_image:true "
-                            "attaches a JPEG that is re-sent on every later turn — use it only when you must "
-                            "SEE the layout; a frame identical to the one just attached is not attached twice, "
-                            "and attachments share a per-process byte budget (CU_IMAGE_BUDGET_BYTES). When the "
-                            "reply carries no image it names which rule stopped it — read path + sha1 instead of "
-                            "assuming a blank screen. control_status() reports the action budget (200 mutating "
-                            "actions per process), the attached-image counters, the panic state and the audit path."
-                        ),
+                        "instructions": self._instructions(),
                     },
                 )
             if method == "ping":

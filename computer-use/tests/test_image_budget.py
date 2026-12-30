@@ -85,9 +85,11 @@ def make_server(tmp_path, ledger="__fresh__"):
         log=lambda _m: None,
         image_ledger=ledger,
     )
-    # start() sets DPI and REGISTERS THE REAL PANIC HOTKEY — machine state these
-    # tests have no business touching.
-    server._started = True
+    # _ensure_runtime() sets DPI and REGISTERS THE REAL PANIC HOTKEY — machine
+    # state these tests have no business touching.
+    server._runtime_ready = True
+    # The session gate reads state only; a live session needs no desktop here.
+    server.session.state = "ACTIVE"
     return server
 
 

@@ -3,7 +3,7 @@
 These are subprocess tests on purpose: the contract is about argv and about
 what leaves stdout, neither of which an in-process call can prove.
 
-  command: [<absolute exe>, "--budget", "200"]
+  command: [<absolute exe>]   (optionally with an explicit `--budget N`)
 """
 
 import json
@@ -32,13 +32,15 @@ def run_cli(argv, stdin=None, timeout=120, env=None):
     )
 
 
-def test_help_accepts_and_documents_budget():
+def test_help_accepts_and_documents_budget_and_shared():
     proc = run_cli(["--help"])
     out = proc.stdout.decode("utf-8", "replace")
     assert proc.returncode == 0
     assert "--budget" in out
-    assert "200" in out
-    assert "11 tools" in out
+    assert "unlimited" in out
+    assert "default 0" in out
+    assert "--shared" in out
+    assert "start/stop" in out
 
 
 def test_unknown_argument_fails_loudly_and_does_not_pollute_stdout():
@@ -53,6 +55,8 @@ def test_budget_flag_reaches_the_running_server(tmp_path):
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+         "params": {"name": "start", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
          "params": {"name": "control_status", "arguments": {}}},
     ]
     stdin = "".join(json.dumps(r) + "\n" for r in reqs)
@@ -62,25 +66,29 @@ def test_budget_flag_reaches_the_running_server(tmp_path):
     lines = [line for line in proc.stdout.decode("utf-8").splitlines() if line.strip()]
     # stdout is protocol only: every line must parse, the notification produced none.
     replies = [json.loads(line) for line in lines]
-    assert len(replies) == 2
-    status = json.loads(replies[1]["result"]["content"][0]["text"])
+    assert len(replies) == 3
+    status = json.loads(replies[2]["result"]["content"][0]["text"])
     assert status["budget"]["limit"] == 7
     assert status["budget"]["used"] == 0
+    assert status["budget"]["unlimited"] is False
 
 
-def test_default_budget_is_200(tmp_path):
+def test_default_budget_is_unlimited(tmp_path):
     reqs = [
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+         "params": {"name": "start", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
          "params": {"name": "control_status", "arguments": {}}},
     ]
     stdin = "".join(json.dumps(r) + "\n" for r in reqs)
     proc = run_cli(["--audit-dir", str(tmp_path)], stdin=stdin)
     replies = [json.loads(line) for line in proc.stdout.decode("utf-8").splitlines() if line.strip()]
-    status = json.loads(replies[0]["result"]["content"][0]["text"])
-    assert status["budget"]["limit"] == 200
+    status = json.loads(replies[1]["result"]["content"][0]["text"])
+    assert status["budget"]["limit"] == 0
+    assert status["budget"]["unlimited"] is True
 
 
-def test_eleven_tools_on_the_first_tools_list(tmp_path):
+def test_tools_on_the_first_tools_list(tmp_path):
     """The host calls tools/list immediately; it must be right on call one."""
     reqs = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
@@ -91,10 +99,10 @@ def test_eleven_tools_on_the_first_tools_list(tmp_path):
     proc = run_cli(["--audit-dir", str(tmp_path)], stdin=stdin)
     replies = [json.loads(line) for line in proc.stdout.decode("utf-8").splitlines() if line.strip()]
     names = [t["name"] for t in replies[1]["result"]["tools"]]
-    assert names == [
-        "screenshot", "click", "type_text", "key", "scroll", "drag",
-        "list_windows", "focus_window", "move", "wait", "control_status",
-    ]
+    assert names[:2] == ["start", "stop"], "the lifecycle tools are always listed first"
+    assert len(names) == len(set(names))
+    assert {"start", "stop", "screenshot", "click", "control_status"} <= set(names)
+    assert all(isinstance(t.get("inputSchema"), dict) for t in replies[1]["result"]["tools"])
 
 
 def test_stderr_carries_the_logs_not_stdout(tmp_path):
@@ -147,6 +155,8 @@ def test_indicator_off_reaches_control_status_and_beats_env(tmp_path):
     """The flag overrides CU_INDICATOR, and `off` means no window thread at all."""
     reqs = [
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+         "params": {"name": "start", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
          "params": {"name": "control_status", "arguments": {}}},
     ]
     stdin = "".join(json.dumps(r) + "\n" for r in reqs)
@@ -154,7 +164,7 @@ def test_indicator_off_reaches_control_status_and_beats_env(tmp_path):
     proc = run_cli(["--audit-dir", str(tmp_path), "--indicator", "off"], stdin=stdin, env=env)
     assert proc.returncode == 0
     replies = [json.loads(line) for line in proc.stdout.decode("utf-8").splitlines() if line.strip()]
-    status = json.loads(replies[0]["result"]["content"][0]["text"])
+    status = json.loads(replies[1]["result"]["content"][0]["text"])
     indicator = status["indicator"]
     assert indicator["mode"] == "off"
     assert indicator["enabled"] is False
