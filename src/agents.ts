@@ -361,9 +361,10 @@ const computerUser: AgentConfig = {
   mode: "subagent",
   description:
     "ComputerUser — the only role allowed to drive the real desktop through a " +
-    "computer-use MCP server (screenshot, click, type, key, scroll, drag).  " +
-    "Screenshots before it acts, names the window it expects, and reports the " +
-    "change verdict for every action instead of assuming the click landed.  " +
+    "computer-use MCP server (start, screenshot, click, type, key, scroll, drag, stop).  " +
+    "Starts a session first, screenshots before it acts, names the window it " +
+    "expects, reports the change verdict for every action instead of assuming " +
+    "the click landed, and calls stop when done.  " +
     "The lead dispatches it only when such an MCP is actually present.",
   prompt: COMPUTERUSER_PROMPT,
   color: "#FBBF24", // amber

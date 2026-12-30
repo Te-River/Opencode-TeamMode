@@ -485,6 +485,49 @@ assert.ok(
   cfg.agent.Team.prompt.includes("ComputerUser` needs a real computer-use server"),
   "the lead is told to dispatch ComputerUser only when such an MCP is actually present",
 )
+/* computeruse v3 P0: the session bracket (start/stop) and the conditional `window`
+ * property.  Every line below is a behaviour the Python side enforces or refuses —
+ * a prompt that still says "Pass `window:` on every call" trains the model to send
+ * an argument three tools reject, and one that never calls `start` gets
+ * `session-not-started` for every tool. */
+{
+  const cu = cfg.agent.computerUser.prompt
+  assert.ok(cu.includes("Call `start` first on every task"), "ComputerUser: `start` is step one")
+  assert.ok(cu.includes("session-not-started"), "ComputerUser: the refusal that follows a missing start is named")
+  assert.ok(cu.includes('role: "observer"') && cu.includes("never inject"), "ComputerUser: an observer role only observes")
+  assert.ok(
+    cu.includes("execution_mode") && cu.includes("coexist") && cu.includes("virtual-desktop") &&
+      cu.includes("user-input-busy"),
+    "ComputerUser: fallback execution modes carry the shared-screen cautions",
+  )
+  assert.ok(
+    cu.includes("coord_map") && cu.includes('coord_space:"image"') && cu.includes("inspect") &&
+      cu.includes("click_element") && cu.includes("set_value") && cu.includes("(up to 16 steps"),
+    "ComputerUser: observation/element/batch tool selection is named",
+  )
+  assert.ok(
+    cu.includes("`window` is accepted only by the tools whose schema carries it"),
+    "ComputerUser: `window` is conditional on the tool schema, not on every call",
+  )
+  assert.ok(!cu.includes("Pass `window:"), "ComputerUser: the stale every-call window rule is gone")
+  assert.ok(
+    cu.includes("Ctrl+Alt+Shift+F7") && cu.includes("session.handoff: true") &&
+      cu.includes('stop(reason="need_human" | "abort")'),
+    "ComputerUser: human takeover keeps the bracket and stops polling on handoff",
+  )
+  assert.ok(
+    cu.includes('stop(reason="done")') && cu.includes("child-session-unavailable") &&
+      cu.includes("child-session-starting"),
+    "ComputerUser: normal completion calls stop, and child-session refusals relay the hint",
+  )
+  assert.ok(
+    cfg.agent.Team.prompt.includes("One desktop-driving child at a time") &&
+      cfg.agent.Team.prompt.includes("no concurrent `computeruse_*` calls") &&
+      cfg.agent.Team.prompt.includes("`maxRounds` is fixed") &&
+      cfg.agent.Team.prompt.includes("require `stop` before it delivers"),
+    "lead: one desktop-driving child at a time, no concurrent direct calls, no /goal loop, stop before delivery",
+  )
+}
 assert.equal(Object.keys(cfg.command).length, 6, "exactly 6 commands injected")
 
 /* v1's config-hook idempotence and default-agent promotion retired with the
