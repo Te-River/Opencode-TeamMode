@@ -978,6 +978,24 @@ def test_display_basis_records_full_when_virtual_and_full_lookup_falls_back(
     srv2.call_tool("stop", {})
     srv3.call_tool("stop", {})
 
+    # display:0 + another display (no full) must NOT silently prefer display:0
+    srv4 = _make_server(tmp_path, monkeypatch)
+    srv4.call_tool("start", {})
+    srv4._coord_bases.record(
+        "display:0", origin=[0, 0], capture_size=[800, 600], image_size=[400, 300], sha1="d0"
+    )
+    srv4._coord_bases.record(
+        "display:1", origin=[800, 0], capture_size=[800, 600], image_size=[400, 300], sha1="d1"
+    )
+    clicked4 = []
+    monkeypatch.setattr(input_mod, "click", lambda x, y, *a, **k: clicked4.append((x, y)))
+    refused = _body(
+        srv4.call_tool("click", {"x": 5, "y": 5, "coord_space": "image", "settle_ms": 0})
+    )
+    assert refused["ok"] is False and refused["refused"] == "coord-basis-missing"
+    assert clicked4 == [], "display:0 must not win over display:1 when several bases exist"
+    srv4.call_tool("stop", {})
+
 
 def test_mutate_audit_rows_carry_occlusion_backend_and_coord_mapping(tmp_path, monkeypatch):
     srv = _make_server(tmp_path, monkeypatch)
@@ -1024,6 +1042,11 @@ def test_inspect_image_reports_window_occlusion_fields(tmp_path, monkeypatch):
     assert occ["capture_contaminated"] is True
     assert occ["capture_reason"] == "occluded-target-window"
     assert occ["occluded_by"][0]["hwnd"] == 111
+    inspect_rows = [r for r in _rows(srv) if r.get("action") == "inspect"]
+    row = inspect_rows[-1]
+    assert row["capture_backend"] == "screen-crop"
+    assert row["occlusion_free"] is False
+    assert row["target_visible"] is True
     srv.call_tool("stop", {})
 
 

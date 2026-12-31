@@ -750,6 +750,21 @@ def window_at(x: int, y: int) -> dict | None:
     return describe_window(int(hwnd or 0))
 
 
+GA_ROOT = 2
+
+
+def root_window(hwnd: int) -> int:
+    """Top-level ancestor of hwnd (GA_ROOT), or hwnd itself when unreadable."""
+    if not hwnd:
+        return 0
+    try:
+        user32, _ = _libs()
+        root = user32.GetAncestor(int(hwnd), GA_ROOT)
+        return int(root or hwnd)
+    except Exception:
+        return int(hwnd)
+
+
 GW_HWNDNEXT = 2
 
 

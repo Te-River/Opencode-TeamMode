@@ -117,6 +117,12 @@ class ActionBudget:
             self.used += 1
             return True
 
+    def refund(self) -> None:
+        """Give back one charge for an attempt refused before any effect landed."""
+        with self._lock:
+            if self.used > 0:
+                self.used -= 1
+
     def snapshot(self) -> dict:
         with self._lock:
             used = self.used

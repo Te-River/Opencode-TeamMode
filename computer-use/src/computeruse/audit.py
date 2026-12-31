@@ -149,7 +149,7 @@ def redact_args(action: str, args: dict) -> dict:
             fp = fingerprint(args.get(field))
             safe[f"{field}_len"] = fp["len"]
             safe[f"{field}_sha1_8"] = fp["sha1_8"]
-    if action == "type_text":
+    if action in ("type_text", "set_value"):
         if "text" in args:
             text = str(args.get("text") or "")
             safe["text_len"] = len(text)

@@ -50,6 +50,8 @@ MINIMAL_ARGS = {
     "wait": {"ms": 0},
     "control_status": {},
     "inspect": {},
+    "click_element": {"ref": "e1"},
+    "set_value": {"ref": "e1", "text": TEXT_MARKER},
 }
 CURRENT_NON_LC = sorted({t["name"] for t in TOOL_SPECS} - LIFECYCLE)
 

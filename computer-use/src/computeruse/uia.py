@@ -69,6 +69,38 @@ UIA_IsTogglePatternAvailablePropertyId = 30041
 UIA_IsValuePatternAvailablePropertyId = 30043
 UIA_ValueValuePropertyId = 30045
 
+# Pattern IDs (UIAutomationClient.h) used by the P1-C element actions.
+UIA_InvokePatternId = 10000
+UIA_ValuePatternId = 10002
+UIA_ExpandCollapsePatternId = 10005
+UIA_SelectionItemPatternId = 10010
+UIA_TogglePatternId = 10015
+UIA_ScrollItemPatternId = 10017
+
+# TogglePattern.ToggleState / ExpandCollapseState enum values.
+TOGGLE_STATE_OFF = 0
+TOGGLE_STATE_ON = 1
+TOGGLE_STATE_INDETERMINATE = 2
+TOGGLE_STATE_NAMES = {
+    TOGGLE_STATE_OFF: "off",
+    TOGGLE_STATE_ON: "on",
+    TOGGLE_STATE_INDETERMINATE: "indeterminate",
+}
+EXPAND_COLLAPSE_COLLAPSED = 0
+EXPAND_COLLAPSE_EXPANDED = 1
+EXPAND_COLLAPSE_PARTIALLY_EXPANDED = 2
+EXPAND_COLLAPSE_LEAF_NODE = 3
+
+# Pattern name (as in the node `patterns` list) -> (pattern id, static interface name).
+PATTERN_IDS = {
+    "invoke": (UIA_InvokePatternId, "IUIAutomationInvokePattern"),
+    "value": (UIA_ValuePatternId, "IUIAutomationValuePattern"),
+    "expand-collapse": (UIA_ExpandCollapsePatternId, "IUIAutomationExpandCollapsePattern"),
+    "selection-item": (UIA_SelectionItemPatternId, "IUIAutomationSelectionItemPattern"),
+    "toggle": (UIA_TogglePatternId, "IUIAutomationTogglePattern"),
+    "scroll-item": (UIA_ScrollItemPatternId, "IUIAutomationScrollItemPattern"),
+}
+
 TREE_SCOPE_ELEMENT = 1
 TREE_SCOPE_CHILDREN = 2
 
@@ -212,6 +244,8 @@ if COMTYPES_AVAILABLE:
     PropertyConditionFlags = c_int
     AutomationElementMode = c_int
     OrientationType = c_int
+    ToggleState = c_int
+    ExpandCollapseState = c_int
 
     class IUIAutomation(IUnknown):
         _case_insensitive_ = True
@@ -236,6 +270,39 @@ if COMTYPES_AVAILABLE:
     class IUIAutomationCondition(IUnknown):
         _case_insensitive_ = True
         _iid_ = GUID('{352FFBA8-0973-437C-A61F-F64CAFD81DF9}')
+        _idlflags_ = []
+
+    # Pattern interfaces used by click_element / set_value (P1-C).  IIDs and
+    # vtable order taken from the system UIAutomationCore typelib once and
+    # frozen here as static declarations (no runtime GetModule).
+    class IUIAutomationInvokePattern(IUnknown):
+        _case_insensitive_ = True
+        _iid_ = GUID('{FB377FBE-8EA6-46D5-9C73-6499642D3059}')
+        _idlflags_ = []
+
+    class IUIAutomationTogglePattern(IUnknown):
+        _case_insensitive_ = True
+        _iid_ = GUID('{94CF8058-9B8D-4AB9-8BFD-4CD0A33C8C70}')
+        _idlflags_ = []
+
+    class IUIAutomationSelectionItemPattern(IUnknown):
+        _case_insensitive_ = True
+        _iid_ = GUID('{A8EFA66A-0FDA-421A-9194-38021F3578EA}')
+        _idlflags_ = []
+
+    class IUIAutomationExpandCollapsePattern(IUnknown):
+        _case_insensitive_ = True
+        _iid_ = GUID('{619BE086-1F4E-4EE4-BAFA-210128738730}')
+        _idlflags_ = []
+
+    class IUIAutomationScrollItemPattern(IUnknown):
+        _case_insensitive_ = True
+        _iid_ = GUID('{B488300F-D015-4F19-9C29-BB595E3645EF}')
+        _idlflags_ = []
+
+    class IUIAutomationValuePattern(IUnknown):
+        _case_insensitive_ = True
+        _iid_ = GUID('{A94CD8B1-0844-4CD6-9D2D-640537AB39E9}')
         _idlflags_ = []
 
     IUIAutomation._methods_ = [
@@ -1347,6 +1414,110 @@ if COMTYPES_AVAILABLE:
     IUIAutomationCondition._methods_ = [
     ]
 
+    IUIAutomationInvokePattern._methods_ = [
+        COMMETHOD([], HRESULT, 'Invoke'),
+    ]
+
+    IUIAutomationTogglePattern._methods_ = [
+        COMMETHOD([], HRESULT, 'Toggle'),
+        COMMETHOD(
+            ['propget'],
+            HRESULT,
+            'CurrentToggleState',
+            (['out', 'retval'], POINTER(ToggleState), 'retVal')
+        ),
+        COMMETHOD(
+            ['propget'],
+            HRESULT,
+            'CachedToggleState',
+            (['out', 'retval'], POINTER(ToggleState), 'retVal')
+        ),
+    ]
+
+    IUIAutomationSelectionItemPattern._methods_ = [
+        COMMETHOD([], HRESULT, 'Select'),
+        COMMETHOD([], HRESULT, 'AddToSelection'),
+        COMMETHOD([], HRESULT, 'RemoveFromSelection'),
+        COMMETHOD(
+            ['propget'],
+            HRESULT,
+            'CurrentIsSelected',
+            (['out', 'retval'], POINTER(c_int), 'retVal')
+        ),
+        COMMETHOD(
+            ['propget'],
+            HRESULT,
+            'CurrentSelectionContainer',
+            (['out', 'retval'], POINTER(POINTER(IUIAutomationElement)), 'retVal')
+        ),
+        COMMETHOD(
+            ['propget'],
+            HRESULT,
+            'CachedIsSelected',
+            (['out', 'retval'], POINTER(c_int), 'retVal')
+        ),
+        COMMETHOD(
+            ['propget'],
+            HRESULT,
+            'CachedSelectionContainer',
+            (['out', 'retval'], POINTER(POINTER(IUIAutomationElement)), 'retVal')
+        ),
+    ]
+
+    IUIAutomationExpandCollapsePattern._methods_ = [
+        COMMETHOD([], HRESULT, 'Expand'),
+        COMMETHOD([], HRESULT, 'Collapse'),
+        COMMETHOD(
+            ['propget'],
+            HRESULT,
+            'CurrentExpandCollapseState',
+            (['out', 'retval'], POINTER(ExpandCollapseState), 'retVal')
+        ),
+        COMMETHOD(
+            ['propget'],
+            HRESULT,
+            'CachedExpandCollapseState',
+            (['out', 'retval'], POINTER(ExpandCollapseState), 'retVal')
+        ),
+    ]
+
+    IUIAutomationScrollItemPattern._methods_ = [
+        COMMETHOD([], HRESULT, 'ScrollIntoView'),
+    ]
+
+    IUIAutomationValuePattern._methods_ = [
+        COMMETHOD(
+            [],
+            HRESULT,
+            'SetValue',
+            (['in'], BSTR, 'val')
+        ),
+        COMMETHOD(
+            ['propget'],
+            HRESULT,
+            'CurrentValue',
+            (['out', 'retval'], POINTER(BSTR), 'retVal')
+        ),
+        COMMETHOD(
+            ['propget'],
+            HRESULT,
+            'CurrentIsReadOnly',
+            (['out', 'retval'], POINTER(c_int), 'retVal')
+        ),
+        COMMETHOD(
+            ['propget'],
+            HRESULT,
+            'CachedValue',
+            (['out', 'retval'], POINTER(BSTR), 'retVal')
+        ),
+        COMMETHOD(
+            ['propget'],
+            HRESULT,
+            'CachedIsReadOnly',
+            (['out', 'retval'], POINTER(c_int), 'retVal')
+        ),
+    ]
+
 # =========================================================================
 # Errors
 # =========================================================================
@@ -1366,6 +1537,19 @@ class UiaRefNotFound(LookupError):
 
 class UiaElementNotFound(RuntimeError):
     """`root_ref` was known but its element is gone (window rebuilt / tree changed)."""
+
+
+class UiaActionRefused(RuntimeError):
+    """A formal refusal code from an element action (§3.4)."""
+
+    def __init__(self, code: str, detail: str | None = None):
+        super().__init__(detail or code)
+        self.code = str(code)
+        self.detail = detail
+
+
+class UiaActionError(RuntimeError):
+    """A static ToolFailure reason for an element action (reported as isError)."""
 
 
 # =========================================================================
@@ -1449,6 +1633,96 @@ def tree_sha1(nodes) -> str:
 
 
 EMPTY_TREE_SHA1 = tree_sha1([])
+
+
+def tree_sha1_from_raw(raw_nodes, *, root_hwnd: int = 0, max_nodes: int | None = None) -> str:
+    """Same projection as `inspect_from_raw`'s tree hash, from raw `_walk_com` nodes.
+
+    Used by the P1-C `expect_tree_sha1` check: recompute the *current* structure
+    hash without touching the session RefMap or reading names/values.
+    """
+    sha_input = []
+    for index, raw in enumerate(raw_nodes or ()):
+        raw = dict(raw or {})
+        if max_nodes is not None and len(sha_input) >= int(max_nodes):
+            break
+        role = raw.get("role") or control_type_name(raw.get("control_type"))
+        rid = raw.get("runtime_id")
+        if not rid:
+            rid = ("rid-missing", int(root_hwnd), index, str(role))
+        sha_input.append(
+            {
+                "runtime_id": runtime_id_digest(rid),
+                "role": str(role),
+                "automation_id": truncate_text(raw.get("automation_id", ""), NAME_MAX_CHARS),
+                "class": truncate_text(raw.get("class", ""), NAME_MAX_CHARS),
+                "sibling_index": raw.get("sibling_index", index),
+            }
+        )
+    return tree_sha1(sha_input)
+
+
+def choose_click_pattern(role: str, available: dict, expand_state=None) -> dict | None:
+    """Deterministic UIA Pattern mapping for `click_element` (§5 P1-C).
+
+    - CheckBox prefers TogglePattern.Toggle();
+    - otherwise InvokePattern.Invoke() has priority;
+    - ListItem / TabItem with SelectionItemPattern -> Select();
+    - ComboBox / TreeItem with ExpandCollapsePattern -> Expand or Collapse by
+      its current state (LeafNode/unknown -> not applicable).
+    Returns `{"pattern_used", "delivery_method", "action"}` or None.
+    """
+    role = str(role or "")
+    if role == "CheckBox" and available.get("toggle") is not None:
+        return {"pattern_used": "toggle", "delivery_method": "uia-toggle", "action": "toggle"}
+    if available.get("invoke") is not None:
+        return {"pattern_used": "invoke", "delivery_method": "uia-invoke", "action": "invoke"}
+    if role in ("ListItem", "TabItem") and available.get("selection-item") is not None:
+        return {"pattern_used": "selection-item", "delivery_method": "uia-select", "action": "select"}
+    if role in ("ComboBox", "TreeItem") and available.get("expand-collapse") is not None:
+        try:
+            state = int(expand_state) if expand_state is not None else None
+        except Exception:
+            state = None
+        if state in (EXPAND_COLLAPSE_COLLAPSED, EXPAND_COLLAPSE_PARTIALLY_EXPANDED):
+            return {
+                "pattern_used": "expand-collapse",
+                "delivery_method": "uia-expand",
+                "action": "expand",
+            }
+        if state == EXPAND_COLLAPSE_EXPANDED:
+            return {
+                "pattern_used": "expand-collapse",
+                "delivery_method": "uia-expand",
+                "action": "collapse",
+            }
+    return None
+
+
+def rect_center(rect) -> list[int] | None:
+    """Integer centre of `[l, t, r, b]`, or None for an unusable rect."""
+    try:
+        left, top, right, bottom = (int(v) for v in rect)
+    except Exception:
+        return None
+    if right <= left or bottom <= top:
+        return None
+    return [(left + right) // 2, (top + bottom) // 2]
+
+
+def identity_preserved(entry: dict, state: dict) -> bool:
+    """ControlType + AutomationId unchanged vs the RefMap entry (unknown entry fields skipped)."""
+    entry_ct = entry.get("control_type")
+    if entry_ct is not None:
+        try:
+            if int(entry_ct) != int(state.get("control_type") or 0):
+                return False
+        except Exception:
+            return False
+    entry_aid = str(entry.get("automation_id") or "")
+    if entry_aid and str(state.get("automation_id") or "") != entry_aid:
+        return False
+    return True
 
 
 class RefMap:
@@ -1966,7 +2240,7 @@ def _element_runtime_id(element) -> tuple:
         return tuple(str(v) for v in rid)
 
 
-def _element_to_raw(element, *, password_process: bool = False) -> dict:
+def _element_to_raw(element, *, password_process: bool = False, read_values: bool = True) -> dict:
     control_type = int(_safe_attr(element, "CachedControlType", 0) or 0)
     # Fail closed: if IsPassword cannot be read, assume it IS a password field.
     is_password = bool(_safe_attr(element, "CachedIsPassword", 1))
@@ -1977,7 +2251,7 @@ def _element_to_raw(element, *, password_process: bool = False) -> dict:
     value = None
     # Password iron law: never read ValuePattern.Value for a password field or
     # for a password-manager process, not even from the current (non-cached) value.
-    if not is_password and not password_process and "value" in patterns:
+    if read_values and not is_password and not password_process and "value" in patterns:
         try:
             raw_value = element.GetCurrentPropertyValue(UIA_ValueValuePropertyId)
         except Exception:
@@ -2039,11 +2313,8 @@ def _find_runtime_id(uia, root, target_runtime: tuple, cache, condition, deadlin
     return None
 
 
-def _walk_com(uia, hwnd: int, *, max_depth: int, max_nodes: int, control_types=None,
-              include_offscreen: bool = False, root_entry: dict | None = None,
-              deadline: float, cancel_event=None, abandon_event=None,
-              password_process: bool = False) -> dict:
-    """Traverse the window's UIA tree on the STA thread, cached properties only."""
+def _walk_cache(uia):
+    """The shared `IUIAutomationCacheRequest` + true condition for tree walks."""
     cache = uia.CreateCacheRequest()
     try:
         cache.TreeScope = TREE_SCOPE_ELEMENT
@@ -2054,7 +2325,15 @@ def _walk_com(uia, hwnd: int, *, max_depth: int, max_nodes: int, control_types=N
             cache.AddProperty(pid)
         except Exception:
             pass
-    condition = uia.CreateTrueCondition()
+    return cache, uia.CreateTrueCondition()
+
+
+def _walk_com(uia, hwnd: int, *, max_depth: int, max_nodes: int, control_types=None,
+              include_offscreen: bool = False, root_entry: dict | None = None,
+              deadline: float, cancel_event=None, abandon_event=None,
+              password_process: bool = False, read_values: bool = True) -> dict:
+    """Traverse the window's UIA tree on the STA thread, cached properties only."""
+    cache, condition = _walk_cache(uia)
     try:
         root = uia.ElementFromHandleBuildCache(int(hwnd), cache)
     except Exception as exc:
@@ -2088,7 +2367,7 @@ def _walk_com(uia, hwnd: int, *, max_depth: int, max_nodes: int, control_types=N
                 truncated_runtime_ids.append(parent_rid)
             break
         try:
-            raw = _element_to_raw(element, password_process=password_process)
+            raw = _element_to_raw(element, password_process=password_process, read_values=read_values)
         except Exception:
             continue
         if not include_offscreen and raw.get("offscreen"):
@@ -2249,4 +2528,647 @@ def inspect_window(
         max_nodes=max_nodes,
         ref_map=ref_map,
         uia_available=bool(raw.get("uia_available", True)),
+    )
+
+
+# =========================================================================
+# Element actions (P1-C): resolve, pattern planning, pattern/value execution
+# =========================================================================
+
+
+_DEFAULT_WORKER_FACTORY = default_worker
+
+
+def _run_action_on_worker(run, *, timeout_ms=None, cancel_event=None, worker=None,
+                          budget_ms: int = DEFAULT_SCAN_BUDGET_MS):
+    """One bounded STA request; `run(uia, deadline, abandon)` runs on the worker."""
+    budget = max(100, int(budget_ms))
+    if timeout_ms is None:
+        request_timeout_ms = max(DEFAULT_REQUEST_TIMEOUT_MS, budget)
+    else:
+        request_timeout_ms = max(int(timeout_ms), budget)
+    deadline = time.monotonic() + budget / 1000.0
+    abandon = threading.Event()
+    if worker is not None:
+        w = worker
+    else:
+        # A fake worker (tests) needs no COM at all; only the REAL factory is
+        # refused when the platform cannot provide UIA.
+        if default_worker is _DEFAULT_WORKER_FACTORY and (not IS_WINDOWS or not COMTYPES_AVAILABLE):
+            raise UiaUnavailable("not-windows" if not IS_WINDOWS else "comtypes-unavailable")
+        w = default_worker()
+    return w.submit(
+        lambda uia: run(uia, deadline, abandon),
+        timeout=max(0.05, request_timeout_ms / 1000.0),
+        cancel_event=cancel_event,
+        abandon_event=abandon,
+    )
+
+
+def _get_pattern(element, pattern_id: int, interface):
+    """Fetch one pattern object from an element; None when unsupported/unreadable."""
+    getter = getattr(element, "GetCurrentPattern", None)
+    if not callable(getter):
+        return None
+    try:
+        raw = getter(int(pattern_id))
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    if interface is None:
+        return raw
+    query = getattr(raw, "QueryInterface", None)
+    if callable(query):
+        try:
+            return query(interface)
+        except Exception:
+            return None
+    return raw
+
+
+def _fetch_patterns(element, names) -> dict:
+    out = {}
+    for name in names or ():
+        spec = PATTERN_IDS.get(str(name))
+        if not spec:
+            continue
+        pid, iface_name = spec
+        iface = globals().get(iface_name) if COMTYPES_AVAILABLE else None
+        obj = _get_pattern(element, pid, iface)
+        if obj is not None:
+            out[str(name)] = obj
+    return out
+
+
+def _live_state(element) -> dict:
+    """Current (non-cached) state of an element right before an action."""
+    return {
+        "runtime_id": _element_runtime_id(element),
+        "control_type": int(_safe_attr(element, "CurrentControlType", 0) or 0),
+        "automation_id": str(_safe_attr(element, "CurrentAutomationId", "") or ""),
+        "class": str(_safe_attr(element, "CurrentClassName", "") or ""),
+        "rect": _rect_of(_safe_attr(element, "CurrentBoundingRectangle", None)),
+        "enabled": bool(_safe_attr(element, "CurrentIsEnabled", 1)),
+        "offscreen": bool(_safe_attr(element, "CurrentIsOffscreen", 0)),
+        "focused": bool(_safe_attr(element, "CurrentHasKeyboardFocus", 0)),
+        # Fail closed: an unreadable IsPassword is treated as a password field.
+        "is_password": bool(_safe_attr(element, "CurrentIsPassword", 1)),
+    }
+
+
+def _element_after(element, *, password_process: bool = False) -> dict:
+    """Non-sensitive element state after an action (decoded, never a value)."""
+    state = _live_state(element)
+    after = {"enabled": bool(state["enabled"]), "focused": bool(state["focused"])}
+    names = ["toggle", "expand-collapse"]
+    if not state["is_password"] and not password_process:
+        names.append("value")
+    patterns = _fetch_patterns(element, names)
+    toggle = patterns.get("toggle")
+    if toggle is not None:
+        raw = _safe_attr(toggle, "CurrentToggleState", None)
+        if raw is not None:
+            try:
+                after["checked_state"] = TOGGLE_STATE_NAMES.get(int(raw), str(int(raw)))
+            except Exception:
+                pass
+    expand = patterns.get("expand-collapse")
+    if expand is not None:
+        raw = _safe_attr(expand, "CurrentExpandCollapseState", None)
+        if raw is not None:
+            try:
+                value = int(raw)
+                if value in (EXPAND_COLLAPSE_COLLAPSED, EXPAND_COLLAPSE_EXPANDED,
+                             EXPAND_COLLAPSE_PARTIALLY_EXPANDED):
+                    after["expanded"] = value != EXPAND_COLLAPSE_COLLAPSED
+            except Exception:
+                pass
+    value_pattern = patterns.get("value")
+    if value_pattern is not None and not state["is_password"] and not password_process:
+        raw = _safe_attr(value_pattern, "CurrentValue", None)
+        if isinstance(raw, str):
+            after["value_len"] = len(raw)
+    return after
+
+
+def _invoke_pattern_action(pattern_obj, action: str) -> None:
+    action = str(action)
+    if action == "invoke":
+        pattern_obj.Invoke()
+    elif action == "toggle":
+        pattern_obj.Toggle()
+    elif action == "select":
+        pattern_obj.Select()
+    elif action == "expand":
+        pattern_obj.Expand()
+    elif action == "collapse":
+        pattern_obj.Collapse()
+    else:
+        raise ValueError(f"unsupported pattern action: {action}")
+
+
+def _locate_live_element(uia, hwnd: int, runtime_id: tuple, deadline: float,
+                         cancel_event=None, abandon_event=None):
+    if not hwnd or not runtime_id:
+        return None
+    cache, condition = _walk_cache(uia)
+    try:
+        root = uia.ElementFromHandle(int(hwnd))
+    except Exception:
+        return None
+    if root is None:
+        return None
+    return _find_runtime_id(
+        uia, root, tuple(runtime_id), cache, condition, deadline, cancel_event, abandon_event
+    )
+
+
+def _cached_or_current(element, cached_name: str, current_name: str, default=None):
+    value = _safe_attr(element, cached_name, None)
+    if value is None:
+        value = _safe_attr(element, current_name, default)
+    return default if value is None else value
+
+
+def _find_candidate(uia, root, control_type, automation_id, cache, condition,
+                    deadline, cancel_event, abandon_event=None):
+    """Relocation candidate: first element with the same ControlType + AutomationId."""
+    aid = str(automation_id or "")
+    if not aid:
+        return None
+    try:
+        target_ct = int(control_type if control_type is not None else 0)
+    except Exception:
+        target_ct = 0
+    stack = [root]
+    visited = 0
+    while stack:
+        _check_deadline(deadline, cancel_event, abandon_event, "uia-scan-budget")
+        element = stack.pop()
+        visited += 1
+        if visited > 4000:
+            return None
+        try:
+            ct = int(_cached_or_current(element, "CachedControlType", "CurrentControlType", 0) or 0)
+        except Exception:
+            ct = 0
+        aid_now = str(_cached_or_current(element, "CachedAutomationId", "CurrentAutomationId", "") or "")
+        if ct == target_ct and aid_now == aid:
+            return element
+        try:
+            children = element.FindAllBuildCache(TREE_SCOPE_CHILDREN, condition, cache)
+            count = int(children.Length) if children is not None else 0
+        except Exception:
+            count = 0
+        for i in reversed(range(count)):
+            try:
+                child = children.GetElement(i)
+            except Exception:
+                child = None
+            if child is not None:
+                stack.append(child)
+    return None
+
+
+def _action_tree_sha1(uia, hwnd: int, deadline: float, cancel_event=None,
+                      abandon_event=None) -> str:
+    """Current structure hash using inspect's default projection (depth 6, 80 nodes)."""
+    raw = _walk_com(
+        uia,
+        int(hwnd),
+        max_depth=DEFAULT_MAX_DEPTH,
+        max_nodes=DEFAULT_MAX_NODES,
+        include_offscreen=False,
+        deadline=deadline,
+        cancel_event=cancel_event,
+        abandon_event=abandon_event,
+        read_values=False,
+    )
+    return tree_sha1_from_raw(raw.get("nodes", []), root_hwnd=int(hwnd))
+
+
+def _resolve_action_target(uia, hwnd: int, ref_entry: dict, *, expect_tree_sha1=None,
+                           deadline: float, cancel_event=None, abandon_event=None) -> dict:
+    """Resolve a RefMap entry to a live element, applying the expect_tree_sha1 rules.
+
+    Branch 1: RuntimeId alive + identity preserved -> allow (tree_changed flags
+              reported when expect_tree_sha1 was given);
+              RuntimeId alive but ControlType/AutomationId changed -> element-stale.
+    Branch 2: RuntimeId dead + tree differs + relocatable candidate -> element-stale.
+    Branch 3: RuntimeId dead + expect matches (or no candidate) -> element-not-found.
+    """
+    runtime_id = tuple(ref_entry.get("runtime_id") or ())
+    if not hwnd or not runtime_id:
+        raise UiaActionRefused("element-not-found", "ref has no runtime id/hwnd")
+    cache, condition = _walk_cache(uia)
+    try:
+        root = uia.ElementFromHandle(int(hwnd))
+    except Exception as exc:
+        raise UiaActionRefused(
+            "element-not-found", f"target window element unavailable: {type(exc).__name__}"
+        ) from exc
+    if root is None:
+        raise UiaActionRefused("element-not-found", "target window element unavailable")
+    live = _find_runtime_id(
+        uia, root, runtime_id, cache, condition, deadline, cancel_event, abandon_event
+    )
+    tree_sha = None
+    if expect_tree_sha1:
+        tree_sha = _action_tree_sha1(uia, hwnd, deadline, cancel_event, abandon_event)
+    if live is not None:
+        state = _live_state(live)
+        if not identity_preserved(ref_entry, state):
+            raise UiaActionRefused(
+                "element-stale",
+                "target RuntimeId is alive but ControlType/AutomationId changed — re-inspect",
+            )
+        changed = None
+        preserved = None
+        if expect_tree_sha1:
+            changed = bool(tree_sha != expect_tree_sha1)
+            preserved = True
+        return {
+            "element": live,
+            "state": state,
+            "tree_changed": changed,
+            "target_identity_preserved": preserved,
+        }
+    candidate = _find_candidate(
+        uia,
+        root,
+        ref_entry.get("control_type"),
+        str(ref_entry.get("automation_id") or ""),
+        cache,
+        condition,
+        deadline,
+        cancel_event,
+        abandon_event,
+    )
+    stale_detail = (
+        "target RuntimeId is gone; a same ControlType/AutomationId candidate exists — "
+        "call inspect again and use the fresh ref"
+    )
+    if expect_tree_sha1:
+        if tree_sha == expect_tree_sha1:
+            raise UiaActionRefused(
+                "element-not-found",
+                "target RuntimeId is gone although expect_tree_sha1 matches — re-inspect",
+            )
+        if candidate is not None:
+            raise UiaActionRefused("element-stale", stale_detail)
+        raise UiaActionRefused(
+            "element-not-found", "target RuntimeId is gone and no candidate was found"
+        )
+    if candidate is not None:
+        raise UiaActionRefused("element-stale", stale_detail)
+    raise UiaActionRefused(
+        "element-not-found", "target RuntimeId is gone and no candidate was found"
+    )
+
+
+def _prepare_click_com(uia, hwnd, ref_entry, *, expect_tree_sha1=None, method="auto",
+                       deadline: float, cancel_event=None,
+                       abandon_event=None) -> dict:
+    target = _resolve_action_target(
+        uia, hwnd, ref_entry,
+        expect_tree_sha1=expect_tree_sha1,
+        deadline=deadline, cancel_event=cancel_event, abandon_event=abandon_event,
+    )
+    element = target["element"]
+    state = target["state"]
+    role = control_type_name(state["control_type"])
+    available = _fetch_patterns(
+        element, ("invoke", "toggle", "selection-item", "expand-collapse", "scroll-item")
+    )
+    method = str(method or "auto")
+    pattern_plan = None
+    if method in ("auto", "pattern"):
+        expand_state = None
+        if role in ("ComboBox", "TreeItem") and available.get("expand-collapse") is not None:
+            raw = _safe_attr(available["expand-collapse"], "CurrentExpandCollapseState", None)
+            if raw is not None:
+                try:
+                    expand_state = int(raw)
+                except Exception:
+                    expand_state = None
+        pattern_plan = choose_click_pattern(role, available, expand_state)
+    if method == "pattern":
+        if pattern_plan is None:
+            raise UiaActionError("element has no invokable/toggle/select pattern")
+        mode = "pattern"
+    elif method == "auto" and pattern_plan is not None and not state.get("offscreen"):
+        mode = "pattern"
+    else:
+        mode = "point"
+    base = {
+        "state": state,
+        "role": role,
+        "tree_changed": target["tree_changed"],
+        "target_identity_preserved": target["target_identity_preserved"],
+        "mode": mode,
+        "pattern": pattern_plan if mode == "pattern" else None,
+        "center": None,
+        "rect": state.get("rect"),
+        "offscreen": bool(state.get("offscreen")),
+        "would_scroll": False,
+    }
+    if mode == "pattern":
+        return base
+    if state.get("offscreen"):
+        # Planning only: ScrollIntoView is a mutation and runs inside the
+        # inject closure AFTER gates and budget (see scroll_element_into_view).
+        base["would_scroll"] = available.get("scroll-item") is not None
+        base["center"] = rect_center(state.get("rect"))
+        return base
+    center = rect_center(state.get("rect"))
+    if center is None:
+        raise UiaActionRefused("element-offscreen", "element has no usable bounding rectangle")
+    base["center"] = center
+    base["rect"] = state.get("rect")
+    return base
+
+
+def prepare_click_element(
+    window_info: dict | None,
+    ref_entry: dict | None,
+    *,
+    expect_tree_sha1: str | None = None,
+    method: str = "auto",
+    password_process: bool = False,
+    timeout_ms: int | None = None,
+    cancel_event=None,
+    worker: UiaWorker | None = None,
+) -> dict:
+    """Resolve a click_element ref and plan the action without acting (no scroll/click)."""
+    hwnd = int((window_info or {}).get("hwnd") or 0)
+    if not hwnd:
+        raise UiaActionRefused("element-not-found", "ref has no target window hwnd")
+    entry = dict(ref_entry or {})
+    return _run_action_on_worker(
+        lambda uia, deadline, abandon: _prepare_click_com(
+            uia,
+            hwnd,
+            entry,
+            expect_tree_sha1=expect_tree_sha1,
+            method=method,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            abandon_event=abandon,
+        ),
+        timeout_ms=timeout_ms,
+        cancel_event=cancel_event,
+        worker=worker,
+    )
+
+
+def execute_pattern_click(
+    window_info: dict | None,
+    ref_entry: dict | None,
+    pattern_plan: dict,
+    *,
+    password_process: bool = False,
+    timeout_ms: int | None = None,
+    cancel_event=None,
+    worker: UiaWorker | None = None,
+) -> dict:
+    """Run the planned UIA Pattern on the STA thread (no mouse, no focus)."""
+    hwnd = int((window_info or {}).get("hwnd") or 0)
+    runtime_id = tuple((ref_entry or {}).get("runtime_id") or ())
+    plan = dict(pattern_plan or {})
+
+    def run(uia, deadline, abandon):
+        element = _locate_live_element(uia, hwnd, runtime_id, deadline, cancel_event, abandon)
+        if element is None:
+            raise UiaActionRefused(
+                "element-not-found", "target RuntimeId is gone before the pattern call"
+            )
+        name = str(plan.get("pattern_used") or "")
+        action = str(plan.get("action") or "")
+        spec = PATTERN_IDS.get(name)
+        if spec is None:
+            raise UiaActionError(f"unsupported pattern: {name}")
+        pid, iface_name = spec
+        iface = globals().get(iface_name) if COMTYPES_AVAILABLE else None
+        pattern_obj = _get_pattern(element, pid, iface)
+        if pattern_obj is None:
+            raise UiaActionError(f"element has no {name} pattern anymore")
+        _invoke_pattern_action(pattern_obj, action)
+        return {
+            "delivery": {
+                "method": str(plan.get("delivery_method") or ""),
+                "pattern_used": name,
+                "pattern_action": action,
+            },
+            "element_after": _element_after(element, password_process=password_process),
+        }
+
+    return _run_action_on_worker(
+        run, timeout_ms=timeout_ms, cancel_event=cancel_event, worker=worker
+    )
+
+
+def read_element_after(
+    window_info: dict | None,
+    ref_entry: dict | None,
+    *,
+    password_process: bool = False,
+    timeout_ms: int | None = None,
+    cancel_event=None,
+    worker: UiaWorker | None = None,
+) -> dict | None:
+    """Read non-sensitive element state after an action; None when unreadable."""
+    hwnd = int((window_info or {}).get("hwnd") or 0)
+    runtime_id = tuple((ref_entry or {}).get("runtime_id") or ())
+
+    def run(uia, deadline, abandon):
+        element = _locate_live_element(uia, hwnd, runtime_id, deadline, cancel_event, abandon)
+        if element is None:
+            return None
+        return _element_after(element, password_process=password_process)
+
+    return _run_action_on_worker(
+        run, timeout_ms=timeout_ms, cancel_event=cancel_event, worker=worker
+    )
+
+
+def scroll_element_into_view(
+    window_info: dict | None,
+    ref_entry: dict | None,
+    *,
+    timeout_ms: int | None = None,
+    cancel_event=None,
+    worker: UiaWorker | None = None,
+) -> dict:
+    """ScrollItemPattern.ScrollIntoView + re-read rect, on the STA thread.
+
+    Runs inside the inject closure (after gates/budget).  Returns
+    `{"state", "center", "rect"}`; refused `element-offscreen` when the element
+    has no ScrollItemPattern, ScrollIntoView fails, or it stays offscreen.
+    """
+    hwnd = int((window_info or {}).get("hwnd") or 0)
+    runtime_id = tuple((ref_entry or {}).get("runtime_id") or ())
+
+    def run(uia, deadline, abandon):
+        element = _locate_live_element(uia, hwnd, runtime_id, deadline, cancel_event, abandon)
+        if element is None:
+            raise UiaActionRefused(
+                "element-not-found", "target RuntimeId is gone before ScrollIntoView"
+            )
+        state = _live_state(element)
+        if state.get("offscreen"):
+            scroll = _fetch_patterns(element, ("scroll-item",)).get("scroll-item")
+            if scroll is None:
+                raise UiaActionRefused(
+                    "element-offscreen", "element is offscreen and has no ScrollItemPattern"
+                )
+            try:
+                scroll.ScrollIntoView()
+            except Exception as exc:
+                raise UiaActionRefused(
+                    "element-offscreen",
+                    f"ScrollIntoView failed: {type(exc).__name__}: {exc}",
+                ) from exc
+            state = _live_state(element)
+            if state.get("offscreen"):
+                raise UiaActionRefused(
+                    "element-offscreen", "element is still offscreen after ScrollIntoView"
+                )
+        center = rect_center(state.get("rect"))
+        if center is None:
+            raise UiaActionRefused("element-offscreen", "element has no usable bounding rectangle")
+        return {"state": state, "center": center, "rect": state.get("rect")}
+
+    return _run_action_on_worker(
+        run, timeout_ms=timeout_ms, cancel_event=cancel_event, worker=worker
+    )
+
+
+def _prepare_set_value_com(uia, hwnd, ref_entry, *, expect_tree_sha1=None,
+                           password_process=False, deadline: float, cancel_event=None,
+                           abandon_event=None) -> dict:
+    target = _resolve_action_target(
+        uia, hwnd, ref_entry,
+        expect_tree_sha1=expect_tree_sha1,
+        deadline=deadline, cancel_event=cancel_event, abandon_event=abandon_event,
+    )
+    element = target["element"]
+    state = target["state"]
+    has_value = False
+    readonly = None
+    # Password iron law: a password field / password-manager process never even
+    # fetches the ValuePattern here (server refuses sensitive-target first).
+    if not state.get("is_password", True) and not password_process:
+        value = _fetch_patterns(element, ("value",)).get("value")
+        if value is not None:
+            has_value = True
+            raw = _safe_attr(value, "CurrentIsReadOnly", None)
+            if raw is not None:
+                try:
+                    readonly = bool(raw)
+                except Exception:
+                    readonly = None
+    return {
+        "state": state,
+        "tree_changed": target["tree_changed"],
+        "target_identity_preserved": target["target_identity_preserved"],
+        "has_value_pattern": has_value,
+        "readonly": readonly,
+    }
+
+
+def prepare_set_value(
+    window_info: dict | None,
+    ref_entry: dict | None,
+    *,
+    expect_tree_sha1: str | None = None,
+    password_process: bool = False,
+    timeout_ms: int | None = None,
+    cancel_event=None,
+    worker: UiaWorker | None = None,
+) -> dict:
+    """Resolve a set_value ref and check ValuePattern/IsReadOnly without writing."""
+    hwnd = int((window_info or {}).get("hwnd") or 0)
+    if not hwnd:
+        raise UiaActionRefused("element-not-found", "ref has no target window hwnd")
+    entry = dict(ref_entry or {})
+    return _run_action_on_worker(
+        lambda uia, deadline, abandon: _prepare_set_value_com(
+            uia,
+            hwnd,
+            entry,
+            expect_tree_sha1=expect_tree_sha1,
+            password_process=password_process,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            abandon_event=abandon,
+        ),
+        timeout_ms=timeout_ms,
+        cancel_event=cancel_event,
+        worker=worker,
+    )
+
+
+def _execute_set_value_com(uia, hwnd, runtime_id, text, *, password_process=False,
+                           deadline: float, cancel_event=None, abandon_event=None) -> dict:
+    element = _locate_live_element(uia, hwnd, runtime_id, deadline, cancel_event, abandon_event)
+    if element is None:
+        raise UiaActionRefused("element-not-found", "target RuntimeId is gone before SetValue")
+    state = _live_state(element)
+    if state.get("is_password", True) or password_process:
+        raise UiaActionRefused("sensitive-target", "password field or password-manager process")
+    value = _fetch_patterns(element, ("value",)).get("value")
+    if value is None:
+        raise UiaActionError("element has no ValuePattern for set_value")
+    if bool(_safe_attr(value, "CurrentIsReadOnly", 1)):
+        raise UiaActionError(
+            "element-readonly: ValuePattern.CurrentIsReadOnly is true — set_value refused, no input was injected"
+        )
+    value.SetValue(str(text))
+    raw = _safe_attr(value, "CurrentValue", None)
+    readback = raw if isinstance(raw, str) else None
+    matches = bool(readback is not None and readback == str(text))
+    out = {
+        "value_matches": matches,
+        "value_len": len(readback) if readback is not None else 0,
+        "readback_available": readback is not None,
+    }
+    if not matches:
+        out["value_normalized_hint"] = (
+            f"write-back read differs from the requested text (readback length {out['value_len']}); "
+            "the control may mask or reformat the value — verify with the UI or inspect, do not "
+            "assume the exact text landed"
+        )
+    return out
+
+
+def execute_set_value(
+    window_info: dict | None,
+    ref_entry: dict | None,
+    text: str,
+    *,
+    password_process: bool = False,
+    timeout_ms: int | None = None,
+    cancel_event=None,
+    worker: UiaWorker | None = None,
+) -> dict:
+    """ValuePattern.SetValue(text) + in-memory readback compare on the STA thread."""
+    hwnd = int((window_info or {}).get("hwnd") or 0)
+    runtime_id = tuple((ref_entry or {}).get("runtime_id") or ())
+    text = str(text)
+
+    return _run_action_on_worker(
+        lambda uia, deadline, abandon: _execute_set_value_com(
+            uia,
+            hwnd,
+            runtime_id,
+            text,
+            password_process=password_process,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            abandon_event=abandon,
+        ),
+        timeout_ms=timeout_ms,
+        cancel_event=cancel_event,
+        worker=worker,
     )

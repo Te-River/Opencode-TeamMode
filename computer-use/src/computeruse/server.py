@@ -92,6 +92,28 @@ HINT_FOCUS = (
     "再把它的子串作为 expect_title 重试。"
 )
 HINT_ELEVATION = "目标窗口的完整性级别高于本进程，注入不会落地。请人类接管，或换一个非提权目标。"
+HINT_PASSWORD_TARGET = (
+    "Password fields are never scripted through set_value: ask the human to type it and hand over "
+    "with stop(reason=\"need_human\")."
+)
+HINT_ELEMENT_STALE = (
+    "The tree changed and the ref's RuntimeId is gone (a same ControlType/AutomationId candidate would "
+    "have to be relocated): call inspect again and use the fresh ref — do not act on a look-alike."
+)
+HINT_ELEMENT_NOT_FOUND = "The ref no longer resolves to a live element: call inspect again to refresh refs."
+HINT_ELEMENT_DISABLED = "The target element is disabled right now (IsEnabled=false); nothing was done."
+HINT_ELEMENT_OCCLUDED = (
+    "The element's centre point is covered by another window (WindowFromPoint is not the target window); "
+    "nothing was clicked. Restore/focus the target window or use method='pattern'."
+)
+HINT_ELEMENT_OFFSCREEN = (
+    "The target element is offscreen and could not be scrolled into view; nothing was clicked. "
+    "Scroll/expand its container and inspect again."
+)
+HINT_UIA_WINDOW_MISMATCH = (
+    "The ref belongs to a different window than the window: argument named. Call inspect for that window "
+    "or drop window:."
+)
 HINT_SECURE = "UAC/锁屏安全桌面正开着：只有 Windows 进程能访问它，抓屏与注入都到不了。只能由人类回答。"
 
 # An attachment was withheld: what the reply says, and what it must never be read
@@ -436,7 +458,10 @@ TOOL_SPECS: list[dict] = [
             "Read-only UIA accessibility tree of a window (or a root_ref subtree): short refs (e1..), "
             "roles, names, automation ids, capture-pixel rects, patterns and tree_sha1 for change "
             "tracking. Password fields never return their value. Chromium/Electron may expose few "
-            "nodes (hint names the coordinate path). Never takes focus; no action budget."
+            "nodes (hint names the coordinate path). Never takes focus; no action budget. tree_sha1 is "
+            "the structure hash of the DEFAULT projection (max_depth 6, max_nodes 80, offscreen "
+            "filtered, no control_types/root_ref); pass that value as expect_tree_sha1 to "
+            "click_element/set_value — a sha from a filtered or root_ref snapshot will not match."
         ),
         "inputSchema": {
             "type": _OBJECT,
@@ -464,6 +489,59 @@ TOOL_SPECS: list[dict] = [
                 },
                 "include_image": {"type": "boolean", "default": False},
                 "max_width": {"type": "integer", "minimum": 320, "maximum": 3840, "default": 1280},
+            },
+        },
+    },
+    {
+        "name": "click_element",
+        "description": (
+            "Click a UIA element by ref (from inspect). method='auto' prefers a native UIA Pattern "
+            "(Invoke/Toggle/Select/ExpandCollapse — no mouse, no focus, no cursor move) and falls back to "
+            "a coordinate point click only when needed; method='pattern' never touches the mouse and "
+            "refuses when no pattern applies; method='point' scrolls an offscreen element into view and "
+            "refuses when it is still offscreen or covered by another window. Elevated targets, disabled "
+            "elements and stale refs are refused. Pass expect_tree_sha1 to detect a rebuilt element "
+            "(element-stale) instead of clicking a look-alike."
+        ),
+        "inputSchema": {
+            "type": _OBJECT,
+            "additionalProperties": False,
+            "required": ["ref"],
+            "properties": {
+                "ref": {"type": "string", "minLength": 1, "maxLength": 32},
+                "expect_tree_sha1": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "tree_sha1 from a DEFAULT-argument inspect of the same window (non-default control_types/max_nodes/root_ref/include_offscreen shas do not match and report tree_changed:true)",
+                },
+                "method": {"type": "string", "enum": ["auto", "pattern", "point"], "default": "auto"},
+                "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
+                "clicks": {"type": "integer", "minimum": 1, "maximum": 2, "default": 1},
+                "settle_ms": {"type": "integer", "minimum": 0, "maximum": 2000, "default": 250},
+            },
+        },
+    },
+    {
+        "name": "set_value",
+        "description": (
+            "Set a UIA edit/combo value via ValuePattern.SetValue(text) — no keystrokes, so it bypasses "
+            "TSF/IME. Refuses disabled, read-only, password fields and elevated targets. The value is read "
+            "back in memory and reported as value_matches/value_len; the text is never echoed or audited."
+        ),
+        "inputSchema": {
+            "type": _OBJECT,
+            "additionalProperties": False,
+            "required": ["ref", "text"],
+            "properties": {
+                "ref": {"type": "string", "minLength": 1, "maxLength": 32},
+                "text": {"type": "string", "maxLength": 4000},
+                "expect_tree_sha1": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "tree_sha1 from a DEFAULT-argument inspect of the same window (non-default control_types/max_nodes/root_ref/include_offscreen shas do not match and report tree_changed:true)",
+                },
             },
         },
     },
@@ -553,6 +631,8 @@ _WINDOW_DESCRIPTION_OVERRIDES = {
     "move": "accepted and IGNORED — move targets x/y and never focuses",
     "focus_window": "used as the target title when title is omitted; this tool focuses that window itself",
     "inspect": "locate the top-level window whose title contains this substring for the UIA root; reading never takes focus",
+    "click_element": "assert the ref belongs to this window (target-mismatch otherwise); never takes focus itself",
+    "set_value": "assert the ref belongs to this window (target-mismatch otherwise); never takes focus",
 }
 for _name, _description in _WINDOW_DESCRIPTION_OVERRIDES.items():
     next(_t for _t in TOOL_SPECS if _t["name"] == _name)["inputSchema"]["properties"]["window"]["description"] = _description
@@ -564,6 +644,12 @@ NO_FOCUS = LIFECYCLE | READ_ONLY | WORKSPACE_SET | COMPOSITE | {"move"}
 
 # Tools whose coordinates `coord_space` can reinterpret ('capture' | 'image').
 COORD_TOOLS = frozenset({"click", "scroll", "drag", "move"})
+
+# UIA element actions (P1-C): MUTATING, but they never take focus themselves.
+UIA_ACTION_TOOLS = frozenset({"click_element", "set_value"})
+
+# Fixed settle after ValuePattern.SetValue before the after-frame (no schema arg).
+DEFAULT_SET_VALUE_SETTLE_MS = 100
 
 
 # =========================================================================
@@ -1274,8 +1360,23 @@ class ComputerUseServer:
             action_id = self.audit.next_action_id()
             self._indicate(pulse_xy if pulse_xy is not None else elevation_xy)
             injection_error = None
+            injection_timeout = False
             try:
                 inject()
+            except uia_mod.UiaActionRefused as exc:
+                # The UIA action refused itself before any effect landed (element
+                # vanished / became a password field / pattern gone): refund the
+                # budget charge and answer with the formal refusal envelope.
+                self.budget.refund()
+                return self._uia_refusal_envelope(
+                    action,
+                    exc.code,
+                    redact_from if redact_from is not None else args_echo,
+                    detail=exc.detail,
+                )
+            except uia_mod.UiaTimeout as exc:
+                injection_error = f"{type(exc).__name__}: {exc}"
+                injection_timeout = True
             except Exception as exc:
                 injection_error = f"{type(exc).__name__}: {exc}"
 
@@ -1402,7 +1503,13 @@ class ComputerUseServer:
         if injection_error:
             envelope["ok"] = False
             envelope["injection_error"] = injection_error
-            envelope["hint"] = "注入失败，什么都没有发生：" + injection_error
+            if injection_timeout:
+                envelope["hint"] = (
+                    "UIA 动作超时，结果未知：先 inspect / screenshot 复核目标状态，"
+                    "不要假定动作没有发生或已经生效。"
+                )
+            else:
+                envelope["hint"] = "注入失败，什么都没有发生：" + injection_error
         elif occluded:
             envelope["hint"] = HINT_OCCLUDED_TARGET
         elif target_not_visible:
@@ -1967,24 +2074,27 @@ class ComputerUseServer:
         payload["coord_map"] = coord_map
         duration_ms = int(round((time.perf_counter() - started) * 1000))
         title_fp = audit_mod.fingerprint(title)
-        audit_info = self.audit.append(
-            {
-                "ts": datetime.now().isoformat(timespec="milliseconds"),
-                "action_id": action_id,
-                "action": "inspect",
-                "args_echo": audit_mod.redact_args("inspect", args),
-                "hwnd": hwnd,
-                "window_title_len": title_fp["len"],
-                "window_title_sha1_8": title_fp["sha1_8"],
-                "node_count": int(payload.get("nodes_returned") or len(nodes)),
-                "ref_count": int(payload.get("ref_count") or 0),
-                "truncated": bool(payload.get("truncated")),
-                "tree_sha1": payload.get("tree_sha1"),
-                "uia_available": bool(payload.get("uia_available")),
-                "duration_ms": duration_ms,
-                "budget_used": self.budget.snapshot()["used"],
-            }
-        )
+        audit_row = {
+            "ts": datetime.now().isoformat(timespec="milliseconds"),
+            "action_id": action_id,
+            "action": "inspect",
+            "args_echo": audit_mod.redact_args("inspect", args),
+            "hwnd": hwnd,
+            "window_title_len": title_fp["len"],
+            "window_title_sha1_8": title_fp["sha1_8"],
+            "node_count": int(payload.get("nodes_returned") or len(nodes)),
+            "ref_count": int(payload.get("ref_count") or 0),
+            "truncated": bool(payload.get("truncated")),
+            "tree_sha1": payload.get("tree_sha1"),
+            "uia_available": bool(payload.get("uia_available")),
+            "duration_ms": duration_ms,
+            "budget_used": self.budget.snapshot()["used"],
+        }
+        if occ_fields:
+            for key in ("capture_backend", "occlusion_free", "target_visible"):
+                if key in occ_fields:
+                    audit_row[key] = occ_fields[key]
+        audit_info = self.audit.append(audit_row)
         text = {
             "ok": True,
             "action_id": action_id,
@@ -2029,6 +2139,527 @@ class ComputerUseServer:
         if image_part is not None:
             content.append(image_part)
         return {"content": content, "isError": False}
+
+    # -- UIA element actions (P1-C) ----------------------------------------
+    def _uia_refusal_envelope(self, action: str, code: str, args, *, detail: str | None = None,
+                              hint: str | None = None, extra: dict | None = None,
+                              redact_from: dict | None = None) -> dict:
+        hints = {
+            "element-stale": HINT_ELEMENT_STALE,
+            "element-not-found": HINT_ELEMENT_NOT_FOUND,
+            "element-disabled": HINT_ELEMENT_DISABLED,
+            "element-occluded": HINT_ELEMENT_OCCLUDED,
+            "element-offscreen": HINT_ELEMENT_OFFSCREEN,
+            "sensitive-target": HINT_PASSWORD_TARGET,
+            "needs-elevation": HINT_ELEVATION,
+            "target-mismatch": HINT_UIA_WINDOW_MISMATCH,
+        }
+        payload_extra = dict(extra or {})
+        if detail and "detail" not in payload_extra:
+            payload_extra["detail"] = detail
+        return self._refuse(
+            action, code, args, hint or hints.get(code, HINT_ELEMENT_NOT_FOUND),
+            payload_extra or None,
+            redact_from=redact_from if redact_from is not None else args,
+        )
+
+    def _uia_refuse(self, action: str, code: str, args: dict, *, detail: str | None = None,
+                    hint: str | None = None, extra: dict | None = None) -> dict:
+        return _content(self._uia_refusal_envelope(
+            action, code, args, detail=detail, hint=hint, extra=extra
+        ))
+
+    @staticmethod
+    def _process_of_hwnd(hwnd: int) -> str:
+        try:
+            info = input_mod.describe_window(int(hwnd)) or {}
+        except Exception:
+            info = {}
+        return str(info.get("process") or "")
+
+    def _uia_password_process(self, hwnd: int) -> bool:
+        return uia_mod.is_password_process(self._process_of_hwnd(hwnd))
+
+    def _window_target_for_hwnd(self, hwnd: int) -> dict:
+        hwnd = int(hwnd or 0)
+        rect = None
+        if hwnd:
+            try:
+                rect = capture_backend_mod.visible_window_rect(hwnd)
+            except Exception:
+                rect = None
+        if not rect and hwnd:
+            try:
+                rect = input_mod.window_rect(hwnd)
+            except Exception:
+                rect = None
+        return {"hwnd": hwnd, "rect": rect}
+
+    def _uia_elevation(self, hwnd: int) -> dict:
+        """Integrity check on the UIA target window (needs-elevation gate)."""
+        try:
+            info = input_mod.describe_window(int(hwnd)) or {}
+        except Exception:
+            info = {}
+        pid = int(info.get("pid") or 0)
+        own = safety.own_integrity_rid()
+        target_rid = safety.integrity_rid_of_pid(pid) if pid else None
+        verdict = "unknown"
+        detail = None
+        if own is not None and target_rid is not None:
+            verdict = "elevated" if target_rid > own else "ok"
+            if verdict == "elevated":
+                detail = "target process runs at a higher integrity level than this server"
+        return {
+            "verdict": verdict,
+            "detail": detail,
+            "target": info or None,
+            "own": own,
+            "target_il": target_rid,
+        }
+
+    def _uia_ref_lookup(self, name: str, args: dict) -> tuple[dict | None, dict | None]:
+        ref = str(args.get("ref") or "")
+        entry = self._uia_refs.get(ref)
+        if entry is None:
+            return None, self._uia_refuse(
+                name, "element-not-found", args, detail=f"unknown ref: {ref}"
+            )
+        return entry, None
+
+    def _uia_window_mismatch(self, name: str, args: dict, entry: dict) -> dict | None:
+        target = self._dispatch_target
+        if not target or not target.get("hwnd"):
+            return None
+        ref_hwnd = int(entry.get("hwnd") or 0)
+        window_hwnd = int(target.get("hwnd") or 0)
+        if ref_hwnd and window_hwnd and ref_hwnd != window_hwnd:
+            return self._uia_refuse(
+                name, "target-mismatch", args,
+                detail=f"ref hwnd {ref_hwnd} != window hwnd {window_hwnd}",
+                extra={"target": {"ref_hwnd": ref_hwnd, "window_hwnd": window_hwnd}},
+            )
+        return None
+
+    def _point_target_matches(self, hwnd: int, x: int, y: int) -> dict:
+        """WindowFromPoint check for a `point` click_element (refuses element-occluded)."""
+        own = self._own_overlay_hwnds()
+        try:
+            under = input_mod.window_at_skip_own(int(x), int(y), own)
+        except Exception:
+            under = None
+        target_root = input_mod.root_window(int(hwnd)) if hwnd else 0
+        if not under or not int(under.get("hwnd") or 0):
+            return {"ok": False, "under": None, "target_root": target_root}
+        under_hwnd = int(under.get("hwnd") or 0)
+        under_root = input_mod.root_window(under_hwnd)
+        return {
+            "ok": bool(under_root and target_root and under_root == target_root),
+            "under": {"hwnd": under_hwnd, "process": under.get("process")},
+            "under_root": under_root,
+            "target_root": target_root,
+        }
+
+    @staticmethod
+    def _element_summary(state: dict) -> dict:
+        return {
+            "role": uia_mod.control_type_name(state.get("control_type")),
+            "automation_id": state.get("automation_id", ""),
+            "enabled": bool(state.get("enabled", True)),
+            "focused": bool(state.get("focused", False)),
+            "offscreen": bool(state.get("offscreen", False)),
+            "rect": state.get("rect"),
+        }
+
+    def _click_element(self, args: dict) -> dict:
+        name = "click_element"
+        ref = str(args.get("ref") or "")
+        expect_sha = args.get("expect_tree_sha1")
+        method = str(args.get("method") or "auto")
+        button = args.get("button", "left")
+        clicks = int(args.get("clicks", 1))
+        settle_ms = int(args.get("settle_ms", 250))
+
+        entry, refusal = self._uia_ref_lookup(name, args)
+        if refusal is not None:
+            return refusal
+        mismatch = self._uia_window_mismatch(name, args, entry)
+        if mismatch is not None:
+            return mismatch
+        hwnd = int(entry.get("hwnd") or 0)
+        pw_proc = self._uia_password_process(hwnd)
+        cancel_event = getattr(self.session, "stop_event", None)
+        try:
+            plan = uia_mod.prepare_click_element(
+                {"hwnd": hwnd},
+                dict(entry),
+                expect_tree_sha1=expect_sha,
+                method=method,
+                password_process=pw_proc,
+                cancel_event=cancel_event,
+            )  # planning only: never ScrollIntoView here
+        except uia_mod.UiaActionRefused as exc:
+            return self._uia_refuse(name, exc.code, args, detail=exc.detail)
+        except uia_mod.UiaActionError as exc:
+            raise ToolFailure(str(exc)) from exc
+        except uia_mod.UiaTimeout as exc:
+            raise ToolFailure(f"click_element: uia-timeout — no action was performed ({exc})") from exc
+        except uia_mod.UiaUnavailable as exc:
+            raise ToolFailure(f"click_element: uia-unavailable — no action was performed ({exc})") from exc
+
+        state = plan["state"]
+        if not state.get("enabled", True):
+            return self._uia_refuse(name, "element-disabled", args)
+        elevation = self._uia_elevation(hwnd)
+        if elevation["verdict"] == "elevated":
+            return self._uia_refuse(
+                name, "needs-elevation", args,
+                extra={"detail": elevation["detail"], "target": elevation["target"]},
+            )
+
+        mode = plan.get("mode")
+        target_window = self._window_target_for_hwnd(hwnd)
+        echo = {
+            "ref": ref,
+            "method": method,
+            "button": button,
+            "clicks": clicks,
+            "settle_ms": settle_ms,
+        }
+        if expect_sha:
+            echo["expect_tree_sha1"] = expect_sha
+        execution: dict = {}
+        if mode == "pattern":
+            pattern_plan = dict(plan.get("pattern") or {})
+
+            def inject():
+                execution.update(
+                    uia_mod.execute_pattern_click(
+                        {"hwnd": hwnd},
+                        dict(entry),
+                        pattern_plan,
+                        password_process=pw_proc,
+                        cancel_event=cancel_event,
+                    )
+                )
+
+            center = uia_mod.rect_center(plan.get("rect"))
+            envelope = self._mutate(
+                action=name,
+                args_echo=echo,
+                inject=inject,
+                settle_ms=settle_ms,
+                pulse_xy=tuple(center) if center else None,
+                target_window=target_window,
+                redact_from=args,
+            )
+            delivery = execution.get("delivery")
+            element_after = execution.get("element_after")
+        else:
+            center = plan.get("center")
+            offscreen = bool(plan.get("offscreen"))
+            if offscreen:
+                if not plan.get("would_scroll"):
+                    return self._uia_refuse(name, "element-offscreen", args)
+
+                def inject_point_scroll():
+                    # ScrollIntoView is a mutation: only now (gates passed, budget
+                    # charged) may it run; a refusal raised here becomes a
+                    # structured refusal with the budget refunded by _mutate.
+                    scrolled = uia_mod.scroll_element_into_view(
+                        {"hwnd": hwnd}, dict(entry), cancel_event=cancel_event
+                    )
+                    px, py = int(scrolled["center"][0]), int(scrolled["center"][1])
+                    check = self._point_target_matches(hwnd, px, py)
+                    if not check["ok"]:
+                        raise uia_mod.UiaActionRefused(
+                            "element-occluded",
+                            "WindowFromPoint is not the target window",
+                        )
+                    input_mod.click(px, py, button, clicks, [])
+
+                envelope = self._mutate(
+                    action=name,
+                    args_echo=echo,
+                    inject=inject_point_scroll,
+                    settle_ms=settle_ms,
+                    target_window=target_window,
+                    redact_from=args,
+                )
+            else:
+                if not center:
+                    return self._uia_refuse(name, "element-offscreen", args)
+                cx, cy = int(center[0]), int(center[1])
+                check = self._point_target_matches(hwnd, cx, cy)
+                if not check["ok"]:
+                    return self._uia_refuse(
+                        name,
+                        "element-occluded",
+                        args,
+                        detail="WindowFromPoint is not the target window",
+                        extra={"point": [cx, cy], "under": check.get("under")},
+                    )
+                envelope = self._mutate(
+                    action=name,
+                    args_echo=echo,
+                    inject=lambda: input_mod.click(cx, cy, button, clicks, []),
+                    settle_ms=settle_ms,
+                    elevation_xy=(cx, cy),
+                    target_window=target_window,
+                    redact_from=args,
+                )
+            delivery = {"method": "mouse", "pattern_used": None}
+            element_after = None
+            if not envelope.get("refused") and envelope.get("ok"):
+                try:
+                    element_after = uia_mod.read_element_after(
+                        {"hwnd": hwnd},
+                        dict(entry),
+                        password_process=pw_proc,
+                        cancel_event=cancel_event,
+                    )
+                except Exception:
+                    element_after = None
+
+        if envelope.get("refused"):
+            return _content(envelope)
+        if delivery:
+            envelope["delivery"] = delivery
+        if plan.get("tree_changed") is not None:
+            envelope["tree_changed"] = bool(plan["tree_changed"])
+        if plan.get("target_identity_preserved") is not None:
+            envelope["target_identity_preserved"] = bool(plan["target_identity_preserved"])
+        if element_after is not None:
+            envelope["element_after"] = element_after
+        if (
+            mode == "pattern"
+            and not envelope.get("injection_error")
+            and not envelope.get("pixel_evidence_valid", True)
+        ):
+            envelope["hint"] = (
+                "UIA 动作已在后台执行，但像素帧不能作为目标窗口证据（pixel_evidence_valid=false）："
+                "看 element_after/postcondition 判断结果，不要用桌面 diff 断言。"
+            )
+        return _content(envelope)
+
+    def _set_value(self, args: dict) -> dict:
+        name = "set_value"
+        ref = str(args.get("ref") or "")
+        raw_text = args.get("text")
+        text = "" if raw_text is None else str(raw_text)
+        expect_sha = args.get("expect_tree_sha1")
+
+        entry, refusal = self._uia_ref_lookup(name, args)
+        if refusal is not None:
+            return refusal
+        mismatch = self._uia_window_mismatch(name, args, entry)
+        if mismatch is not None:
+            return mismatch
+        hwnd = int(entry.get("hwnd") or 0)
+        pw_proc = self._uia_password_process(hwnd)
+        cancel_event = getattr(self.session, "stop_event", None)
+        try:
+            prep = uia_mod.prepare_set_value(
+                {"hwnd": hwnd},
+                dict(entry),
+                expect_tree_sha1=expect_sha,
+                password_process=pw_proc,
+                cancel_event=cancel_event,
+            )
+        except uia_mod.UiaActionRefused as exc:
+            return self._uia_refuse(name, exc.code, args, detail=exc.detail)
+        except uia_mod.UiaActionError as exc:
+            raise ToolFailure(str(exc)) from exc
+        except uia_mod.UiaTimeout as exc:
+            raise ToolFailure(f"set_value: uia-timeout — no action was performed ({exc})") from exc
+        except uia_mod.UiaUnavailable as exc:
+            raise ToolFailure(f"set_value: uia-unavailable — no action was performed ({exc})") from exc
+
+        state = prep["state"]
+        if not state.get("enabled", True):
+            return self._uia_refuse(name, "element-disabled", args)
+        if state.get("is_password", True) or pw_proc:
+            return self._uia_refuse(name, "sensitive-target", args, hint=HINT_PASSWORD_TARGET)
+        if not prep.get("has_value_pattern"):
+            raise ToolFailure("element has no ValuePattern for set_value")
+        readonly = prep.get("readonly")
+        if readonly is None:
+            raise ToolFailure(
+                "element-readonly: ValuePattern.CurrentIsReadOnly unreadable — set_value refused, "
+                "no input was injected"
+            )
+        if readonly:
+            raise ToolFailure(
+                "element-readonly: ValuePattern.CurrentIsReadOnly is true — set_value refused, "
+                "no input was injected"
+            )
+        elevation = self._uia_elevation(hwnd)
+        if elevation["verdict"] == "elevated":
+            return self._uia_refuse(
+                name, "needs-elevation", args,
+                extra={"detail": elevation["detail"], "target": elevation["target"]},
+            )
+
+        execution: dict = {}
+
+        def inject():
+            execution.update(
+                uia_mod.execute_set_value(
+                    {"hwnd": hwnd},
+                    dict(entry),
+                    text,
+                    password_process=pw_proc,
+                    cancel_event=cancel_event,
+                )
+            )
+
+        target_window = self._window_target_for_hwnd(hwnd)
+        echo = audit_mod.redact_args(name, args)
+        center = uia_mod.rect_center(state.get("rect"))
+        envelope = self._mutate(
+            action=name,
+            args_echo=echo,
+            inject=inject,
+            settle_ms=DEFAULT_SET_VALUE_SETTLE_MS,
+            pulse_xy=tuple(center) if center else None,
+            target_window=target_window,
+            redact_from=args,
+        )
+        if envelope.get("refused"):
+            return _content(envelope)
+        if prep.get("tree_changed") is not None:
+            envelope["tree_changed"] = bool(prep["tree_changed"])
+        if prep.get("target_identity_preserved") is not None:
+            envelope["target_identity_preserved"] = bool(prep["target_identity_preserved"])
+        if execution:
+            envelope["delivery"] = {"method": "uia-value", "pattern_used": "value"}
+            envelope.update(execution)
+            if not envelope.get("pixel_evidence_valid", True):
+                envelope["hint"] = (
+                    "UIA 值写入已执行，但像素帧不能作为目标窗口证据（pixel_evidence_valid=false）："
+                    "以 value_matches/value_len 判断结果，不要用桌面 diff 断言。"
+                )
+            elif envelope.get("verdict") == "no-observable-change":
+                envelope["hint"] = (
+                    "像素前后帧没有可观测变化（no-observable-change），但 UIA 值写入可能已在后台生效："
+                    "以 value_matches/value_len 判断结果，不要用桌面 diff 断言；坐标/按键提示不适用于本调用。"
+                )
+        return _content(envelope)
+
+    def _uia_dry_run(self, name: str, args: dict) -> dict:
+        """Preflight + ref resolution for click_element/set_value dry_run (no pattern/inject)."""
+        ref = str(args.get("ref") or "")
+        expect_sha = args.get("expect_tree_sha1")
+        entry, refusal = self._uia_ref_lookup(name, args)
+        if refusal is not None:
+            return {"__refusal__": refusal}
+        if args.get("window"):
+            target = _resolve_window(str(args["window"]), exclude_hwnds=self._own_overlay_hwnds())
+            ref_hwnd = int(entry.get("hwnd") or 0)
+            window_hwnd = int(target.get("hwnd") or 0)
+            if ref_hwnd and window_hwnd and ref_hwnd != window_hwnd:
+                return {
+                    "__refusal__": self._uia_refuse(
+                        name,
+                        "target-mismatch",
+                        args,
+                        detail=f"ref hwnd {ref_hwnd} != window hwnd {window_hwnd}",
+                        extra={"target": {"ref_hwnd": ref_hwnd, "window_hwnd": window_hwnd}},
+                    )
+                }
+        hwnd = int(entry.get("hwnd") or 0)
+        pw_proc = self._uia_password_process(hwnd)
+        cancel_event = getattr(self.session, "stop_event", None)
+        try:
+            if name == "click_element":
+                plan = uia_mod.prepare_click_element(
+                    {"hwnd": hwnd},
+                    dict(entry),
+                    expect_tree_sha1=expect_sha,
+                    method=str(args.get("method") or "auto"),
+                    password_process=pw_proc,
+                    cancel_event=cancel_event,
+                )
+            else:
+                plan = uia_mod.prepare_set_value(
+                    {"hwnd": hwnd},
+                    dict(entry),
+                    expect_tree_sha1=expect_sha,
+                    password_process=pw_proc,
+                    cancel_event=cancel_event,
+                )
+        except uia_mod.UiaActionRefused as exc:
+            return {"__refusal__": self._uia_refuse(name, exc.code, args, detail=exc.detail)}
+        except uia_mod.UiaActionError as exc:
+            raise ToolFailure(str(exc)) from exc
+        except uia_mod.UiaTimeout as exc:
+            raise ToolFailure(
+                f"{name}: uia-timeout — dry run could not resolve the ref ({exc})"
+            ) from exc
+        except uia_mod.UiaUnavailable as exc:
+            raise ToolFailure(
+                f"{name}: uia-unavailable — dry run could not resolve the ref ({exc})"
+            ) from exc
+
+        state = plan["state"]
+        elevation = self._uia_elevation(hwnd)
+        summary = {"ref": ref, **self._element_summary(state)}
+        would_refuse = None
+        would_tool_failure = None
+        if not state.get("enabled", True):
+            would_refuse = "element-disabled"
+        elif name == "set_value" and (state.get("is_password", True) or pw_proc):
+            would_refuse = "sensitive-target"
+        elif name == "set_value" and not plan.get("has_value_pattern"):
+            would_tool_failure = "element has no ValuePattern for set_value"
+        elif name == "set_value" and (plan.get("readonly") is None or plan.get("readonly")):
+            would_tool_failure = "element-readonly: ValuePattern.CurrentIsReadOnly is true"
+        elif elevation["verdict"] == "elevated":
+            would_refuse = "needs-elevation"
+        if name == "click_element" and would_refuse is None and plan.get("mode") == "point":
+            center = plan.get("center")
+            if state.get("offscreen"):
+                if not plan.get("would_scroll"):
+                    would_refuse = "element-offscreen"
+            elif not center:
+                would_refuse = "element-offscreen"
+            else:
+                # Read-only occlusion preview: the real point click checks
+                # WindowFromPoint at the same centre before injecting.
+                check = self._point_target_matches(hwnd, int(center[0]), int(center[1]))
+                if not check["ok"]:
+                    would_refuse = "element-occluded"
+        uia_block = {
+            "ref": ref,
+            "tree_changed": plan.get("tree_changed"),
+            "target_identity_preserved": plan.get("target_identity_preserved"),
+            "element": summary,
+            "would_refuse": would_refuse,
+        }
+        if name == "click_element":
+            uia_block.update(
+                method=str(args.get("method") or "auto"),
+                mode=plan.get("mode"),
+                delivery_plan=plan.get("pattern"),
+                center=plan.get("center"),
+                offscreen=bool(state.get("offscreen")),
+                would_scroll=bool(plan.get("would_scroll")),
+            )
+        else:
+            uia_block.update(
+                has_value_pattern=bool(plan.get("has_value_pattern")),
+                readonly=plan.get("readonly"),
+                would_tool_failure=would_tool_failure,
+            )
+        return {
+            "__refusal__": None,
+            "would": {"uia": uia_block},
+            "preflight": {
+                "element": summary,
+                "needs_elevation": elevation["verdict"],
+                "would_refuse": would_refuse,
+            },
+        }
 
     def _indicator_banner_hwnd(self) -> int:
         """The pulse indicator's banner (or first overlay) HWND, for filter Z-order."""
@@ -2503,9 +3134,15 @@ class ComputerUseServer:
             if mapped is None:
                 return self._coord_missing_response(name, args)
             args = mapped
+        uia_extra: dict = {}
+        if name in UIA_ACTION_TOOLS:
+            outcome = self._uia_dry_run(name, args)
+            if outcome.get("__refusal__") is not None:
+                return outcome["__refusal__"]
+            uia_extra = outcome
         redacted = audit_mod.redact_args(name, {k: v for k, v in args.items() if k != "dry_run"})
         requires_focus = (name == "focus_window") or (
-            name not in NO_FOCUS and bool(args.get("window"))
+            name not in NO_FOCUS and name not in UIA_ACTION_TOOLS and bool(args.get("window"))
         )
         would_do = {
             "action": name,
@@ -2513,7 +3150,24 @@ class ComputerUseServer:
             "inject": name in MUTATING,
             "requires_focus": requires_focus,
         }
+        if uia_extra:
+            would_do.update(uia_extra.get("would") or {})
         probe = safety.secure_desktop_probe()
+        preflight_block = {
+            "session": {
+                "state": sess.state,
+                "session_seq": sess.session_seq,
+                "role": sess.role,
+                "mode": sess.session_mode,
+            },
+            "panic": self.panic.state,
+            "secure_desktop": bool(probe["active"]),
+            "sensitive_target": None,
+            "execution_mode": sess.exec_mode_effective,
+            "budget": self.budget.snapshot(),
+        }
+        if uia_extra:
+            preflight_block.update(uia_extra.get("preflight") or {})
         audit_info = self.audit.append(
             {
                 "ts": datetime.now().isoformat(timespec="milliseconds"),
@@ -2536,6 +3190,7 @@ class ComputerUseServer:
             and not self._allow_terminal_typing()
             and self._foreground_terminal_detail() is not None
         )
+        preflight_block["sensitive_target"] = sensitive_target
         envelope = {
             "ok": True,
             "dry_run": True,
@@ -2543,19 +3198,7 @@ class ComputerUseServer:
             "action_id": None,
             "args_echo": redacted,
             "would_do": would_do,
-            "preflight": {
-                "session": {
-                    "state": sess.state,
-                    "session_seq": sess.session_seq,
-                    "role": sess.role,
-                    "mode": sess.session_mode,
-                },
-                "panic": self.panic.state,
-                "secure_desktop": bool(probe["active"]),
-                "sensitive_target": sensitive_target,
-                "execution_mode": sess.exec_mode_effective,
-                "budget": self.budget.snapshot(),
-            },
+            "preflight": preflight_block,
             "budget": self._budget_block(),
             "audit": audit_info,
             "hint": None,
@@ -2575,9 +3218,10 @@ class ComputerUseServer:
             return args, None
         basis = self._coord_bases.get(target_key)
         if basis is None and target_key == "full":
-            # A coordinate tool has no display selector; accept the current
-            # display basis explicitly (display:0) or the only display entry.
-            basis = self._coord_bases.get("display:0") or self._coord_bases.unique_display()
+            # A coordinate tool has no display selector: only the ambiguous-free
+            # fallback is allowed — the single display entry.  Never prefer
+            # display:0 over other displays when several bases exist.
+            basis = self._coord_bases.unique_display()
         if basis is None:
             return None, None
         origin = basis["origin"]
@@ -2659,6 +3303,15 @@ class ComputerUseServer:
         if name == "focus_window":
             rest.setdefault("title", window)
             return self._dispatch_tool(name, rest)
+        if name in UIA_ACTION_TOOLS:
+            # UIA element actions validate window: against the ref's window and
+            # never focus/restore (pattern and set_value must not steal focus).
+            target = _resolve_window(window, exclude_hwnds=self._own_overlay_hwnds())
+            self._dispatch_target = {"hwnd": int(target["hwnd"]), "rect": target.get("rect")}
+            try:
+                return self._dispatch_tool(name, rest)
+            finally:
+                self._dispatch_target = None
         if name in NO_FOCUS:
             # move ignores window: for focusing — but a coord_space='image' call may
             # still borrow that window's image basis (its pixels are virtual-screen
@@ -3266,6 +3919,10 @@ class ComputerUseServer:
             return self._move(args)
         if name == "focus_window":
             return self._focus_window(args)
+        if name == "click_element":
+            return self._click_element(args)
+        if name == "set_value":
+            return self._set_value(args)
 
         settle_ms = int(args.get("settle_ms", 250))
         if name == "click":
