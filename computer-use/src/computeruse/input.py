@@ -390,22 +390,34 @@ def drag(
     duration_ms: int = 300,
     button: str = "left",
     path=None,
-) -> None:
+    should_stop=None,
+) -> dict:
     down, up = _BUTTONS[button]
     points = drag_points(from_xy, to_xy, path, duration_ms)
     x0, y0 = int(from_xy[0]), int(from_xy[1])
     x1, y1 = int(to_xy[0]), int(to_xy[1])
     steps = len(points)
+    sent = 0
+    interrupted = False
+    last_xy = (x0, y0)
     _send(_abs_move(x0, y0), _mouse_event(down))
     try:
         for (px, py) in points:
+            if should_stop is not None and _should_stop_now(should_stop):
+                interrupted = True
+                break
             _send(_abs_move(px, py))
+            last_xy = (px, py)
+            sent += 1
             time.sleep(max(0.0, duration_ms / 1000.0) / steps)
     finally:
-        # The release must happen even if a move throws, or the desktop is left
-        # with the button held down and the user's next click does something
-        # nobody asked for.
-        _send(_abs_move(x1, y1), _mouse_event(up))
+        # The release must happen even if a move throws (or a human interrupts
+        # the drag), or the desktop is left with the button held down and the
+        # user's next click does something nobody asked for.  An interrupted
+        # drag releases where it stopped, never by dragging on to `to_xy`.
+        release_xy = last_xy if interrupted else (x1, y1)
+        _send(_abs_move(release_xy[0], release_xy[1]), _mouse_event(up))
+    return {"steps_sent": sent, "total_steps": steps, "interrupted": interrupted}
 
 
 # --- keyboard -------------------------------------------------------------
@@ -451,23 +463,55 @@ def _key_event(vk: int, up: bool = False) -> INPUT:
     return ev
 
 
-def press(combo: str, repeat: int = 1) -> None:
+def press(combo: str, repeat: int = 1, should_stop=None) -> dict:
     """Press `"ctrl+s"`, `"Return"`, `"alt+Tab"`, ... `repeat` times."""
     parts = [p for p in str(combo).split("+") if p.strip()]
     if not parts:
         raise ValueError("empty key combo")
     vks = [vk_for(p) for p in parts]
-    for _ in range(max(1, int(repeat))):
+    total = max(1, int(repeat))
+    sent = 0
+    for _ in range(total):
+        if should_stop is not None and _should_stop_now(should_stop):
+            return {"keys_sent": sent, "total": total, "interrupted": True}
         events = [_key_event(vk) for vk in vks]
         events += [_key_event(vk, up=True) for vk in reversed(vks)]
         _send(*events)
+        sent += 1
+    return {"keys_sent": sent, "total": total, "interrupted": False}
 
 
-def type_unicode(text: str, interval_ms: int = 0) -> None:
+# Mid-action interruption checks (P1.5): a long type_text / key-repeat / drag
+# samples `should_stop()` every 20 units or 100 ms and stops feeding input.
+INTERRUPT_CHECK_CHARS = 20
+INTERRUPT_CHECK_S = 0.1
+
+
+def _should_stop_now(should_stop) -> bool:
+    if should_stop is None:
+        return False
+    try:
+        return bool(should_stop())
+    except Exception:
+        return False
+
+
+def type_unicode(text: str, interval_ms: int = 0, should_stop=None) -> dict:
     """Type literal text via KEYEVENTF_UNICODE — layout independent, no IME."""
     units = str(text).encode("utf-16-le")
     delay = max(0.0, interval_ms / 1000.0)
+    sent = 0
+    last_check = time.monotonic()
     for i in range(0, len(units), 2):
+        now = time.monotonic()
+        if should_stop is not None and (
+            sent == 0
+            or sent % INTERRUPT_CHECK_CHARS == 0
+            or (now - last_check) >= INTERRUPT_CHECK_S
+        ):
+            last_check = now
+            if _should_stop_now(should_stop):
+                return {"chars": sent, "interrupted": True}
         code = int.from_bytes(units[i : i + 2], "little")
         down = INPUT()
         down.type = INPUT_KEYBOARD
@@ -476,8 +520,10 @@ def type_unicode(text: str, interval_ms: int = 0) -> None:
         up.type = INPUT_KEYBOARD
         up.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
         _send(down, up)
+        sent += 1
         if delay:
             time.sleep(delay)
+    return {"chars": sent, "interrupted": False}
 
 
 # =========================================================================
@@ -577,11 +623,14 @@ def focused_control(thread_id: int = 0) -> dict:
     }
 
 
-def type_text_into(hwnd: int, text: str, interval_ms: int = 0, timeout_ms: int = 1000) -> dict:
+def type_text_into(hwnd: int, text: str, interval_ms: int = 0, timeout_ms: int = 1000,
+                   should_stop=None) -> dict:
     """Deliver `text` to one control as WM_CHAR. Never re-sends a partial string.
 
     SendMessageTimeout (not SendMessage) so a hung target returns instead of
     blocking this process forever; SMTO_ABORTIFHUNG makes that explicit.
+    `should_stop` (P1.5) is sampled every 20 chars or 100 ms; when it turns
+    True the remaining chars are NOT sent and `interrupted: True` is returned.
     """
     user32, _ = _libs()
     user32.SendMessageTimeoutW.argtypes = [
@@ -592,45 +641,84 @@ def type_text_into(hwnd: int, text: str, interval_ms: int = 0, timeout_ms: int =
     units = str(text).encode("utf-16-le")
     delay = max(0.0, interval_ms / 1000.0)
     sent = 0
+    last_check = time.monotonic()
     for i in range(0, len(units), 2):
+        now = time.monotonic()
+        if should_stop is not None and (
+            sent == 0
+            or sent % INTERRUPT_CHECK_CHARS == 0
+            or (now - last_check) >= INTERRUPT_CHECK_S
+        ):
+            last_check = now
+            if _should_stop_now(should_stop):
+                return {"chars": sent, "failed_at": None, "error": None, "interrupted": True}
         code = int.from_bytes(units[i : i + 2], "little")
         result = ctypes.c_size_t(0)
         ok = user32.SendMessageTimeoutW(
             hwnd, WM_CHAR, code, 1, SMTO_BLOCK | SMTO_ABORTIFHUNG, int(timeout_ms), ctypes.byref(result)
         )
         if not ok:
-            return {"chars": sent, "failed_at": sent, "error": f"SendMessageTimeout err={ctypes.get_last_error()}"}
+            return {
+                "chars": sent,
+                "failed_at": sent,
+                "error": f"SendMessageTimeout err={ctypes.get_last_error()}",
+                "interrupted": False,
+            }
         sent += 1
         if delay:
             time.sleep(delay)
-    return {"chars": sent, "failed_at": None, "error": None}
+    return {"chars": sent, "failed_at": None, "error": None, "interrupted": False}
 
 
-def type_text_focused(text: str, interval_ms: int = 0) -> dict:
+def type_text_focused(text: str, interval_ms: int = 0, should_stop=None) -> dict:
     """The single entry point `type_text` uses. Returns {method, control_class, ...}.
 
     WM_CHAR for a real text control, SendInput otherwise. A partial WM_CHAR
     delivery is reported, never retried through the other path — sending the
     remainder twice is worse than a short string the caller can see and fix.
+    `should_stop` enables P1.5 mid-action interruption (`interrupted: True`,
+    `chars` = units actually delivered).
     """
     focus = focused_control()
     if focus["hwnd"] and is_text_control(focus["class"]):
-        delivered = type_text_into(focus["hwnd"], text, interval_ms)
+        if should_stop is None:
+            delivered = type_text_into(focus["hwnd"], text, interval_ms)
+        else:
+            delivered = type_text_into(focus["hwnd"], text, interval_ms, should_stop=should_stop)
+        if should_stop is not None and isinstance(delivered, dict):
+            if delivered.get("interrupted"):
+                method = "wm-char-interrupted"
+            elif delivered.get("failed_at") is None:
+                method = "wm-char"
+            else:
+                method = "wm-char-partial"
+            delivered.setdefault("interrupted", bool(delivered.get("interrupted")))
+        else:
+            method = "wm-char" if delivered["failed_at"] is None else "wm-char-partial"
         delivered.update(
-            method="wm-char" if delivered["failed_at"] is None else "wm-char-partial",
+            method=method,
             control=int(focus["hwnd"]),
             control_class=focus["class"],
         )
         return delivered
-    type_unicode(text, interval_ms)
-    return {
-        "method": "send-input",
+    if should_stop is None:
+        type_unicode(text, interval_ms)
+        sent_result = {"chars": len(text), "interrupted": False}
+    else:
+        raw = type_unicode(text, interval_ms, should_stop=should_stop)
+        sent_result = raw if isinstance(raw, dict) else {"chars": len(text), "interrupted": False}
+    interrupted = bool(sent_result.get("interrupted"))
+    out = {
+        "method": "send-input-interrupted" if interrupted else "send-input",
         "control": int(focus["hwnd"]),
         "control_class": focus["class"],
-        "chars": len(text),
+        "chars": int(sent_result.get("chars", len(text))),
         "failed_at": None,
         "error": None,
     }
+    if should_stop is not None:
+        out["interrupted"] = interrupted
+    return out
 
 
 # --- read-only probes -----------------------------------------------------

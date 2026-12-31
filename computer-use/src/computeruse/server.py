@@ -27,7 +27,7 @@ import time
 import traceback
 from datetime import datetime
 
-from . import SERVER_NAME, __version__, audit as audit_mod, capture, capture_backend as capture_backend_mod, diff, dpi, indicator as indicator_mod, input as input_mod, safety, session as session_mod, uia as uia_mod
+from . import SERVER_NAME, __version__, audit as audit_mod, capture, capture_backend as capture_backend_mod, diff, dpi, indicator as indicator_mod, input as input_mod, native_input, safety, session as session_mod, uia as uia_mod
 
 DEFAULT_BUDGET = 0
 DEFAULT_TTL_DAYS = 7
@@ -115,6 +115,23 @@ HINT_UIA_WINDOW_MISMATCH = (
     "or drop window:."
 )
 HINT_SECURE = "UAC/锁屏安全桌面正开着：只有 Windows 进程能访问它，抓屏与注入都到不了。只能由人类回答。"
+HINT_USER_INPUT_BUSY = (
+    "Human physical input is active (typing / mouse button down) and the yield wait timed out: "
+    "nothing was injected and the budget was not charged. Wait a moment before retrying, or use the "
+    "background UIA tools (click_element pattern / set_value) instead of foreground SendInput."
+)
+HINT_USER_INTERRUPTED = (
+    "A physical human key press or click was detected after this action started: the remaining "
+    "input was stopped immediately (interrupted:'user-input'; nothing further was delivered). "
+    "Read chars_sent_before_interrupt and check the result before retrying."
+)
+HINT_APP_NOT_ALLOWED = (
+    "The target process is not allowed by the human's CU_APP_ALLOWLIST / CU_APP_DENYLIST "
+    "(sensitive-target, reason=app-not-allowed); nothing was injected. Ask the human to allow it "
+    "or call stop(reason=\"need_human\")."
+)
+HUMAN_YIELD_HOOK_WARNING = "human-yield hook unavailable"
+YIELD_POLL_S = 0.03
 
 # An attachment was withheld: what the reply says, and what it must never be read
 # as.  Frame 0 is missing from these lines on purpose — the frame WAS captured and
@@ -887,9 +904,17 @@ class ComputerUseServer:
         indicator_sound: str | None = None,
         shared: bool = False,
         filter_backend: session_mod.FilterBackend | None = None,
+        input_monitor=None,
     ):
         self.budget = safety.ActionBudget(budget)
         self.panic = safety.PanicHotkey()
+        # P1.5 shared-channel policy: env knobs are read ONCE at startup.
+        self._human_policy = native_input.read_policy()
+        self.input_monitor = (
+            input_monitor if input_monitor is not None else native_input.PhysicalInputMonitor()
+        )
+        self._monitor_attempted = False
+        self._yield_stats = {"waits": 0, "total_waited_ms": 0, "busy_refusals": 0}
         self.audit = audit_mod.AuditTrail(root=audit_root, ttl_days=ttl_days)
         settings = session_mod.session_env_settings()
         mode_setting = session_mod.execution_mode_setting()
@@ -960,6 +985,21 @@ class ComputerUseServer:
         hotkey = self.panic.start()
         if not hotkey["armed"]:
             self._log(f"WARNING panic hotkey not armed: {hotkey['error']}")
+        # CU_HUMAN_YIELD=0: do not install system-wide LL hooks at all.
+        if self._human_policy.get("human_yield"):
+            self._monitor_attempted = True
+            try:
+                monitor_state = self.input_monitor.start()
+            except Exception as exc:
+                monitor_state = {
+                    "armed": False,
+                    "hook_armed": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            if not monitor_state.get("armed"):
+                self._log(
+                    f"WARNING human-yield hook not armed: {monitor_state.get('error')}"
+                )
         if self.indicator is not None:
             indicator_state = self.indicator.start()
             self._log(
@@ -1007,6 +1047,10 @@ class ComputerUseServer:
             pass
         try:
             capture_backend_mod.reset_print_worker()
+        except Exception:
+            pass
+        try:
+            self.input_monitor.stop()
         except Exception:
             pass
         self.panic.stop()
@@ -1225,6 +1269,341 @@ class ComputerUseServer:
         )
         return envelope
 
+    # -- human-yield / physical-input gate (P1.5) --------------------------
+    def _physical_event_seq(self) -> int:
+        mon = self.input_monitor
+        if mon is None:
+            return 0
+        try:
+            fn = getattr(mon, "event_seq", None)
+            if callable(fn):
+                return int(fn())
+            return int((mon.snapshot() or {}).get("last_event_seq") or 0)
+        except Exception:
+            return 0
+
+    def _human_yield_warnings(self) -> list[str]:
+        if not self._human_policy.get("human_yield"):
+            return []
+        mon = self.input_monitor
+        snap: dict = {}
+        if mon is not None:
+            try:
+                snap = mon.snapshot() or {}
+            except Exception:
+                snap = {}
+        if snap.get("armed"):
+            return []
+        # Only a monitor start that was actually attempted and failed is
+        # reported: a harness/runtime that never started it is not a failure.
+        if not self._monitor_attempted:
+            return []
+        return [HUMAN_YIELD_HOOK_WARNING]
+
+    def _human_yield_block(self) -> dict:
+        mon = self.input_monitor
+        snap: dict = {}
+        if mon is not None:
+            try:
+                snap = mon.snapshot() or {}
+            except Exception as exc:
+                snap = {"error": f"{type(exc).__name__}: {exc}"}
+        policy = self._human_policy
+        enabled = bool(policy.get("human_yield"))
+        armed = bool(snap.get("armed", False)) if enabled else False
+        block = {
+            "armed": armed,
+            "hook_armed": bool(snap.get("hook_armed", snap.get("armed", False))) if enabled else False,
+            "last_physical_input_age_ms": snap.get("last_physical_input_age_ms") if enabled else None,
+            "physical_buttons_down": int(snap.get("physical_buttons_down") or 0) if enabled else 0,
+            "last_event_seq": int(snap.get("last_event_seq") or 0) if enabled else 0,
+            "enabled": enabled,
+            "yield_ms": int(policy.get("yield_ms") or 0),
+            "max_wait_ms": int(policy.get("yield_max_wait_ms") or 0),
+            "restore_cursor": bool(policy.get("restore_cursor")),
+            "waits": int(self._yield_stats["waits"]),
+            "total_waited_ms": int(self._yield_stats["total_waited_ms"]),
+            "busy_refusals": int(self._yield_stats["busy_refusals"]),
+            "system_idle_ms": native_input.system_idle_ms(),
+            "note": (
+                "GetLastInputInfo reference only; the yield gate uses the physical-input hook "
+                "(injected input is ignored)"
+            ),
+        }
+        if snap.get("error"):
+            block["error"] = snap["error"]
+        return block
+
+    def _busy_from_snapshot(self, snap: dict) -> tuple[bool, str | None]:
+        if int(snap.get("physical_buttons_down") or 0) > 0:
+            return True, "buttons-down"
+        age = snap.get("last_physical_input_age_ms")
+        threshold = int(self._human_policy.get("yield_ms") or 0)
+        if age is not None and threshold > 0 and int(age) < threshold:
+            return True, "recent-input"
+        return False, None
+
+    def _session_remaining_s(self) -> float | None:
+        sess = self.session
+        now = sess.clock()
+        remaining = []
+        if sess.idle_timeout_s > 0 and sess.last_activity_mono is not None:
+            remaining.append(sess.idle_timeout_s - (now - sess.last_activity_mono))
+        if sess.max_lifetime_s > 0 and sess.started_at_mono is not None:
+            remaining.append(sess.max_lifetime_s - (now - sess.started_at_mono))
+        if not remaining:
+            return None
+        return max(0.0, min(remaining))
+
+    def _record_yield_wait(self, started: float) -> None:
+        waited_ms = int(round((time.perf_counter() - started) * 1000))
+        if waited_ms > 0:
+            self._yield_stats["waits"] += 1
+            self._yield_stats["total_waited_ms"] += waited_ms
+
+    def _human_yield_wait(self) -> str:
+        """P1.5 yield gate: 'ok' | 'busy' | 'cancelled'.
+
+        Uses ONLY the physical-input monitor (never GetLastInputInfo).  Disabled
+        or unarmed monitor -> 'ok' (gate degrades to the focus/target gates).
+        """
+        policy = self._human_policy
+        if not policy.get("human_yield"):
+            return "ok"
+        mon = self.input_monitor
+        if mon is None:
+            return "ok"
+        try:
+            snap = mon.snapshot() or {}
+        except Exception:
+            return "ok"
+        if not snap.get("armed"):
+            return "ok"
+        busy, _why = self._busy_from_snapshot(snap)
+        if not busy:
+            return "ok"
+        max_wait_s = max(0.0, int(policy.get("yield_max_wait_ms") or 0) / 1000.0)
+        remaining = self._session_remaining_s()
+        if remaining is not None:
+            max_wait_s = min(max_wait_s, max(0.0, remaining))
+        started = time.perf_counter()
+        waited_s = 0.0
+        while waited_s < max_wait_s:
+            step = min(YIELD_POLL_S, max_wait_s - waited_s)
+            stop_event = getattr(self.session, "stop_event", None)
+            if stop_event is not None:
+                if stop_event.wait(step):
+                    self._record_yield_wait(started)
+                    return "cancelled"
+            else:
+                time.sleep(step)
+            if self.session.state != session_mod.ACTIVE:
+                self._record_yield_wait(started)
+                return "cancelled"
+            waited_s = time.perf_counter() - started
+            try:
+                snap = mon.snapshot() or {}
+            except Exception:
+                break
+            if not snap.get("armed"):
+                break
+            busy, _why = self._busy_from_snapshot(snap)
+            if not busy:
+                self._record_yield_wait(started)
+                return "ok"
+        self._record_yield_wait(started)
+        self._yield_stats["busy_refusals"] += 1
+        return "busy"
+
+    def _user_input_busy_refusal(self, action: str, args_echo: dict, redact_from=None) -> dict:
+        mon = self.input_monitor
+        snap: dict = {}
+        if mon is not None:
+            try:
+                snap = mon.snapshot() or {}
+            except Exception:
+                snap = {}
+        _busy, why = self._busy_from_snapshot(snap)
+        return self._refuse(
+            action,
+            "user-input-busy",
+            args_echo,
+            HINT_USER_INPUT_BUSY,
+            {
+                "human_yield": {
+                    "reason": why or "human-input-active",
+                    "physical_buttons_down": int(snap.get("physical_buttons_down") or 0),
+                    "last_physical_input_age_ms": snap.get("last_physical_input_age_ms"),
+                    "yield_ms": int(self._human_policy.get("yield_ms") or 0),
+                    "max_wait_ms": int(self._human_policy.get("yield_max_wait_ms") or 0),
+                    "waits": int(self._yield_stats["waits"]),
+                    "total_waited_ms": int(self._yield_stats["total_waited_ms"]),
+                }
+            },
+            redact_from=redact_from,
+        )
+
+    def _yield_precheck(self, action: str, args_echo: dict, pulse_xy=None, redact_from=None) -> dict | None:
+        outcome = self._human_yield_wait()
+        if outcome == "busy":
+            return self._user_input_busy_refusal(action, args_echo, redact_from)
+        if outcome == "cancelled":
+            refusal = self._pre_inject_refusal(action, args_echo, pulse_xy, redact_from=redact_from)
+            if refusal is not None:
+                return refusal
+            return self._refuse(
+                action, "session-not-started", args_echo, HINT_NOT_STARTED,
+                {"session": {"state": self.session.state, "active": False}},
+                redact_from=redact_from,
+            )
+        return None
+
+    def _interrupt_check(self):
+        """(should_stop, active) for mid-action physical-input interruption."""
+        mon = self.input_monitor
+        if mon is None:
+            return None, False
+        try:
+            snap = mon.snapshot() or {}
+        except Exception:
+            return None, False
+        if not snap.get("armed"):
+            return None, False
+        start = self._physical_event_seq()
+        return (lambda: self._physical_event_seq() > start), True
+
+    def _reset_input_buttons(self) -> None:
+        """Desktop-switch self-heal: clear a possibly-stale buttons-down count."""
+        mon = self.input_monitor
+        if mon is None:
+            return
+        try:
+            fn = getattr(mon, "reset_buttons", None)
+            if callable(fn):
+                fn()
+        except Exception:
+            pass
+
+    def _app_policy_active(self) -> bool:
+        policy = self._human_policy
+        return bool(policy.get("app_allowlist") or policy.get("app_denylist"))
+
+    def _app_policy_targets(self, name: str, args: dict) -> list[str]:
+        """Best-effort target process names for CU_APP_ALLOWLIST/DENYLIST (no focus)."""
+        out: list[str] = []
+
+        def add(proc):
+            value = str(proc or "")
+            if value and value not in out:
+                out.append(value)
+
+        if name in ("click_element", "set_value"):
+            entry = self._uia_refs.get(str(args.get("ref") or ""))
+            if entry:
+                try:
+                    info = input_mod.describe_window(int(entry.get("hwnd") or 0)) or {}
+                except Exception:
+                    info = {}
+                add(info.get("process"))
+            return out
+        if name in ("type_text", "key"):
+            try:
+                add((input_mod.foreground_window() or {}).get("process"))
+            except Exception:
+                pass
+            if args.get("window"):
+                # `window:` makes `_execute_local` focus the resolved target and
+                # type there — the resolved window's process is the real target
+                # and must pass the same allow/deny policy as the foreground.
+                try:
+                    win = _resolve_window(
+                        str(args["window"]), exclude_hwnds=self._own_overlay_hwnds()
+                    )
+                except Exception:
+                    win = None
+                if win:
+                    add(win.get("process"))
+            return out
+        if name == "focus_window":
+            title = str(args.get("title") or args.get("window") or "")
+            fg = None
+            try:
+                fg = input_mod.foreground_window() or {}
+            except Exception:
+                fg = None
+            if fg and title.casefold() in (fg.get("title") or "").casefold():
+                add(fg.get("process"))
+            else:
+                rows = []
+                if title:
+                    try:
+                        rows = input_mod.find_windows(title, limit=8)
+                    except Exception:
+                        rows = []
+                if rows:
+                    add(rows[0].get("process"))
+                elif fg:
+                    add(fg.get("process"))
+            return out
+        if name != "move" and args.get("window"):
+            try:
+                win = _resolve_window(
+                    str(args["window"]), exclude_hwnds=self._own_overlay_hwnds()
+                )
+            except Exception:
+                win = None
+            if win:
+                add(win.get("process"))
+                return out
+        points = []
+        if name in ("click", "scroll", "move"):
+            points = [(args.get("x"), args.get("y"))]
+        elif name == "drag":
+            points = [args.get("from"), args.get("to")]
+        for point in points:
+            if not isinstance(point, (list, tuple)) or len(point) < 2:
+                continue
+            try:
+                win = input_mod.window_at_skip_own(
+                    int(point[0]), int(point[1]), self._own_overlay_hwnds()
+                )
+            except Exception:
+                win = None
+            if win:
+                add(win.get("process"))
+        if not out:
+            try:
+                add((input_mod.foreground_window() or {}).get("process"))
+            except Exception:
+                pass
+        return out
+
+    def _app_policy_refusal(self, name: str, args: dict) -> dict | None:
+        policy = self._human_policy
+        targets = self._app_policy_targets(name, args)
+        if not targets and not policy.get("app_allowlist"):
+            return None  # denylist-only + unknown target: nothing to deny
+        for proc in (targets or [""]):
+            allowed, rule = native_input.app_allowed(
+                proc, policy.get("app_allowlist") or (), policy.get("app_denylist") or ()
+            )
+            if not allowed:
+                return _content(self._refuse(
+                    name,
+                    "sensitive-target",
+                    args,
+                    HINT_APP_NOT_ALLOWED,
+                    {
+                        "detail": {
+                            "reason": "app-not-allowed",
+                            "process": native_input.normalise_process(proc) or "unknown",
+                            "policy": rule,
+                        }
+                    },
+                    redact_from=args,
+                ))
+        return None
+
     # -- the mutating pipeline --------------------------------------------
     def _pre_inject_refusal(self, action: str, args_echo: dict, pulse_xy, redact_from: dict | None = None) -> dict | None:
         """Last-moment recheck just before SendInput (caller holds `session._inject_lock`).
@@ -1266,8 +1645,15 @@ class ComputerUseServer:
         pulse_xy: tuple[int, int] | None = None,
         target_window: dict | None = None,
         redact_from: dict | None = None,
+        yield_gate: bool = True,
+        inject_meta: dict | None = None,
+        cursor_final_xy: tuple[int, int] | None = None,
     ) -> dict:
         started = time.perf_counter()
+        track_cursor = action in ("click", "drag")
+        cursor_before = None
+        cursor_after = None
+        cursor_restored = False
 
         # 1) human holds the panic toggle
         if self.panic.state != "ai":
@@ -1280,6 +1666,18 @@ class ComputerUseServer:
         probe = safety.secure_desktop_probe()
         if probe["active"]:
             return self._refuse(action, "secure-desktop", args_echo, HINT_SECURE, {"detail": probe["reason"]})
+
+        # 2b) P1.5 human-yield gate (physical-input monitor only; never
+        # GetLastInputInfo). Patterns/UIA set_value pass yield_gate=False.
+        degraded_warnings = self._human_yield_warnings()
+        if yield_gate:
+            refusal = self._yield_precheck(
+                action, args_echo,
+                pulse_xy if pulse_xy is not None else elevation_xy,
+                redact_from=redact_from,
+            )
+            if refusal is not None:
+                return refusal
 
         # 3) first frame — as early as the pre-checks allow
         timeouts_before = self._indicator_timeouts()
@@ -1350,6 +1748,17 @@ class ComputerUseServer:
             )
             if refusal is not None:
                 return refusal
+            if yield_gate:
+                # Final re-read inside the inject lock (a human key press may have
+                # landed between the wait and the lock; ms-level races remain and
+                # are covered by mid-action interruption).
+                refusal = self._yield_precheck(
+                    action, args_echo,
+                    pulse_xy if pulse_xy is not None else elevation_xy,
+                    redact_from=redact_from,
+                )
+                if refusal is not None:
+                    return refusal
             # budget — consumed before the injection, never after
             if not self.budget.try_consume():
                 snapshot = self.budget.snapshot()
@@ -1359,6 +1768,11 @@ class ComputerUseServer:
             # the live cursor).
             action_id = self.audit.next_action_id()
             self._indicate(pulse_xy if pulse_xy is not None else elevation_xy)
+            if track_cursor:
+                try:
+                    cursor_before = input_mod.cursor_pos()
+                except Exception:
+                    cursor_before = None
             injection_error = None
             injection_timeout = False
             try:
@@ -1383,7 +1797,33 @@ class ComputerUseServer:
         # 9) settle, then the after-frame
         if settle_ms:
             time.sleep(settle_ms / 1000.0)
+        if track_cursor:
+            try:
+                cursor_after = input_mod.cursor_pos()
+            except Exception:
+                cursor_after = None
         after_frame, after_img, after_clean, after_reason = self._shot(region, display)
+
+        # P1.5 cursor courtesy: never snap the pointer back by default; only
+        # CU_RESTORE_CURSOR=1 AND the cursor is still where our injection left
+        # it (a human move during the action wins).
+        if (
+            track_cursor
+            and self._human_policy.get("restore_cursor")
+            and cursor_before is not None
+            and cursor_after is not None
+            and cursor_final_xy is not None
+        ):
+            try:
+                bx, by = int(cursor_before.get("x")), int(cursor_before.get("y"))
+                ax, ay = int(cursor_after.get("x")), int(cursor_after.get("y"))
+                fx, fy = int(cursor_final_xy[0]), int(cursor_final_xy[1])
+                if (ax, ay) == (fx, fy) and (bx, by) != (fx, fy):
+                    input_mod.move_to(bx, by)
+                    cursor_restored = True
+            except Exception:
+                cursor_restored = False
+        meta = dict(inject_meta or {})
 
         clean = first_clean and before_clean and after_clean
         reason = first_reason or before_reason or after_reason
@@ -1457,6 +1897,13 @@ class ComputerUseServer:
             audit_row["capture_backend"] = "screen-crop"
             audit_row["occlusion_free"] = occlusion_free
             audit_row["target_visible"] = target_visible
+        if track_cursor:
+            audit_row["cursor_before"] = cursor_before
+            audit_row["cursor_after"] = cursor_after
+            audit_row["cursor_restored"] = cursor_restored
+        for _meta_key in ("chars_sent", "keys_sent", "steps_sent", "interrupted"):
+            if _meta_key in meta:
+                audit_row[_meta_key] = meta[_meta_key]
         audit_info = self.audit.append(audit_row)
 
         envelope = {
@@ -1500,6 +1947,12 @@ class ComputerUseServer:
                 envelope["occluded_fraction"] = occ_state["occluded_fraction"]
             if occluded_by:
                 envelope["occluded_by"] = occluded_by
+        if track_cursor:
+            envelope["cursor_before"] = cursor_before
+            envelope["cursor_after"] = cursor_after
+            envelope["cursor_restored"] = cursor_restored
+        if degraded_warnings:
+            envelope["warnings"] = list(degraded_warnings)
         if injection_error:
             envelope["ok"] = False
             envelope["injection_error"] = injection_error
@@ -1510,6 +1963,17 @@ class ComputerUseServer:
                 )
             else:
                 envelope["hint"] = "注入失败，什么都没有发生：" + injection_error
+        elif meta.get("interrupted"):
+            envelope["ok"] = False
+            envelope["interrupted"] = "user-input"
+            for _key in (
+                "chars_sent_before_interrupt",
+                "keys_sent_before_interrupt",
+                "steps_sent_before_interrupt",
+            ):
+                if _key in meta:
+                    envelope[_key] = meta[_key]
+            envelope["hint"] = HINT_USER_INTERRUPTED
         elif occluded:
             envelope["hint"] = HINT_OCCLUDED_TARGET
         elif target_not_visible:
@@ -1887,6 +2351,7 @@ class ComputerUseServer:
             "panic_count": panic["panic_count"],
             "panic_error": panic["error"],
             "budget": budget,
+            "human_yield": self._human_yield_block(),
             # 附图治理的权威读数：发过几张 / 多少字节 / 上限 / 被去重几次 / 被预算挡下几次。
             "image_attachments": self.images.snapshot(),
             "indicator": self.indicator.snapshot() if self.indicator is not None else None,
@@ -2352,6 +2817,7 @@ class ComputerUseServer:
                 pulse_xy=tuple(center) if center else None,
                 target_window=target_window,
                 redact_from=args,
+                yield_gate=False,  # background UIA pattern never needs the yield gate
             )
             delivery = execution.get("delivery")
             element_after = execution.get("element_after")
@@ -2524,6 +2990,7 @@ class ComputerUseServer:
             pulse_xy=tuple(center) if center else None,
             target_window=target_window,
             redact_from=args,
+            yield_gate=False,  # ValuePattern.SetValue is a background UIA call
         )
         if envelope.get("refused"):
             return _content(envelope)
@@ -2830,8 +3297,15 @@ class ComputerUseServer:
             return _content(
                 self._refuse("move", "secure-desktop", args_echo, HINT_SECURE, {"detail": probe["reason"]})
             )
+        degraded_warnings = self._human_yield_warnings()
+        refusal = self._yield_precheck("move", args_echo, (x, y))
+        if refusal is not None:
+            return _content(refusal)
         with self.session._inject_lock:
             refusal = self._pre_inject_refusal("move", args_echo, (x, y))
+            if refusal is not None:
+                return _content(refusal)
+            refusal = self._yield_precheck("move", args_echo, (x, y))
             if refusal is not None:
                 return _content(refusal)
             if not self.budget.try_consume():
@@ -2881,6 +3355,8 @@ class ComputerUseServer:
             "audit": audit_info,
             "hint": None,
         }
+        if degraded_warnings:
+            envelope["warnings"] = list(degraded_warnings)
         if injection_error:
             envelope["ok"] = False
             envelope["injection_error"] = injection_error
@@ -3061,6 +3537,13 @@ class ComputerUseServer:
                     name, "budget-exhausted", args, HINT_BUDGET.format(**snapshot),
                     {"budget": snapshot}, redact_from=args,
                 ))
+            # g2. human app allowlist/denylist (P1.5, human env only; model cannot
+            # change it).  Runs AFTER session/handoff/observer/panic gates and
+            # dry_run, so it only blocks calls that would actually inject.
+            if self._app_policy_active():
+                blocked = self._app_policy_refusal(name, args)
+                if blocked is not None:
+                    return blocked
         return sess.executor.execute(name, args)
 
     def _preflight_key(self, args: dict) -> dict | None:
@@ -3334,6 +3817,13 @@ class ComputerUseServer:
         if mapped is None:
             # Refuse BEFORE focusing: a missing basis must not steal the foreground.
             return self._coord_missing_response(name, args)
+        # P1.5: yield BEFORE stealing focus.  While the human is typing, their
+        # window must stay in the foreground — focusing our target first would
+        # route their keystrokes into it for the whole yield wait.  `_mutate`'s
+        # precheck + in-lock recheck stay as the TOCTOU backstop.
+        refusal = self._yield_precheck(name, args, pulse_xy=None, redact_from=args)
+        if refusal is not None:
+            return _content(refusal)
         previous = input_mod.foreground_window()
         input_mod.focus_window(int(target["hwnd"]))
         self._dispatch_target = {"hwnd": int(target["hwnd"]), "rect": target.get("rect")}
@@ -3341,8 +3831,9 @@ class ComputerUseServer:
             return self._attach_coord_mapping(self._dispatch_tool(name, mapped), mapping)
         finally:
             self._dispatch_target = None
-            # Restore only while the focus is still where we put it: if the human
-            # switched windows mid-call, their choice is the one we keep.
+            # P1.5 courtesy: restore only while the focus is still where we put it.
+            # If the human switched windows during the action (current is neither
+            # the temporary target nor the previous window), keep their choice.
             current = input_mod.foreground_window()
             if (
                 previous
@@ -3380,6 +3871,7 @@ class ComputerUseServer:
     def _already_active_envelope(self) -> dict:
         sess = self.session
         warnings: list[str] = []
+        warnings.extend(self._human_yield_warnings())
         if sess.exec_mode_warning:
             warnings.append(sess.exec_mode_warning)
         return {
@@ -3412,6 +3904,7 @@ class ComputerUseServer:
 
     def _tool_start(self, args: dict) -> dict:
         sess = self.session
+        self._reset_input_buttons()
         with sess.cv:
             if sess.state == session_mod.ACTIVE:
                 sess.refresh_lease()
@@ -3470,6 +3963,7 @@ class ComputerUseServer:
                     start_warnings.append(
                         f"controller lease unavailable ({lease.error}); running as observer"
                     )
+            start_warnings.extend(self._human_yield_warnings())
             with sess.cv:
                 sess.role = role
                 sess.owns_controller_mutex = bool(lease.owned) and not sess.shared
@@ -3947,23 +4441,43 @@ class ComputerUseServer:
                 elevation_xy=(x, y),
                 target_window=target_window,
                 redact_from=args,
+                cursor_final_xy=(x, y),
             )
         elif name == "type_text":
             text_value = args["text"]
             expect = args["expect_title"]
             interval = int(args.get("interval_ms", 0))
             delivery: dict = {}
+            inject_meta: dict = {}
+
+            def inject_type():
+                check, armed = self._interrupt_check()
+                if armed:
+                    result = input_mod.type_text_focused(
+                        text_value, interval, should_stop=check
+                    )
+                else:
+                    result = input_mod.type_text_focused(text_value, interval)
+                if isinstance(result, dict):
+                    delivery.update(result)
+                chars_sent = int(delivery.get("chars", len(text_value)) or 0)
+                inject_meta["chars_sent"] = chars_sent
+                if delivery.get("interrupted"):
+                    inject_meta["interrupted"] = "user-input"
+                    inject_meta["chars_sent_before_interrupt"] = chars_sent
+
             envelope = self._mutate(
                 action="type_text",
                 # The text itself is never echoed: it is a password as often as
                 # it is prose, and 4000 chars of it would also be a token bomb.
                 args_echo={"text_len": len(text_value), "expect_title": expect, "interval_ms": interval},
-                inject=lambda: delivery.update(input_mod.type_text_focused(text_value, interval)),
+                inject=inject_type,
                 settle_ms=settle_ms,
                 expect_title=expect,
                 pulse_xy=self._focus_pulse_point(),
                 target_window=target_window,
                 redact_from=args,
+                inject_meta=inject_meta,
             )
             # Which delivery path actually ran, and into what. "typed" without
             # this is the unverifiable claim this package exists to avoid.
@@ -3974,15 +4488,34 @@ class ComputerUseServer:
             keys = args["keys"]
             expect = args["expect_title"]
             repeat = int(args.get("repeat", 1))
+            key_meta: dict = {}
+
+            def inject_key():
+                check, armed = self._interrupt_check()
+                if armed:
+                    result = input_mod.press(keys, repeat, should_stop=check)
+                    if isinstance(result, dict):
+                        sent = int(result.get("keys_sent", 0) or 0)
+                        key_meta["keys_sent"] = sent
+                        if result.get("interrupted"):
+                            key_meta["interrupted"] = "user-input"
+                            key_meta["keys_sent_before_interrupt"] = sent
+                    else:
+                        key_meta["keys_sent"] = repeat
+                else:
+                    input_mod.press(keys, repeat)
+                    key_meta["keys_sent"] = repeat
+
             envelope = self._mutate(
                 action="key",
                 args_echo={"keys": keys, "expect_title": expect, "repeat": repeat},
-                inject=lambda: input_mod.press(keys, repeat),
+                inject=inject_key,
                 settle_ms=settle_ms,
                 expect_title=expect,
                 pulse_xy=self._focus_pulse_point(),
                 target_window=target_window,
                 redact_from=args,
+                inject_meta=key_meta,
             )
         elif name == "scroll":
             x, y = int(args["x"]), int(args["y"])
@@ -4020,12 +4553,26 @@ class ComputerUseServer:
                 echo["coord_space"] = "image"
                 if args.get("coord_mapping"):
                     echo["coord_mapping"] = args["coord_mapping"]
-            if path_pts:
-                inject_drag = lambda: input_mod.drag(
-                    (frm[0], frm[1]), (to[0], to[1]), duration, button, path=path_pts
-                )
-            else:
-                inject_drag = lambda: input_mod.drag((frm[0], frm[1]), (to[0], to[1]), duration, button)
+            drag_meta: dict = {}
+
+            def inject_drag():
+                check, armed = self._interrupt_check()
+                kwargs = {"should_stop": check} if armed else {}
+                if path_pts:
+                    result = input_mod.drag(
+                        (frm[0], frm[1]), (to[0], to[1]), duration, button, path=path_pts, **kwargs
+                    )
+                else:
+                    result = input_mod.drag(
+                        (frm[0], frm[1]), (to[0], to[1]), duration, button, **kwargs
+                    )
+                if isinstance(result, dict):
+                    sent = int(result.get("steps_sent", 0) or 0)
+                    drag_meta["steps_sent"] = sent
+                    if result.get("interrupted"):
+                        drag_meta["interrupted"] = "user-input"
+                        drag_meta["steps_sent_before_interrupt"] = sent
+
             envelope = self._mutate(
                 action="drag",
                 args_echo=echo,
@@ -4034,6 +4581,8 @@ class ComputerUseServer:
                 elevation_xy=(frm[0], frm[1]),
                 target_window=target_window,
                 redact_from=args,
+                inject_meta=drag_meta,
+                cursor_final_xy=(to[0], to[1]),
             )
         else:  # pragma: no cover - the shared _mutate block and TOOL_SPECS are kept in sync
             raise ToolFailure(f"unhandled tool: {name}")
