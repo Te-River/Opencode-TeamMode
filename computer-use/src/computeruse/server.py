@@ -16,6 +16,7 @@ carry `refused` and no `verdict`, because a refusal did not measure anything.
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -26,7 +27,7 @@ import time
 import traceback
 from datetime import datetime
 
-from . import SERVER_NAME, __version__, audit as audit_mod, capture, diff, dpi, indicator as indicator_mod, input as input_mod, safety, session as session_mod
+from . import SERVER_NAME, __version__, audit as audit_mod, capture, diff, dpi, indicator as indicator_mod, input as input_mod, safety, session as session_mod, uia as uia_mod
 
 DEFAULT_BUDGET = 0
 DEFAULT_TTL_DAYS = 7
@@ -373,6 +374,43 @@ TOOL_SPECS: list[dict] = [
         ),
         "inputSchema": {"type": _OBJECT, "additionalProperties": False, "properties": {}},
     },
+    {
+        "name": "inspect",
+        "description": (
+            "Read-only UIA accessibility tree of a window (or a root_ref subtree): short refs (e1..), "
+            "roles, names, automation ids, capture-pixel rects, patterns and tree_sha1 for change "
+            "tracking. Password fields never return their value. Chromium/Electron may expose few "
+            "nodes (hint names the coordinate path). Never takes focus; no action budget."
+        ),
+        "inputSchema": {
+            "type": _OBJECT,
+            "additionalProperties": False,
+            "properties": {
+                "max_depth": {"type": "integer", "minimum": 0, "maximum": 16, "default": 6},
+                "max_nodes": {"type": "integer", "minimum": 1, "maximum": 500, "default": 80},
+                "control_types": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 40},
+                    "maxItems": 24,
+                    "description": "only return nodes whose role is one of these (e.g. ['Button','Edit'])",
+                },
+                "include_offscreen": {"type": "boolean", "default": False},
+                "root_ref": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "description": "inspect inside this ref's subtree instead of the window root (from a truncated inspect)",
+                },
+                "annotate": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "draw SoM-style ref annotations on the attached image copy",
+                },
+                "include_image": {"type": "boolean", "default": False},
+                "max_width": {"type": "integer", "minimum": 320, "maximum": 3840, "default": 1280},
+            },
+        },
+    },
 ]
 
 # =========================================================================
@@ -458,6 +496,7 @@ _WINDOW_DESCRIPTION_OVERRIDES = {
     "wait": "the window to wait for (case-insensitive title substring); it implies the polling path",
     "move": "accepted and IGNORED — move targets x/y and never focuses",
     "focus_window": "used as the target title when title is omitted; this tool focuses that window itself",
+    "inspect": "locate the top-level window whose title contains this substring for the UIA root; reading never takes focus",
 }
 for _name, _description in _WINDOW_DESCRIPTION_OVERRIDES.items():
     next(_t for _t in TOOL_SPECS if _t["name"] == _name)["inputSchema"]["properties"]["window"]["description"] = _description
@@ -641,6 +680,43 @@ def _list_row(win: dict, foreground_hwnd: int = 0) -> dict:
     return row
 
 
+def _annotate_nodes(image, nodes, origin_x: int = 0, origin_y: int = 0):
+    """SoM-style annotated copy of an inspect image (best effort; never raises)."""
+    try:
+        from PIL import ImageDraw
+
+        canvas = image.copy().convert("RGB")
+        draw = ImageDraw.Draw(canvas)
+        width, height = canvas.size
+        for node in nodes or ():
+            rect = node.get("rect")
+            ref = node.get("ref")
+            if not rect or len(rect) != 4:
+                continue
+            try:
+                left = int(rect[0]) - int(origin_x)
+                top = int(rect[1]) - int(origin_y)
+                right = int(rect[2]) - int(origin_x)
+                bottom = int(rect[3]) - int(origin_y)
+            except Exception:
+                continue
+            if right <= 0 or bottom <= 0 or left >= width or top >= height or right <= left or bottom <= top:
+                continue
+            left = max(0, min(width - 1, left))
+            top = max(0, min(height - 1, top))
+            right = max(left + 1, min(width - 1, right))
+            bottom = max(top + 1, min(height - 1, bottom))
+            try:
+                draw.rectangle([left, top, right, bottom], outline=(255, 0, 200), width=1)
+                if ref:
+                    draw.text((left + 2, top + 1), str(ref), fill=(255, 0, 200))
+            except Exception:
+                continue
+        return canvas
+    except Exception:
+        return image
+
+
 # =========================================================================
 # Server
 # =========================================================================
@@ -718,6 +794,9 @@ class ComputerUseServer:
         self._lifecycle_lock = threading.Lock()
         self._timer_thread: threading.Thread | None = None
         self._timer_stop: threading.Event | None = None
+        # Session-scoped UIA ref map (ref "e12" -> RuntimeId + hwnd) shared across
+        # inspect calls so `root_ref` can name a container from an earlier snapshot.
+        self._uia_refs = uia_mod.RefMap()
 
     # -- runtime init ------------------------------------------------------
     def _ensure_runtime(self) -> None:
@@ -763,6 +842,14 @@ class ComputerUseServer:
                 close_filter()
             except Exception:
                 pass
+        try:
+            self._uia_refs.clear()
+        except Exception:
+            pass
+        try:
+            uia_mod.reset_default_worker()
+        except Exception:
+            pass
         self.panic.stop()
         sweep = self.audit.sweep()
         snap = self.images.snapshot()
@@ -1404,6 +1491,189 @@ class ComputerUseServer:
         if probe_errors:
             text["probe_errors"] = probe_errors
         return {"content": [{"type": "text", "text": _one_line(text)}], "isError": False}
+
+    # -- inspect (READ-ONLY UIA tree) --------------------------------------
+    def _inspect(self, args: dict) -> dict:
+        started = time.perf_counter()
+        max_depth = int(args.get("max_depth", uia_mod.DEFAULT_MAX_DEPTH))
+        max_nodes = int(args.get("max_nodes", uia_mod.DEFAULT_MAX_NODES))
+        control_types = args.get("control_types")
+        include_offscreen = bool(args.get("include_offscreen", False))
+        root_ref = args.get("root_ref")
+        annotate = bool(args.get("annotate", False))
+        include_image = bool(args.get("include_image", False))
+        max_width = int(args.get("max_width", 1280))
+
+        if root_ref:
+            # root_ref names the window via its own ref entry; ignore `window:`
+            # and the foreground window completely.
+            entry = self._uia_refs.get(str(root_ref))
+            if entry is None:
+                raise ToolFailure(
+                    f"root_ref not found: {root_ref}. Call inspect again to refresh refs."
+                )
+            ref_hwnd = int(entry.get("hwnd") or 0)
+            win = None
+            if ref_hwnd:
+                try:
+                    win = input_mod.describe_window(ref_hwnd)
+                except Exception:
+                    win = None
+            if not win:
+                win = {"hwnd": ref_hwnd, "title": "", "process": "", "pid": 0, "rect": None}
+        elif args.get("window"):
+            win = _resolve_window(str(args["window"]), exclude_hwnds=self._own_overlay_hwnds())
+        else:
+            win = input_mod.foreground_window()
+            own = self._own_overlay_hwnds()
+            if win and int(win.get("hwnd") or 0) in own:
+                # The foreground window is one of OUR overlays (e.g. the session
+                # filter): fall back to the first visible non-own window.
+                try:
+                    rows = input_mod.visible_windows(limit=16)
+                except Exception:
+                    rows = []
+                non_own = [w for w in rows if int(w.get("hwnd") or 0) not in own]
+                win = non_own[0] if non_own else None
+        if not win or not int(win.get("hwnd") or 0):
+            raise ToolFailure(
+                "inspect: no target window — pass window: (a title substring) or focus a window"
+            )
+        hwnd = int(win["hwnd"])
+        title = str(win.get("title") or "")
+        rect = win.get("rect")
+        window_region = None
+        if rect and len(rect) == 4 and int(rect[2]) > int(rect[0]) and int(rect[3]) > int(rect[1]):
+            window_region = [int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])]
+        vs = capture.virtual_screen()
+        capture_origin = [int(vs["x"]), int(vs["y"])]
+        capture_size = [int(vs["w"]), int(vs["h"])]
+
+        cancel_event = getattr(self.session, "stop_event", None)
+        try:
+            payload = uia_mod.inspect_window(
+                {"hwnd": hwnd, "process": win.get("process")},
+                max_depth=max_depth,
+                max_nodes=max_nodes,
+                control_types=control_types,
+                include_offscreen=include_offscreen,
+                root_ref=root_ref,
+                ref_map=self._uia_refs,
+                cancel_event=cancel_event,
+            )
+        except uia_mod.UiaRefNotFound as exc:
+            raise ToolFailure(
+                f"root_ref not found: {exc}. Call inspect again to refresh refs."
+            ) from exc
+
+        nodes = payload.get("nodes") or []
+        action_id = self.audit.next_action_id()
+        attached_size = None
+        image_detail = None
+        image_part = None
+        image_omitted = None
+        image_omitted_reason = None
+        png_path = None
+        capture_clean = True
+        capture_reason = None
+        if include_image or annotate:
+            frame, image, clean, reason = self._shot(window_region, None)
+            capture_clean = bool(clean)
+            capture_reason = reason
+            capture_origin = [int(frame.left), int(frame.top)]
+            capture_size = [int(frame.width), int(frame.height)]
+            target_image = _annotate_nodes(image, nodes, frame.left, frame.top) if annotate else image
+            png_path = self.audit.save_shot(target_image, action_id)
+            # attach ONLY when the caller asked for include_image; annotate alone
+            # still saves the annotated PNG (path) but rides no JPEG.
+            if include_image:
+                data, detail = encode_jpeg(target_image, max_width)
+                if data is None:
+                    image_omitted = f"超过 {IMAGE_MAX_BYTES} 字节，用 read 打开 path"
+                    image_omitted_reason = "too-large"
+                else:
+                    attached_sha = hashlib.sha1(data).hexdigest()
+                    key = self._attach_key(frame, None, max_width) + ("|annotate" if annotate else "")
+                    if self.images.is_repeat(key, attached_sha):
+                        self.images.note_deduped()
+                        image_omitted = note_repeat_frame(attached_sha)
+                        image_omitted_reason = "repeat-frame"
+                    elif not self.images.affordable(len(data)):
+                        self.images.note_budget_skip()
+                        image_omitted = note_image_budget(self.images, len(data))
+                        image_omitted_reason = "budget"
+                    else:
+                        self.images.note_attached(key, attached_sha, len(data))
+                        attached_size = [int(detail["width"]), int(detail["height"])]
+                        image_detail = detail
+                        image_part = {
+                            "type": "image",
+                            "data": base64.b64encode(data).decode("ascii"),
+                            "mimeType": "image/jpeg",
+                        }
+
+        coord_map = uia_mod.build_coord_map(capture_origin, capture_size, attached_size)
+        payload["coord_map"] = coord_map
+        duration_ms = int(round((time.perf_counter() - started) * 1000))
+        title_fp = audit_mod.fingerprint(title)
+        audit_info = self.audit.append(
+            {
+                "ts": datetime.now().isoformat(timespec="milliseconds"),
+                "action_id": action_id,
+                "action": "inspect",
+                "args_echo": audit_mod.redact_args("inspect", args),
+                "hwnd": hwnd,
+                "window_title_len": title_fp["len"],
+                "window_title_sha1_8": title_fp["sha1_8"],
+                "node_count": int(payload.get("nodes_returned") or len(nodes)),
+                "ref_count": int(payload.get("ref_count") or 0),
+                "truncated": bool(payload.get("truncated")),
+                "tree_sha1": payload.get("tree_sha1"),
+                "uia_available": bool(payload.get("uia_available")),
+                "duration_ms": duration_ms,
+                "budget_used": self.budget.snapshot()["used"],
+            }
+        )
+        text = {
+            "ok": True,
+            "action_id": action_id,
+            "action": "inspect",
+            "source": payload.get("source", "uia"),
+            "uia_available": bool(payload.get("uia_available")),
+            "root_hwnd": hwnd,
+            "window": _focus_row(win),
+            "tree_sha1": payload.get("tree_sha1"),
+            "ref_count": payload.get("ref_count"),
+            "nodes_returned": payload.get("nodes_returned"),
+            "truncated": bool(payload.get("truncated")),
+            "nodes": nodes,
+            "coord_map": coord_map,
+            "path": png_path,
+            "image": image_detail,
+            "args_echo": audit_mod.redact_args("inspect", args),
+            "budget": self._budget_block(),
+            "duration_ms": duration_ms,
+            "audit": audit_info,
+            "hint": payload.get("hint"),
+        }
+        if payload.get("truncated_root_refs") is not None:
+            text["truncated_root_refs"] = payload.get("truncated_root_refs")
+        if payload.get("reason"):
+            text["reason"] = payload["reason"]
+        if payload.get("error"):
+            text["error"] = payload["error"]
+        if image_omitted is not None:
+            text["image_omitted"] = image_omitted
+            text["image_omitted_reason"] = image_omitted_reason
+        if annotate:
+            text["annotated"] = True
+        if not capture_clean:
+            text["capture_contaminated"] = True
+            text["capture_reason"] = capture_reason
+        content = [{"type": "text", "text": _one_line(text)}]
+        if image_part is not None:
+            content.append(image_part)
+        return {"content": content, "isError": False}
 
     def _indicator_banner_hwnd(self) -> int:
         """The pulse indicator's banner (or first overlay) HWND, for filter Z-order."""
@@ -2078,6 +2348,10 @@ class ComputerUseServer:
                 lease.release()
             self.audit.rotate_session(sess.session_seq)
             self.images.reset_for_new_session(sess.session_seq)
+            try:
+                self._uia_refs.clear()
+            except Exception:
+                pass
             sess.exec_mode_effective = "coexist"
             sess.execution_backend = "local"
             sess.fallback_applied = None
@@ -2502,6 +2776,8 @@ class ComputerUseServer:
             return self._list_windows(args)
         if name == "wait":
             return self._wait(args)
+        if name == "inspect":
+            return self._inspect(args)
         if name == "move":
             return self._move(args)
         if name == "focus_window":

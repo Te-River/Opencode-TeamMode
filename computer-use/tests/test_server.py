@@ -38,7 +38,7 @@ def test_current_tools_with_the_designed_names():
     names = [t["name"] for t in TOOL_SPECS]
     assert names == [
         "start", "stop", "screenshot", "click", "type_text", "key", "scroll", "drag",
-        "list_windows", "focus_window", "move", "wait", "control_status",
+        "list_windows", "focus_window", "move", "wait", "control_status", "inspect",
     ]
     assert len(names) == len(TOOL_SPECS)
 

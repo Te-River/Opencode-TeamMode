@@ -20,6 +20,7 @@ name = "computeruse-mcp"
 version = "0.0.9"
 source = { editable = "." }
 dependencies = [
+    { name = "comtypes" },
     { name = "mss" },
     { name = "pillow", version = "12.3.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "pillow", version = "13.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
@@ -32,12 +33,22 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "comtypes", specifier = ">=1.4,<2" },
     { name = "mss", specifier = ">=9" },
     { name = "pillow", specifier = ">=10" },
 ]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "comtypes"
+version = "1.5.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f4/22/9513b041bbac70e0690a64dbb498996c7be746adf5ed9c3fb688ed45d96c/comtypes-1.5.1.tar.gz", hash = "sha256:b0dad7f2e0d3112d0d0482b36070a994ecf78888f1aa57766cadad7cd90fb2c0", size = 324266, upload-time = "2026-12-23T13:45:37.041Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2b/ea/5f07655b0001329174cb335eb57b6dc6b408c4a82c394f41539bdb618bb6/comtypes-1.5.1-py3-none-any.whl", hash = "sha256:364728c248bab2e5306739b008cebd203fc4d8293c5e3fc70d418e72a6c51be7", size = 364178, upload-time = "2026-12-23T13:45:36.13Z" },
+]
 
 [[package]]
 name = "exceptiongroup"

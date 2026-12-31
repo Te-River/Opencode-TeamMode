@@ -49,6 +49,7 @@ MINIMAL_ARGS = {
     "move": {"x": 5, "y": 6},
     "wait": {"ms": 0},
     "control_status": {},
+    "inspect": {},
 }
 CURRENT_NON_LC = sorted({t["name"] for t in TOOL_SPECS} - LIFECYCLE)
 

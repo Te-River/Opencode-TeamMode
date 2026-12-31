@@ -330,14 +330,17 @@ def run_selftest(
     filter_probe: bool = False,
     filter_style: str | None = None,
 ) -> tuple[dict, int]:
-    from . import capture, dpi
+    from . import capture, dpi, uia as uia_mod
 
     report = dpi.dpi_report()
     versions = _versions()
+    uia_info = uia_mod.availability_probe()
     payload: dict = {
         "server": SERVER_NAME,
         "version": __version__,
         "runtime": versions,
+        "uia_available": uia_info["uia_available"],
+        "uia_reason": uia_info["uia_reason"],
         "dpi_aware": report["dpi_aware"],
         "dpi_method": report["method"],
         "dpi_error": report["error"],
@@ -405,6 +408,10 @@ def _print_selftest_text(payload: dict) -> None:
     else:
         print(f"virtual_screen: unavailable ({payload.get('screen_error')})")
     print(f"monitors: {len(payload.get('monitors') or [])}")
+    print(
+        f"uia_available: {'true' if payload.get('uia_available') else 'false'} "
+        f"reason={payload.get('uia_reason')}"
+    )
     if payload.get("capture"):
         cap = payload["capture"]
         if "error" in cap:
