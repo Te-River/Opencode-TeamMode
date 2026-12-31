@@ -299,6 +299,52 @@ def test_monitor_records_only_physical_events_and_self_heals():
     assert mon.snapshot()["physical_buttons_down"] == 0
 
 
+def test_pump_early_exit_still_unhooks_both_hooks(monkeypatch):
+    if not native_input.IS_WINDOWS:
+        pytest.skip("ll hooks are Windows-only")
+    unhooked, msg_calls = [], []
+
+    class _U32:
+        @staticmethod
+        def PeekMessageW(*a):
+            return 0
+
+        @staticmethod
+        def SetWindowsHookExW(kind, proc, hmod, tid):
+            return 101 if kind == native_input.WH_KEYBOARD_LL else 202
+
+        @staticmethod
+        def UnhookWindowsHookEx(handle):
+            unhooked.append(int(handle))
+            return 1
+
+        @staticmethod
+        def GetMessageW(*a):
+            msg_calls.append(1)
+            return 0
+
+        @staticmethod
+        def CallNextHookEx(*a):
+            return 0
+
+    class _K32:
+        @staticmethod
+        def GetCurrentThreadId():
+            return 77
+
+        @staticmethod
+        def GetModuleHandleW(_arg):
+            return 0
+
+    monkeypatch.setattr(native_input, "_win_libs", lambda: (_U32(), _K32()))
+    mon = native_input.PhysicalInputMonitor()
+    mon._stop.set()  # stop() raced start(): the pump must exit AND unhook
+    mon._pump()
+    assert sorted(unhooked) == [101, 202], "early exit leaked installed LL hooks"
+    assert msg_calls == []
+    assert mon.snapshot()["armed"] is False
+
+
 def test_monitor_start_failure_reports_unarmed(monkeypatch):
     def boom():
         raise RuntimeError("user32 unavailable")

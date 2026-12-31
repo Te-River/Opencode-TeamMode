@@ -131,6 +131,55 @@ _FINGERPRINT_FIELDS = TITLE_FIELDS + ("label",)
 _HIDDEN_FIELDS = ("text",) + _FINGERPRINT_FIELDS
 
 
+def _redact_expect_after(value) -> dict:
+    """Audit-safe echo of `expect_after` (P2-B).
+
+    Title needles and element names keep only length + sha1_8; an
+    `element_value.equals` string is never stored, only `equals_len` and
+    `equals_sha1_8`.  Idempotent: an already-sanitized block passes through.
+    """
+    if not isinstance(value, dict):
+        return {}
+    out: dict = {}
+    for key in ("window_title_contains", "foreground_title_contains"):
+        if key in value:
+            fp = fingerprint(value.get(key))
+            out[f"{key}_len"] = fp["len"]
+            out[f"{key}_sha1_8"] = fp["sha1_8"]
+        elif f"{key}_len" in value:
+            out[f"{key}_len"] = value.get(f"{key}_len")
+            out[f"{key}_sha1_8"] = value.get(f"{key}_sha1_8")
+    exists = value.get("element_exists")
+    if isinstance(exists, dict):
+        sanitized: dict = {}
+        if "ref" in exists:
+            sanitized["ref"] = _truncate(exists.get("ref"))
+        if "role" in exists:
+            sanitized["role"] = _truncate(exists.get("role"))
+        if "name" in exists:
+            fp = fingerprint(exists.get("name"))
+            sanitized["name_len"] = fp["len"]
+            sanitized["name_sha1_8"] = fp["sha1_8"]
+        elif "name_len" in exists:
+            sanitized["name_len"] = exists.get("name_len")
+            sanitized["name_sha1_8"] = exists.get("name_sha1_8")
+        out["element_exists"] = sanitized
+    elem_value = value.get("element_value")
+    if isinstance(elem_value, dict):
+        sanitized = {}
+        if "ref" in elem_value:
+            sanitized["ref"] = _truncate(elem_value.get("ref"))
+        if "equals" in elem_value:
+            text = "" if elem_value.get("equals") is None else str(elem_value.get("equals"))
+            sanitized["equals_len"] = len(text)
+            sanitized["equals_sha1_8"] = sha1_8(text)
+        elif "equals_len" in elem_value:
+            sanitized["equals_len"] = elem_value.get("equals_len")
+            sanitized["equals_sha1_8"] = elem_value.get("equals_sha1_8")
+        out["element_value"] = sanitized
+    return out
+
+
 def redact_args(action: str, args: dict) -> dict:
     """The audit-safe echo of a tool's arguments.
 
@@ -144,6 +193,8 @@ def redact_args(action: str, args: dict) -> dict:
     """
     args = dict(args or {})
     safe = {k: _truncate(v) for k, v in args.items() if k not in _HIDDEN_FIELDS}
+    if "expect_after" in args:
+        safe["expect_after"] = _redact_expect_after(args.get("expect_after"))
     for field in _FINGERPRINT_FIELDS:
         if field in args:
             fp = fingerprint(args.get(field))

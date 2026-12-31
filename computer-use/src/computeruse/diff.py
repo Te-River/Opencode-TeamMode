@@ -32,6 +32,8 @@ from PIL import Image, ImageChops
 DOWNSCALE = 4
 CHANNEL_THRESHOLD = 8
 MIN_VISIBLE_PCT = 0.01
+REGION_GRID = 16
+REGION_TOP_K = 5
 
 try:  # Pillow >= 9.1
     _BOX = Image.Resampling.BOX
@@ -83,6 +85,96 @@ def verdict(changed_pixels_pct: float, floor: float | None = None) -> str:
     """
     threshold = MIN_VISIBLE_PCT if floor is None else max(MIN_VISIBLE_PCT, round(float(floor), 2))
     return "changed" if round(float(changed_pixels_pct), 2) >= threshold else "no-observable-change"
+
+
+def changed_regions(
+    before: Image.Image,
+    after: Image.Image,
+    *,
+    grid: int = REGION_GRID,
+    top_k: int = REGION_TOP_K,
+    channel_threshold: int = CHANNEL_THRESHOLD,
+) -> list[dict]:
+    """Cluster changed cells of a `grid` x `grid` diff into at most `top_k` rects.
+
+    Runs on the RAW before/after frames (not the JPEGs saved to disk) so small
+    changes survive.  Each cell counts pixels whose greyscale difference is
+    above `channel_threshold`; non-empty cells are grouped by 8-connectivity
+    into components, each component becomes:
+
+        {"rect": [left, top, right, bottom], "changed_pct": float}
+
+    where `changed_pct` is the share of the region's own rect that changed
+    (2 decimals).  Regions are ranked by changed pixel count (largest first),
+    ties by position, and truncated to `top_k`.  No changed cells -> `[]`.
+    """
+    grid = max(1, int(grid))
+    top_k = max(0, int(top_k))
+    if top_k == 0:
+        return []
+    w, h = before.size
+    if w <= 0 or h <= 0:
+        return []
+    ga = before.convert("L")
+    gb = after.convert("L")
+    if gb.size != ga.size:
+        gb = gb.resize(ga.size, _BOX)
+    mask = ImageChops.difference(ga, gb).point(
+        lambda value: 255 if value > channel_threshold else 0
+    )
+    cols = max(1, min(grid, w))
+    rows = max(1, min(grid, h))
+    x_edges = [(c * w) // cols for c in range(cols + 1)]
+    y_edges = [(r * h) // rows for r in range(rows + 1)]
+    counts = [[0] * cols for _ in range(rows)]
+    for r in range(rows):
+        top, bottom = y_edges[r], y_edges[r + 1]
+        if bottom <= top:
+            continue
+        for c in range(cols):
+            left, right = x_edges[c], x_edges[c + 1]
+            if right <= left:
+                continue
+            cell = mask.crop((left, top, right, bottom))
+            counts[r][c] = int(cell.histogram()[255])
+
+    visited = [[False] * cols for _ in range(rows)]
+    regions: list[dict] = []
+    for r0 in range(rows):
+        for c0 in range(cols):
+            if counts[r0][c0] <= 0 or visited[r0][c0]:
+                continue
+            stack = [(r0, c0)]
+            visited[r0][c0] = True
+            cells: list[tuple[int, int]] = []
+            while stack:
+                r, c = stack.pop()
+                cells.append((r, c))
+                for dr in (-1, 0, 1):
+                    for dc in (-1, 0, 1):
+                        if dr == 0 and dc == 0:
+                            continue
+                        nr, nc = r + dr, c + dc
+                        if 0 <= nr < rows and 0 <= nc < cols and not visited[nr][nc]:
+                            if counts[nr][nc] > 0:
+                                visited[nr][nc] = True
+                                stack.append((nr, nc))
+            min_r = min(cell[0] for cell in cells)
+            max_r = max(cell[0] for cell in cells)
+            min_c = min(cell[1] for cell in cells)
+            max_c = max(cell[1] for cell in cells)
+            rect = [x_edges[min_c], y_edges[min_r], x_edges[max_c + 1], y_edges[max_r + 1]]
+            area = (rect[2] - rect[0]) * (rect[3] - rect[1])
+            changed = sum(counts[cell[0]][cell[1]] for cell in cells)
+            pct = round(changed * 100.0 / area, 2) if area > 0 else 0.0
+            regions.append(
+                {"rect": rect, "changed_pct": pct, "_changed": int(changed)}
+            )
+    regions.sort(key=lambda item: (-item["_changed"], item["rect"][0], item["rect"][1]))
+    trimmed = regions[:top_k]
+    for item in trimmed:
+        item.pop("_changed", None)
+    return trimmed
 
 
 def is_black(image: Image.Image, *, threshold: int = 6) -> bool:

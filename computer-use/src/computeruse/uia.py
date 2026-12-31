@@ -2283,11 +2283,15 @@ def _check_deadline(deadline: float, cancel_event, abandon_event, where: str) ->
         raise UiaTimeout(where)
 
 
-def _find_runtime_id(uia, root, target_runtime: tuple, cache, condition, deadline, cancel_event,
-                     abandon_event=None):
-    """Locate an element by RuntimeId in the window's raw view (bounded DFS)."""
+def _find_runtime_id_checked(uia, root, target_runtime: tuple, cache, condition, deadline,
+                             cancel_event, abandon_event=None):
+    """`(element | None, incomplete)`: bounded DFS by RuntimeId.
+
+    `incomplete=True` means the scan hit its visit cap before exhausting the
+    tree — "not found" then does not mean "does not exist".
+    """
     if not target_runtime:
-        return None
+        return None, False
     stack = [root]
     visited = 0
     while stack:
@@ -2295,9 +2299,9 @@ def _find_runtime_id(uia, root, target_runtime: tuple, cache, condition, deadlin
         element = stack.pop()
         visited += 1
         if visited > 4000:
-            return None
+            return None, True
         if _element_runtime_id(element) == tuple(target_runtime):
-            return element
+            return element, False
         try:
             children = element.FindAllBuildCache(TREE_SCOPE_CHILDREN, condition, cache)
             count = int(children.Length)
@@ -2310,7 +2314,16 @@ def _find_runtime_id(uia, root, target_runtime: tuple, cache, condition, deadlin
                 child = None
             if child is not None:
                 stack.append(child)
-    return None
+    return None, False
+
+
+def _find_runtime_id(uia, root, target_runtime: tuple, cache, condition, deadline, cancel_event,
+                     abandon_event=None):
+    """Locate an element by RuntimeId in the window's raw view (bounded DFS)."""
+    element, _incomplete = _find_runtime_id_checked(
+        uia, root, target_runtime, cache, condition, deadline, cancel_event, abandon_event
+    )
+    return element
 
 
 def _walk_cache(uia):
@@ -2990,6 +3003,240 @@ def read_element_after(
     return _run_action_on_worker(
         run, timeout_ms=timeout_ms, cancel_event=cancel_event, worker=worker
     )
+
+
+def probe_runtime_alive(
+    window_info: dict | None,
+    ref_entry: dict | None,
+    *,
+    timeout_ms: int | None = None,
+    cancel_event=None,
+    worker: UiaWorker | None = None,
+) -> dict:
+    """P2-B postcondition probe: is this ref's RuntimeId still alive in its window?
+
+    Returns `{uia_available, found: bool|None, reason}`.  UIA unavailable or a
+    timeout yields `found: None` (the caller must report `unknown`, never `pass`).
+    """
+    hwnd = int((window_info or {}).get("hwnd") or 0)
+    runtime_id = tuple((ref_entry or {}).get("runtime_id") or ())
+    if not hwnd or not runtime_id:
+        return {"uia_available": True, "found": False, "reason": "ref-missing-runtime-id"}
+
+    def run(uia, deadline, abandon):
+        cache, condition = _walk_cache(uia)
+        try:
+            root = uia.ElementFromHandle(int(hwnd))
+        except Exception as exc:
+            raise UiaUnavailable(
+                f"ElementFromHandle failed: {type(exc).__name__}"
+            ) from exc
+        if root is None:
+            return {"found": False, "incomplete": False}
+        element, incomplete = _find_runtime_id_checked(
+            uia, root, runtime_id, cache, condition, deadline, cancel_event, abandon
+        )
+        if element is not None:
+            return {"found": True, "incomplete": False}
+        if incomplete:
+            return {"found": None, "incomplete": True}
+        return {"found": False, "incomplete": False}
+
+    try:
+        res = _run_action_on_worker(
+            run, timeout_ms=timeout_ms, cancel_event=cancel_event, worker=worker
+        )
+    except UiaTimeout:
+        return {"uia_available": False, "found": None, "reason": "uia-timeout"}
+    except UiaUnavailable as exc:
+        return {"uia_available": False, "found": None, "reason": str(exc)}
+    except Exception as exc:
+        return {
+            "uia_available": False,
+            "found": None,
+            "reason": f"{type(exc).__name__}: {exc}",
+        }
+    res = res or {}
+    if res.get("incomplete") and res.get("found") is None:
+        return {"uia_available": True, "found": None, "reason": "search-incomplete"}
+    return {
+        "uia_available": True,
+        "found": bool(res.get("found")),
+        "reason": None,
+    }
+
+
+def find_elements(
+    window_info: dict | None,
+    *,
+    role: str | None = None,
+    name: str | None = None,
+    max_nodes: int = MAX_NODES_LIMIT,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    include_offscreen: bool = True,
+    timeout_ms: int | None = None,
+    cancel_event=None,
+    worker: UiaWorker | None = None,
+) -> dict:
+    """P2-B postcondition probe: bounded UIA search for `role` / `name` matches.
+
+    `role` compares case-insensitively with the control-type name ("Button");
+    `name` compares case-insensitively with the element Name (exact match).
+    Returns `{uia_available, found: bool|None, count, truncated, reason}`;
+    degraded/timeout -> `found: None`.
+    """
+    window_info = window_info or {}
+    hwnd = int(window_info.get("hwnd") or 0)
+    if not hwnd:
+        return {
+            "uia_available": False, "found": None, "count": 0, "reason": "no-window",
+        }
+    role_key = str(role).casefold() if role else None
+    name_key = str(name).casefold() if name else None
+    max_nodes = max(1, min(MAX_NODES_LIMIT, int(max_nodes)))
+    max_depth = max(0, min(MAX_DEPTH_LIMIT, int(max_depth)))
+
+    def run(uia, deadline, abandon):
+        raw = _walk_com(
+            uia,
+            hwnd,
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+            include_offscreen=include_offscreen,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            abandon_event=abandon,
+            read_values=False,
+        )
+        count = 0
+        for node in raw.get("nodes", []):
+            if (
+                role_key is not None
+                and control_type_name(node.get("control_type")).casefold() != role_key
+            ):
+                continue
+            if (
+                name_key is not None
+                and str(node.get("name") or "").casefold() != name_key
+            ):
+                continue
+            count += 1
+        return {"count": count, "truncated": bool(raw.get("truncated", False))}
+
+    try:
+        res = _run_action_on_worker(
+            run, timeout_ms=timeout_ms, cancel_event=cancel_event, worker=worker
+        )
+    except UiaTimeout:
+        return {
+            "uia_available": False, "found": None, "count": 0, "reason": "uia-timeout",
+        }
+    except UiaUnavailable as exc:
+        return {
+            "uia_available": False, "found": None, "count": 0, "reason": str(exc),
+        }
+    except Exception as exc:
+        return {
+            "uia_available": False,
+            "found": None,
+            "count": 0,
+            "reason": f"{type(exc).__name__}: {exc}",
+        }
+    res = res or {}
+    count = int(res.get("count") or 0)
+    return {
+        "uia_available": True,
+        "found": count > 0,
+        "count": count,
+        "truncated": bool(res.get("truncated", False)),
+        "reason": None,
+    }
+
+
+def read_element_value(
+    window_info: dict | None,
+    ref_entry: dict | None,
+    *,
+    password_process: bool = False,
+    timeout_ms: int | None = None,
+    cancel_event=None,
+    worker: UiaWorker | None = None,
+) -> dict:
+    """P2-B postcondition probe: read the live ValuePattern value for comparison.
+
+    Password iron law: a password field (`CurrentIsPassword`, fail-closed) or a
+    password-manager process returns `is_password: True`, `available: False`
+    and `value: None` — the value is never read.  Any failure to read returns
+    `available: False` with a reason; never raises.
+    """
+    hwnd = int((window_info or {}).get("hwnd") or 0)
+    runtime_id = tuple((ref_entry or {}).get("runtime_id") or ())
+    if not hwnd or not runtime_id:
+        return {
+            "uia_available": True,
+            "available": False,
+            "is_password": None,
+            "value": None,
+            "reason": "ref-missing-runtime-id",
+        }
+
+    def run(uia, deadline, abandon):
+        element = _locate_live_element(uia, hwnd, runtime_id, deadline, cancel_event, abandon)
+        if element is None:
+            return {
+                "available": False, "is_password": None, "value": None,
+                "reason": "element-not-found",
+            }
+        state = _live_state(element)
+        if bool(state.get("is_password", True)) or password_process:
+            return {
+                "available": False, "is_password": True, "value": None,
+                "reason": "password-field",
+            }
+        pattern = _fetch_patterns(element, ("value",)).get("value")
+        if pattern is None:
+            return {
+                "available": False, "is_password": False, "value": None,
+                "reason": "no-value-pattern",
+            }
+        raw = _safe_attr(pattern, "CurrentValue", None)
+        if not isinstance(raw, str):
+            return {
+                "available": False, "is_password": False, "value": None,
+                "reason": "value-unreadable",
+            }
+        return {"available": True, "is_password": False, "value": raw, "reason": None}
+
+    try:
+        res = _run_action_on_worker(
+            run, timeout_ms=timeout_ms, cancel_event=cancel_event, worker=worker
+        )
+    except UiaTimeout:
+        return {
+            "uia_available": False, "available": False, "is_password": None,
+            "value": None, "reason": "uia-timeout",
+        }
+    except UiaUnavailable as exc:
+        return {
+            "uia_available": False, "available": False, "is_password": None,
+            "value": None, "reason": str(exc),
+        }
+    except Exception as exc:
+        return {
+            "uia_available": False,
+            "available": False,
+            "is_password": None,
+            "value": None,
+            "reason": f"{type(exc).__name__}: {exc}",
+        }
+    res = res or {}
+    return {
+        "uia_available": True,
+        "available": bool(res.get("available")),
+        "is_password": res.get("is_password"),
+        "value": res.get("value"),
+        "reason": res.get("reason"),
+    }
 
 
 def scroll_element_into_view(

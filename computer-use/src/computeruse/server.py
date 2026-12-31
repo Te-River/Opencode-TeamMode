@@ -21,13 +21,14 @@ import io
 import json
 import os
 import platform
+import copy
 import sys
 import threading
 import time
 import traceback
 from datetime import datetime
 
-from . import SERVER_NAME, __version__, audit as audit_mod, capture, capture_backend as capture_backend_mod, diff, dpi, indicator as indicator_mod, input as input_mod, native_input, safety, session as session_mod, uia as uia_mod
+from . import SERVER_NAME, __version__, audit as audit_mod, capture, capture_backend as capture_backend_mod, diff, dpi, indicator as indicator_mod, input as input_mod, native_input, postcondition as postcondition_mod, safety, session as session_mod, uia as uia_mod
 
 DEFAULT_BUDGET = 0
 DEFAULT_TTL_DAYS = 7
@@ -636,6 +637,56 @@ for _spec in TOOL_SPECS:
             "default": False,
             "description": "true = run the full preflight and answer would_do without injecting, focusing, or charging the budget",
         }
+
+# P2-B: structured postcondition, accepted by the 9 MUTATING tools only (the
+# READ_ONLY tools never carry it; `act` sub-step args validate against the same
+# schemas once P2-A lands).
+EXPECT_AFTER_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "description": (
+        "structured postcondition evaluated AFTER the action: "
+        "window_title_contains / foreground_title_contains / element_exists / element_value; "
+        "the reply reports postcondition pass|fail|unknown plus per-check evidence"
+    ),
+    "properties": {
+        "window_title_contains": {
+            "type": "string", "minLength": 1, "maxLength": 200,
+            "description": "a visible window title contains this substring after the action",
+        },
+        "foreground_title_contains": {
+            "type": "string", "minLength": 1, "maxLength": 200,
+            "description": "the foreground window title contains this substring after the action",
+        },
+        "element_exists": {
+            "type": "object",
+            "additionalProperties": False,
+            "description": (
+                "ref: verify that ref's RuntimeId is still alive; "
+                "role/name: search the current root window's UIA tree (role = control-type name, "
+                "name = exact element Name, both case-insensitive)"
+            ),
+            "properties": {
+                "role": {"type": "string", "minLength": 1, "maxLength": 64},
+                "name": {"type": "string", "minLength": 1, "maxLength": 200},
+                "ref": {"type": "string", "minLength": 1, "maxLength": 32},
+            },
+        },
+        "element_value": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["ref", "equals"],
+            "description": "the element's UIA ValuePattern value equals this string (password fields are unknown, never read)",
+            "properties": {
+                "ref": {"type": "string", "minLength": 1, "maxLength": 32},
+                "equals": {"type": "string", "maxLength": 4000},
+            },
+        },
+    },
+}
+for _spec in TOOL_SPECS:
+    if _spec["name"] in MUTATING:
+        _spec["inputSchema"]["properties"]["expect_after"] = copy.deepcopy(EXPECT_AFTER_SCHEMA)
 
 # The generic sentence above is true for click/type_text/key/scroll/drag and wrong
 # for every tool that must never focus, or that uses the argument as a target
@@ -1604,6 +1655,92 @@ class ComputerUseServer:
                 ))
         return None
 
+    def _postcondition_root_window(self, target_window: dict | None) -> dict:
+        hwnd = int((target_window or {}).get("hwnd") or 0)
+        if hwnd:
+            try:
+                info = input_mod.describe_window(hwnd) or {}
+            except Exception:
+                info = {}
+            if isinstance(info, dict) and info:
+                out = dict(info)
+                out.setdefault("hwnd", hwnd)
+                return out
+            return {"hwnd": hwnd}
+        try:
+            win = input_mod.foreground_window() or {}
+        except Exception:
+            win = {}
+        return win if isinstance(win, dict) else {}
+
+    def _evaluate_expect_after(
+        self, expect_after, target_window: dict | None
+    ) -> tuple[str, list[dict]]:
+        """P2-B: evaluate `expect_after` via postcondition probes (UIA may be unknown)."""
+        if not isinstance(expect_after, dict):
+            return postcondition_mod.evaluate(None, {})
+        try:
+            return self._evaluate_expect_after_probes(expect_after, target_window)
+        except Exception as exc:
+            # A probe/evaluator failure happens AFTER injection+budget; it may
+            # never escape `_mutate` — report unknown with the error name.
+            return "unknown", [
+                {
+                    "name": "expect_after",
+                    "ok": None,
+                    "evidence": {"error": type(exc).__name__},
+                }
+            ]
+
+    def _evaluate_expect_after_probes(
+        self, expect_after: dict, target_window: dict | None
+    ) -> tuple[str, list[dict]]:
+        root = self._postcondition_root_window(target_window)
+
+        def find_windows_fn(needle):
+            return input_mod.find_windows(needle, limit=8)
+
+        def foreground_fn():
+            return input_mod.foreground_window()
+
+        def probe_runtime_alive_fn(ref):
+            entry = self._uia_refs.get(str(ref))
+            if entry is None:
+                # A ref unknown to this session (cleared by start/stop) is NOT
+                # evidence the element is gone -> unknown, same as element_value.
+                return {"uia_available": True, "found": None, "reason": "unknown-ref"}
+            hwnd = int(entry.get("hwnd") or 0)
+            return uia_mod.probe_runtime_alive({"hwnd": hwnd}, dict(entry))
+
+        def find_elements_fn(role, name):
+            return uia_mod.find_elements(
+                root, role=role, name=name, include_offscreen=True
+            )
+
+        def read_element_value_fn(ref):
+            entry = self._uia_refs.get(str(ref))
+            if entry is None:
+                return {
+                    "uia_available": True,
+                    "available": False,
+                    "is_password": None,
+                    "value": None,
+                    "reason": "unknown-ref",
+                }
+            hwnd = int(entry.get("hwnd") or 0)
+            return uia_mod.read_element_value(
+                {"hwnd": hwnd}, dict(entry), password_process=self._uia_password_process(hwnd)
+            )
+
+        probes = {
+            "find_windows": find_windows_fn,
+            "foreground_window": foreground_fn,
+            "probe_runtime_alive": probe_runtime_alive_fn,
+            "find_elements": find_elements_fn,
+            "read_element_value": read_element_value_fn,
+        }
+        return postcondition_mod.evaluate(expect_after, probes)
+
     # -- the mutating pipeline --------------------------------------------
     def _pre_inject_refusal(self, action: str, args_echo: dict, pulse_xy, redact_from: dict | None = None) -> dict | None:
         """Last-moment recheck just before SendInput (caller holds `session._inject_lock`).
@@ -1648,6 +1785,7 @@ class ComputerUseServer:
         yield_gate: bool = True,
         inject_meta: dict | None = None,
         cursor_final_xy: tuple[int, int] | None = None,
+        expect_after: dict | None = None,
     ) -> dict:
         started = time.perf_counter()
         track_cursor = action in ("click", "drag")
@@ -1855,12 +1993,18 @@ class ComputerUseServer:
         if pixel_evidence_valid:
             comparison = diff.compare(before_img, after_img)
             verdict = diff.verdict(comparison["changed_pixels_pct"], floor)
+            try:
+                changed_regions = diff.changed_regions(before_img, after_img)
+            except Exception:
+                changed_regions = None
         else:
             # A frame that may contain our own border (or another window over the
             # target, a hidden target, or an unmeasured occlusion state) cannot
             # testify about what changed; a numeric verdict here would be a guess.
             comparison = {"changed_pixels_pct": None}
             verdict = "capture-contaminated"
+            changed_regions = None
+        postcondition, checks = self._evaluate_expect_after(expect_after, target_window)
 
         # The envelope reports THIS action's timeout delta, not the process-wide
         # cumulative count (a previous action's timeout is not this frame's cause).
@@ -1880,9 +2024,12 @@ class ComputerUseServer:
             "before_sha1": before_frame.sha1,
             "after_sha1": after_frame.sha1,
             "changed_pixels_pct": comparison["changed_pixels_pct"],
+            "changed_regions": changed_regions,
             "baseline_pct": baseline["changed_pixels_pct"],
             "noise_floor_pct": floor,
             "verdict": verdict,
+            "postcondition": postcondition,
+            "checks": checks,
             "capture_contaminated": not pixel_evidence_valid,
             "pixel_evidence_valid": pixel_evidence_valid,
             "capture_timeouts": capture_timeouts,
@@ -1914,11 +2061,14 @@ class ComputerUseServer:
             "before_sha1": before_frame.sha1,
             "after_sha1": after_frame.sha1,
             "changed_pixels_pct": comparison["changed_pixels_pct"],
+            "changed_regions": changed_regions,
             # The verdict's own evidence: what this desktop does when nothing
             # happens, and the bar the change had to clear.
             "baseline_pct": baseline["changed_pixels_pct"],
             "noise_floor_pct": floor,
             "verdict": verdict,
+            "postcondition": postcondition,
+            "checks": checks,
             "capture_contaminated": not pixel_evidence_valid,
             "pixel_evidence_valid": pixel_evidence_valid,
             "capture_timeouts": capture_timeouts,
@@ -2818,6 +2968,7 @@ class ComputerUseServer:
                 target_window=target_window,
                 redact_from=args,
                 yield_gate=False,  # background UIA pattern never needs the yield gate
+                expect_after=args.get("expect_after"),
             )
             delivery = execution.get("delivery")
             element_after = execution.get("element_after")
@@ -2851,6 +3002,7 @@ class ComputerUseServer:
                     settle_ms=settle_ms,
                     target_window=target_window,
                     redact_from=args,
+                    expect_after=args.get("expect_after"),
                 )
             else:
                 if not center:
@@ -2873,6 +3025,7 @@ class ComputerUseServer:
                     elevation_xy=(cx, cy),
                     target_window=target_window,
                     redact_from=args,
+                    expect_after=args.get("expect_after"),
                 )
             delivery = {"method": "mouse", "pattern_used": None}
             element_after = None
@@ -2905,6 +3058,17 @@ class ComputerUseServer:
             envelope["hint"] = (
                 "UIA 动作已在后台执行，但像素帧不能作为目标窗口证据（pixel_evidence_valid=false）："
                 "看 element_after/postcondition 判断结果，不要用桌面 diff 断言。"
+            )
+        if (
+            mode == "pattern"
+            and envelope.get("postcondition") == "fail"
+            and (delivery or {}).get("pattern_used") == "invoke"
+            and not envelope.get("injection_error")
+        ):
+            envelope["hint"] = (
+                "expect_after 当前未满足（postcondition=fail）：Invoke 可能只是启动了后台异步任务，"
+                "settle 250ms 内未必已生效；先用 wait 后再带 expect_after 复核，或下一次 inspect 再看，"
+                "不要仅凭这一次 fail 断定动作无效。"
             )
         return _content(envelope)
 
@@ -2991,6 +3155,7 @@ class ComputerUseServer:
             target_window=target_window,
             redact_from=args,
             yield_gate=False,  # ValuePattern.SetValue is a background UIA call
+            expect_after=args.get("expect_after"),
         )
         if envelope.get("refused"):
             return _content(envelope)
@@ -3263,6 +3428,7 @@ class ComputerUseServer:
             settle_ms=settle_ms,
             elevation_xy=center,
             redact_from=args,
+            expect_after=args.get("expect_after"),
         )
         foreground_after = input_mod.foreground_window()
         envelope["window"] = _focus_row(target)
@@ -3323,6 +3489,7 @@ class ComputerUseServer:
             except Exception as exc:
                 injection_error = f"{type(exc).__name__}: {exc}"
             cursor_after = input_mod.cursor_pos()
+        postcondition, checks = self._evaluate_expect_after(args.get("expect_after"), None)
         moved = (int(cursor_before.get("x", 0)), int(cursor_before.get("y", 0))) != (
             int(cursor_after.get("x", 0)),
             int(cursor_after.get("y", 0)),
@@ -3333,10 +3500,12 @@ class ComputerUseServer:
                 "ts": datetime.now().isoformat(timespec="milliseconds"),
                 "action_id": action_id,
                 "action": "move",
-                "args_echo": audit_mod.redact_args("move", args_echo),
+                "args_echo": audit_mod.redact_args("move", args),
                 "cursor_before": cursor_before,
                 "cursor_after": cursor_after,
                 "moved": moved,
+                "postcondition": postcondition,
+                "checks": checks,
                 "duration_ms": duration_ms,
                 "budget_used": self.budget.snapshot()["used"],
                 "injection_error": injection_error,
@@ -3350,6 +3519,8 @@ class ComputerUseServer:
             "cursor_before": cursor_before,
             "cursor_after": cursor_after,
             "moved": moved,
+            "postcondition": postcondition,
+            "checks": checks,
             "budget": self._budget_block(),
             "duration_ms": duration_ms,
             "audit": audit_info,
@@ -3633,6 +3804,17 @@ class ComputerUseServer:
             "inject": name in MUTATING,
             "requires_focus": requires_focus,
         }
+        expect_spec = args.get("expect_after")
+        if isinstance(expect_spec, dict):
+            would_do["expect_after"] = {
+                "present": True,
+                "keys": sorted(str(key) for key in expect_spec.keys()),
+                "evaluated": False,
+                "note": (
+                    "dry_run 不评估 expect_after（零注入、无后置状态）；"
+                    "真实调用后才返回 postcondition/checks"
+                ),
+            }
         if uia_extra:
             would_do.update(uia_extra.get("would") or {})
         probe = safety.secure_desktop_probe()
@@ -4442,6 +4624,7 @@ class ComputerUseServer:
                 target_window=target_window,
                 redact_from=args,
                 cursor_final_xy=(x, y),
+                expect_after=args.get("expect_after"),
             )
         elif name == "type_text":
             text_value = args["text"]
@@ -4478,6 +4661,7 @@ class ComputerUseServer:
                 target_window=target_window,
                 redact_from=args,
                 inject_meta=inject_meta,
+                expect_after=args.get("expect_after"),
             )
             # Which delivery path actually ran, and into what. "typed" without
             # this is the unverifiable claim this package exists to avoid.
@@ -4516,6 +4700,7 @@ class ComputerUseServer:
                 target_window=target_window,
                 redact_from=args,
                 inject_meta=key_meta,
+                expect_after=args.get("expect_after"),
             )
         elif name == "scroll":
             x, y = int(args["x"]), int(args["y"])
@@ -4534,6 +4719,7 @@ class ComputerUseServer:
                 elevation_xy=(x, y),
                 target_window=target_window,
                 redact_from=args,
+                expect_after=args.get("expect_after"),
             )
         elif name == "drag":
             frm = [int(v) for v in args["from"]]
@@ -4583,6 +4769,7 @@ class ComputerUseServer:
                 redact_from=args,
                 inject_meta=drag_meta,
                 cursor_final_xy=(to[0], to[1]),
+                expect_after=args.get("expect_after"),
             )
         else:  # pragma: no cover - the shared _mutate block and TOOL_SPECS are kept in sync
             raise ToolFailure(f"unhandled tool: {name}")

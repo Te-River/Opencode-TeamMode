@@ -349,65 +349,64 @@ class PhysicalInputMonitor:
         hook_ms = None
         user32 = None
         try:
-            user32, kernel32 = _win_libs()
-            self._user32 = user32
-            self._thread_id = int(kernel32.GetCurrentThreadId() or 0)
-            # Create this thread's message queue BEFORE `_ready` is set, so a
-            # PostThreadMessageW(WM_QUIT) from stop() can never arrive first
-            # and be dropped (which would leave GetMessageW blocked forever).
-            probe_msg = wintypes.MSG()
-            user32.PeekMessageW(ctypes.byref(probe_msg), None, 0, 0, 0)
-            self._kb_proc = _KB_PROC(self._kb_call)
-            self._ms_proc = _MS_PROC(self._ms_call)
             try:
-                hmod = int(kernel32.GetModuleHandleW(None) or 0) or None
-            except Exception:
-                hmod = None
-            hook_kb = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kb_proc, hmod, 0)
-            if not hook_kb:
-                self._error = (
-                    f"SetWindowsHookEx(WH_KEYBOARD_LL) failed err={ctypes.get_last_error()}"
-                )
-            else:
-                hook_ms = user32.SetWindowsHookExW(WH_MOUSE_LL, self._ms_proc, hmod, 0)
-                if not hook_ms:
-                    self._error = (
-                        f"SetWindowsHookEx(WH_MOUSE_LL) failed err={ctypes.get_last_error()}"
-                    )
-                    user32.UnhookWindowsHookEx(hook_kb)
-                    hook_kb = None
-            if hook_kb and hook_ms:
-                with self._lock:
-                    self._armed = True
-                    self._error = None
-        except Exception as exc:
-            self._error = f"{type(exc).__name__}: {exc}"
-            if user32 is not None and hook_kb:
+                user32, kernel32 = _win_libs()
+                self._user32 = user32
+                self._thread_id = int(kernel32.GetCurrentThreadId() or 0)
+                # Create this thread's message queue BEFORE `_ready` is set, so a
+                # PostThreadMessageW(WM_QUIT) from stop() can never arrive first
+                # and be dropped (which would leave GetMessageW blocked forever).
+                probe_msg = wintypes.MSG()
+                user32.PeekMessageW(ctypes.byref(probe_msg), None, 0, 0, 0)
+                self._kb_proc = _KB_PROC(self._kb_call)
+                self._ms_proc = _MS_PROC(self._ms_call)
                 try:
-                    user32.UnhookWindowsHookEx(hook_kb)
+                    hmod = int(kernel32.GetModuleHandleW(None) or 0) or None
                 except Exception:
-                    pass
-                hook_kb = None
-        finally:
-            self._ready.set()
-        if not self._armed or self._stop.is_set():
-            return
-        msg = wintypes.MSG()
-        try:
-            while not self._stop.is_set():
-                ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
-                if ret <= 0:
-                    break
-        except Exception:
-            pass
+                    hmod = None
+                hook_kb = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kb_proc, hmod, 0)
+                if not hook_kb:
+                    self._error = (
+                        f"SetWindowsHookEx(WH_KEYBOARD_LL) failed err={ctypes.get_last_error()}"
+                    )
+                else:
+                    hook_ms = user32.SetWindowsHookExW(WH_MOUSE_LL, self._ms_proc, hmod, 0)
+                    if not hook_ms:
+                        self._error = (
+                            f"SetWindowsHookEx(WH_MOUSE_LL) failed err={ctypes.get_last_error()}"
+                        )
+                        user32.UnhookWindowsHookEx(hook_kb)
+                        hook_kb = None
+                if hook_kb and hook_ms:
+                    with self._lock:
+                        self._armed = True
+                        self._error = None
+            except Exception as exc:
+                self._error = f"{type(exc).__name__}: {exc}"
+            finally:
+                self._ready.set()
+            # The early exit (stop() raced start(), or hook setup failed) MUST
+            # still fall through to the outer finally: otherwise a hook that was
+            # installed before the stop flag was seen would never be unhooked.
+            if not self._armed or self._stop.is_set():
+                return
+            msg = wintypes.MSG()
+            try:
+                while not self._stop.is_set():
+                    ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                    if ret <= 0:
+                        break
+            except Exception:
+                pass
         finally:
             with self._lock:
                 self._armed = False
             try:
-                if hook_kb:
-                    user32.UnhookWindowsHookEx(hook_kb)
-                if hook_ms:
-                    user32.UnhookWindowsHookEx(hook_ms)
+                if user32 is not None:
+                    if hook_kb:
+                        user32.UnhookWindowsHookEx(hook_kb)
+                    if hook_ms:
+                        user32.UnhookWindowsHookEx(hook_ms)
             except Exception:
                 pass
             self._kb_proc = None
