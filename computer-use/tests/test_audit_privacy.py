@@ -171,8 +171,8 @@ def test_type_text_row_keeps_neither_body_nor_expect_title(tmp_path, monkeypatch
     monkeypatch.setattr(
         cu_server.input_mod,
         "type_text_focused",
-        lambda text, interval=0: {"method": "wm-char", "control": 1, "control_class": "RichEditD2DPT",
-                                  "chars": len(text), "failed_at": None},
+        lambda text, interval=0, should_stop=None: {"method": "wm-char", "control": 1, "control_class": "RichEditD2DPT",
+                                                     "chars": len(text), "failed_at": None},
     )
 
     envelope = envelope_of(server.call_tool("type_text", {"text": body, "expect_title": expect}))

@@ -28,10 +28,19 @@ import time
 import traceback
 from datetime import datetime
 
-from . import SERVER_NAME, __version__, audit as audit_mod, capture, capture_backend as capture_backend_mod, confirmation as confirmation_mod, diff, dpi, indicator as indicator_mod, input as input_mod, native_input, postcondition as postcondition_mod, risk as risk_mod, safety, session as session_mod, uia as uia_mod
+from . import SERVER_NAME, __version__, audit as audit_mod, capture, capture_backend as capture_backend_mod, confirmation as confirmation_mod, diff, dpi, indicator as indicator_mod, input as input_mod, native_input, postcondition as postcondition_mod, risk as risk_mod, safety, session as session_mod, uia as uia_mod, winevent as winevent_mod
 
 DEFAULT_BUDGET = 0
 DEFAULT_TTL_DAYS = 7
+
+# `--fast` rolling baseline: reuse the previous action's after frame as this
+# action's before frame ONLY when every condition still holds and it is fresh.
+FAST_BASELINE_MAX_AGE_S = 2.0
+SHARED_MODE_WARNING = (
+    "shared mode (--shared / CU_SHARED=1): the controller mutex is bypassed — "
+    "concurrent instances can interleave actions and pollute pixel verdict evidence; "
+    "reserved-hotkey injection is still filtered by LLKHF_INJECTED"
+)
 
 _UNSET = object()
 
@@ -125,6 +134,16 @@ HINT_USER_INTERRUPTED = (
     "A physical human key press or click was detected after this action started: the remaining "
     "input was stopped immediately (interrupted:'user-input'; nothing further was delivered). "
     "Read chars_sent_before_interrupt and check the result before retrying."
+)
+HINT_STOP_INTERRUPTED = (
+    "stop() was called while this action was still delivering input: the remaining input was "
+    "stopped immediately (interrupted:'stop', not a human key press). "
+    "Read chars_sent_before_interrupt and re-check the target state before doing anything else."
+)
+HINT_SETTLE_INTERRUPTED = (
+    "stop() woke the settle wait before settle_ms elapsed: the action WAS injected, but the "
+    "after frame may still be mid-animation, so no pixel verdict is given "
+    "(settle_interrupted:true; verify with screenshot)."
 )
 HINT_APP_NOT_ALLOWED = (
     "The target process is not allowed by the human's CU_APP_ALLOWLIST / CU_APP_DENYLIST "
@@ -1046,8 +1065,20 @@ class ComputerUseServer:
         shared: bool = False,
         filter_backend: session_mod.FilterBackend | None = None,
         input_monitor=None,
+        fast: bool = False,
     ):
         self.budget = safety.ActionBudget(budget)
+        # `--fast` rolling-baseline reuse (default off; see _fast_signature).
+        self._fast = bool(fast)
+        self._fast_baseline: dict | None = None
+        # None = no mutating action yet in this session; bool after the last
+        # _mutate (true = it reused the rolling baseline).  Reset on start/stop.
+        self._fast_last_reused: bool | None = None
+        # SetWinEventHook watcher for `wait` (started lazily on first use).
+        self._win_events = None
+        # mutex-name -> sha256[:12] digest, so control_status does not rehash
+        # the SID-derived mutex name on every read.
+        self._lease_digest_cache: dict[str, str] = {}
         self.panic = safety.PanicHotkey()
         # P1.5 shared-channel policy: env knobs are read ONCE at startup.
         self._human_policy = native_input.read_policy()
@@ -1182,6 +1213,13 @@ class ComputerUseServer:
         self._stop_lease_timer()
         # The indicator goes first: it draws over the very desktop the audit sweep
         # and the panic teardown are about to touch, and its thread reads panic state.
+        watcher = self._win_events
+        self._win_events = None
+        if watcher is not None:
+            try:
+                watcher.stop()
+            except Exception:
+                pass
         if self.indicator is not None:
             try:
                 self.indicator.stop()
@@ -1264,6 +1302,116 @@ class ComputerUseServer:
             return str(guard.snapshot().get("capture_mode") or "unknown")
         except Exception:
             return "unknown"
+
+    @staticmethod
+    def _wait_on(cancel_event, seconds: float) -> bool:
+        """Cancel-aware sleep: True when `cancel_event` fired before `seconds`.
+
+        Every server-side sleep routes through this so `stop()` (which sets
+        `session.stop_event`) wakes the caller immediately instead of sitting
+        out the rest of a settle/wait window.
+        """
+        seconds = max(0.0, float(seconds))
+        if seconds <= 0:
+            return bool(cancel_event is not None and cancel_event.is_set())
+        if cancel_event is None:
+            time.sleep(seconds)
+            return False
+        return bool(cancel_event.wait(seconds))
+
+    # -- `--fast` rolling baseline (P4) --------------------------------------
+    def _fast_signature(self, region, display=None) -> dict:
+        """Every condition under which the last after frame is still a valid
+        before baseline for THIS action.  Any difference -> capture fresh."""
+        try:
+            vs = capture.virtual_screen()
+            vs_geom = [int(vs["x"]), int(vs["y"]), int(vs["w"]), int(vs["h"])]
+        except Exception:
+            vs_geom = None
+        try:
+            report = dpi.dpi_report()
+            dpi_val = [report.get("dpi"), report.get("dpi_aware")]
+        except Exception:
+            dpi_val = None
+        try:
+            fstat = self.session.filter_status()
+        except Exception:
+            fstat = {}
+        filter_version = "|".join(
+            str(fstat.get(key))
+            for key in ("backend", "enabled", "capture_mode", "style", "affinity")
+        )
+        try:
+            probe = safety.secure_desktop_probe() or {}
+            # NOTE: this is the SECURE/input desktop name only — it flips on the
+            # UAC/lock desktop, but a plain virtual-desktop switch (Win+Ctrl+←)
+            # keeps the same name, so it does NOT invalidate the baseline yet.
+            # P0.5's GetCurrentDesktopId is the real identifier to plug in here.
+            desktop_id = probe.get("input_desktop") or probe.get("thread_desktop")
+        except Exception:
+            desktop_id = None
+        return {
+            "capture_backend": "screen-crop",
+            "rect": [int(v) for v in region] if region is not None else None,
+            "display": None if display is None else int(display),
+            "virtual_screen": vs_geom,
+            "dpi": dpi_val,
+            "filter_version": filter_version,
+            "desktop_id": desktop_id,
+            "indicator_capture_mode": self._indicator_capture_mode(),
+            "session_seq": int(self.session.session_seq),
+        }
+
+    def _fast_baseline_check(self, region, display=None) -> dict | None:
+        """The stored previous-after baseline when EVERY reuse condition holds."""
+        if not self._fast:
+            return None
+        stored = self._fast_baseline
+        if not isinstance(stored, dict):
+            return None
+        if not stored.get("clean"):
+            return None
+        frame = stored.get("frame")
+        image = stored.get("image")
+        if frame is None or image is None or not getattr(frame, "raw", None):
+            return None
+        try:
+            age = time.monotonic() - float(stored.get("at_mono") or 0.0)
+        except Exception:
+            return None
+        if age < 0 or age >= float(FAST_BASELINE_MAX_AGE_S):
+            return None
+        try:
+            sig = self._fast_signature(region, display)
+        except Exception:
+            return None
+        if sig != stored.get("sig"):
+            return None
+        return stored
+
+    def _fast_store_baseline(self, region, display, frame, image, clean) -> None:
+        if not self._fast:
+            self._fast_baseline = None
+            return
+        if not clean or frame is None or image is None or not getattr(frame, "raw", None):
+            self._fast_baseline = None
+            return
+        try:
+            sig = self._fast_signature(region, display)
+        except Exception:
+            self._fast_baseline = None
+            return
+        try:
+            self._fast_baseline = {
+                "at_mono": time.monotonic(),
+                # Raw lossless RGB kept in memory only (never persisted).
+                "frame": frame,
+                "image": image.copy() if hasattr(image, "copy") else image,
+                "clean": True,
+                "sig": sig,
+            }
+        except Exception:
+            self._fast_baseline = None
 
     def _shot(self, region=None, display=None):
         """Grab a frame and say whether any overlay could have leaked into it.
@@ -1597,12 +1745,9 @@ class ComputerUseServer:
         while waited_s < max_wait_s:
             step = min(YIELD_POLL_S, max_wait_s - waited_s)
             stop_event = getattr(self.session, "stop_event", None)
-            if stop_event is not None:
-                if stop_event.wait(step):
-                    self._record_yield_wait(started)
-                    return "cancelled"
-            else:
-                time.sleep(step)
+            if self._wait_on(stop_event, step):
+                self._record_yield_wait(started)
+                return "cancelled"
             if self.session.state != session_mod.ACTIVE:
                 self._record_yield_wait(started)
                 return "cancelled"
@@ -1668,18 +1813,46 @@ class ComputerUseServer:
         return None
 
     def _interrupt_check(self):
-        """(should_stop, active) for mid-action physical-input interruption."""
+        """(should_stop, active) for mid-action interruption.
+
+        The checker fires for a physical human input event OR for the session
+        `stop_event` (so stop() wakes a long type_text/key/drag sleep instead
+        of waiting the interval out).  Returns exact bools: existing callers
+        and tests compare with `is False` / `is True`.
+        """
+        stop_event = getattr(self.session, "stop_event", None)
         mon = self.input_monitor
-        if mon is None:
+        armed = False
+        start = 0
+        if mon is not None:
+            try:
+                snap = mon.snapshot() or {}
+            except Exception:
+                snap = {}
+            if snap.get("armed"):
+                armed = True
+                start = self._physical_event_seq()
+        if not armed and stop_event is None:
             return None, False
-        try:
-            snap = mon.snapshot() or {}
-        except Exception:
-            return None, False
-        if not snap.get("armed"):
-            return None, False
-        start = self._physical_event_seq()
-        return (lambda: self._physical_event_seq() > start), True
+
+        def _should_stop() -> bool:
+            if stop_event is not None and stop_event.is_set():
+                return True
+            if armed and self._physical_event_seq() > start:
+                return True
+            return False
+
+        if stop_event is not None:
+            # Lets input._cancel_sleep wait on the event directly (immediate stop wake).
+            _should_stop.cancel_event = stop_event
+        return _should_stop, True
+
+    def _interrupt_reason(self) -> str:
+        """Why the mid-action checker fired: 'stop' (stop()) vs 'user-input'."""
+        stop_event = getattr(self.session, "stop_event", None)
+        if stop_event is not None and stop_event.is_set():
+            return "stop"
+        return "user-input"
 
     def _reset_input_buttons(self) -> None:
         """Desktop-switch self-heal: clear a possibly-stale buttons-down count
@@ -2527,10 +2700,7 @@ class ComputerUseServer:
                     outcome = "timeout"
                     break
                 step = min(confirmation_mod.CONFIRM_POLL_S, max(0.0, deadline - now))
-                if stop_event is not None:
-                    stop_event.wait(step)
-                else:
-                    time.sleep(step)
+                self._wait_on(stop_event, step)
         finally:
             self._confirmation_banner_clear()
         if outcome == "approved":
@@ -2779,9 +2949,18 @@ class ComputerUseServer:
             if refusal is not None:
                 return refusal
 
-        # 3) first frame — as early as the pre-checks allow
+        # 3) first frame — as early as the pre-checks allow.  `--fast` may reuse
+        # the previous action's in-memory after frame as this action's baseline.
         timeouts_before = self._indicator_timeouts()
-        first_frame, first_img, first_clean, first_reason = self._shot(region, display)
+        fast_hit = self._fast_baseline_check(region, display)
+        self._fast_last_reused = bool(fast_hit is not None)
+        if fast_hit is not None:
+            first_frame = fast_hit["frame"]
+            first_img = fast_hit["image"]
+            first_clean = True
+            first_reason = None
+        else:
+            first_frame, first_img, first_clean, first_reason = self._shot(region, display)
         # ONE Z-order snapshot per action (not per frame): occlusion is an
         # action-time property of the target and three EnumWindows passes per
         # click were measurable overhead on a real desktop.
@@ -2844,13 +3023,22 @@ class ComputerUseServer:
         # 6) the frame the change is measured FROM, plus this desktop's idle
         #    noise floor: two consecutive captures with nothing injected between
         #    them. Sampled per action because a live desktop is never static.
-        before_frame, before_img, before_clean, before_reason = self._shot(region, display)
-        if first_clean and before_clean:
-            baseline = diff.compare(first_img, before_img)
-            floor = diff.noise_floor(baseline["changed_pixels_pct"])
-        else:
+        #    `--fast` reuses the previous after frame as `before` (no grab); its
+        #    noise floor is measured live right after the after-frame instead.
+        if fast_hit is not None:
+            before_frame, before_img, before_clean, before_reason = (
+                first_frame, first_img, first_clean, first_reason
+            )
             baseline = {"changed_pixels_pct": None}
             floor = None
+        else:
+            before_frame, before_img, before_clean, before_reason = self._shot(region, display)
+            if first_clean and before_clean:
+                baseline = diff.compare(first_img, before_img)
+                floor = diff.noise_floor(baseline["changed_pixels_pct"])
+            else:
+                baseline = {"changed_pixels_pct": None}
+                floor = None
 
         # 7+8) budget + inject in ONE critical section under the session's inject
         # lock, with a last-moment recheck (panic / stop_event+state / secure
@@ -2930,15 +3118,31 @@ class ComputerUseServer:
             except Exception as exc:
                 injection_error = f"{type(exc).__name__}: {exc}"
 
-        # 9) settle, then the after-frame
+        # 9) settle, then the after-frame (stop() wakes the settle early)
+        settle_interrupted = False
         if settle_ms:
-            time.sleep(settle_ms / 1000.0)
+            settle_interrupted = self._wait_on(
+                getattr(self.session, "stop_event", None), settle_ms / 1000.0
+            )
         if track_cursor:
             try:
                 cursor_after = input_mod.cursor_pos()
             except Exception:
                 cursor_after = None
         after_frame, after_img, after_clean, after_reason = self._shot(region, display)
+        noise_clean = True
+        noise_reason = None
+        if fast_hit is not None:
+            # Live noise floor: one consecutive grab after the after-frame (no
+            # injection between) — never the stale reused frame pair.
+            _noise_frame, noise_img, noise_clean, noise_reason = self._shot(region, display)
+            if after_clean and noise_clean:
+                baseline = diff.compare(after_img, noise_img)
+                floor = diff.noise_floor(baseline["changed_pixels_pct"])
+            else:
+                baseline = {"changed_pixels_pct": None}
+                floor = None
+        self._fast_store_baseline(region, display, after_frame, after_img, after_clean)
 
         # P1.5 cursor courtesy: never snap the pointer back by default; only
         # CU_RESTORE_CURSOR=1 AND the cursor is still where our injection left
@@ -2961,8 +3165,11 @@ class ComputerUseServer:
                 cursor_restored = False
         meta = dict(inject_meta or {})
 
-        clean = first_clean and before_clean and after_clean
-        reason = first_reason or before_reason or after_reason
+        # The noise frame participates in `clean`: an unclean noise grab in fast
+        # mode would otherwise leave floor=None and let a bare 0.01% threshold
+        # issue a verdict from frames that could not be verified.
+        clean = first_clean and before_clean and after_clean and noise_clean
+        reason = first_reason or before_reason or after_reason or noise_reason
         if clean:
             reason = None
         # Window-target evidence: a screen crop only testifies for the target
@@ -2987,6 +3194,7 @@ class ComputerUseServer:
             reason = "occlusion-unknown"
         pixel_evidence_valid = bool(
             clean and not occluded and not target_not_visible and not occlusion_unknown
+            and not settle_interrupted
         )
         if pixel_evidence_valid:
             comparison = diff.compare(before_img, after_img)
@@ -3025,6 +3233,7 @@ class ComputerUseServer:
             "changed_regions": changed_regions,
             "baseline_pct": baseline["changed_pixels_pct"],
             "noise_floor_pct": floor,
+            "fast_reused": bool(fast_hit is not None),
             "verdict": verdict,
             "postcondition": postcondition,
             "checks": checks,
@@ -3040,6 +3249,8 @@ class ComputerUseServer:
             **risk_fields,
             **self._batch_audit_fields(),
         }
+        if settle_interrupted:
+            audit_row["settle_interrupted"] = True
         if target_window is not None:
             audit_row["capture_backend"] = "screen-crop"
             audit_row["occlusion_free"] = occlusion_free
@@ -3066,6 +3277,7 @@ class ComputerUseServer:
             # happens, and the bar the change had to clear.
             "baseline_pct": baseline["changed_pixels_pct"],
             "noise_floor_pct": floor,
+            "fast_reused": bool(fast_hit is not None),
             "verdict": verdict,
             "postcondition": postcondition,
             "checks": checks,
@@ -3090,6 +3302,8 @@ class ComputerUseServer:
             "audit": audit_info,
             "hint": None,
         }
+        if settle_interrupted:
+            envelope["settle_interrupted"] = True
         if target_window is not None:
             envelope["occlusion_free"] = occlusion_free
             envelope["target_visible"] = target_visible
@@ -3115,8 +3329,9 @@ class ComputerUseServer:
             else:
                 envelope["hint"] = "注入失败，什么都没有发生：" + injection_error
         elif meta.get("interrupted"):
+            interrupted_reason = str(meta.get("interrupted"))
             envelope["ok"] = False
-            envelope["interrupted"] = "user-input"
+            envelope["interrupted"] = interrupted_reason
             for _key in (
                 "chars_sent_before_interrupt",
                 "keys_sent_before_interrupt",
@@ -3124,13 +3339,19 @@ class ComputerUseServer:
             ):
                 if _key in meta:
                     envelope[_key] = meta[_key]
-            envelope["hint"] = HINT_USER_INTERRUPTED
+            envelope["hint"] = (
+                HINT_STOP_INTERRUPTED
+                if interrupted_reason == "stop"
+                else HINT_USER_INTERRUPTED
+            )
         elif occluded:
             envelope["hint"] = HINT_OCCLUDED_TARGET
         elif target_not_visible:
             envelope["hint"] = HINT_TARGET_NOT_VISIBLE
         elif occlusion_unknown:
             envelope["hint"] = HINT_OCCLUSION_UNKNOWN
+        elif settle_interrupted:
+            envelope["hint"] = HINT_SETTLE_INTERRUPTED
         elif not clean:
             reason_text = {
                 "timeout": "hide 模式 suspend 超时",
@@ -3544,6 +3765,17 @@ class ComputerUseServer:
                 "dpi_method": report["method"],
             },
             "session": self._session_summary(),
+            "lease": self._lease_block(),
+            "fast": {
+                "enabled": bool(self._fast),
+                "last_reused": self._fast_last_reused,
+                "max_age_s": float(FAST_BASELINE_MAX_AGE_S),
+            },
+            "wait_events": (
+                self._win_events.snapshot()
+                if self._win_events is not None
+                else winevent_mod.empty_snapshot()
+            ),
             "audit_sid": self.audit.sid,
             "version": __version__,
         }
@@ -4659,18 +4891,50 @@ class ComputerUseServer:
             envelope["hint"] = "光标已在目标位置，或系统没有移动它。光标移动没有像素 verdict；这不是失败。"
         return _content(envelope)
 
+    def _wait_watcher(self):
+        """The SetWinEventHook watcher for `wait` (lazy, started once).
+
+        A hook failure is a reported fallback, never an error: the watcher
+        stays cached with `armed=False` and `wait` keeps its 150 ms polling.
+        """
+        watcher = self._win_events
+        if watcher is not None:
+            return watcher
+        try:
+            watcher = winevent_mod.WinEventWatcher()
+            state = watcher.start()
+            if not state.get("armed"):
+                self._log(
+                    f"WARNING wait WinEvent hook not armed: {state.get('error')} "
+                    "(falling back to 150ms polling)"
+                )
+        except Exception as exc:
+            self._log(
+                f"WARNING wait WinEvent watcher failed: {type(exc).__name__}: {exc} "
+                "(falling back to 150ms polling)"
+            )
+            watcher = winevent_mod.WinEventWatcher()  # never started -> armed False
+        self._win_events = watcher
+        return watcher
+
     def _wait(self, args: dict) -> dict:
         has_ms = args.get("ms") is not None
         window = args.get("window")
         if has_ms and window:
             raise ToolFailure("args: pass either ms or window (with timeout_ms), not both")
+        stop_event = getattr(self.session, "stop_event", None)
         if has_ms:
             ms = int(args["ms"])
             started = time.perf_counter()
+            interrupted = False
             if ms:
-                time.sleep(ms / 1000.0)
+                # Cancel-aware: stop() wakes this sleep immediately.
+                interrupted = self._wait_on(stop_event, ms / 1000.0)
             waited = int(round((time.perf_counter() - started) * 1000))
             text = {"ok": True, "mode": "sleep", "requested_ms": ms, "waited_ms": waited}
+            if interrupted:
+                text["interrupted"] = True
+                text["hint"] = "会话在等待中被停止（stop_event）：sleep 提前结束，剩余时间没有等待。"
             return {"content": [{"type": "text", "text": _one_line(text)}], "isError": False}
         if not window:
             raise ToolFailure("args: pass ms (0..10000), or window (substring) with optional timeout_ms")
@@ -4681,7 +4945,12 @@ class ComputerUseServer:
         own = self._own_overlay_hwnds()
         started = time.monotonic()
         deadline = started + timeout_ms / 1000.0
+        watcher = self._wait_watcher()
+        wake_mode = "event" if watcher.armed else "poll"
+        seq = watcher.seq()
         polls = 0
+        events = 0
+        cancelled = False
         hit = None
         while True:
             polls += 1
@@ -4708,10 +4977,33 @@ class ComputerUseServer:
                     hit = foreground
             else:
                 hit = matches[0] if matches else None
-            now = time.monotonic()
-            if hit is not None or now >= deadline:
+            scan_done = time.monotonic()
+            if hit is not None or scan_done >= deadline:
                 break
-            time.sleep(min(0.15, max(0.0, deadline - now)))
+            remaining = deadline - scan_done
+            if wake_mode == "event":
+                # Event-driven wake (WinEvent hook); stop_event still cancels,
+                # and a 150 ms tick keeps the old polling cadence as a backstop.
+                outcome = watcher.wait(remaining, stop_event=stop_event, since=seq)
+                seq = watcher.seq()
+                if outcome == "cancelled":
+                    cancelled = True
+                    break
+                if outcome == "event":
+                    events += 1
+                    # Anti-spin under an event flood: never re-scan faster than 20ms.
+                    gap = 0.02 - (time.monotonic() - scan_done)
+                    if gap > 0 and self._wait_on(stop_event, gap):
+                        cancelled = True
+                        break
+                elif outcome == "timeout":
+                    break
+            else:
+                # Fallback: the original 150 ms polling cadence, stop-aware.
+                step = min(winevent_mod.DEFAULT_POLL_S, max(0.0, remaining))
+                if self._wait_on(stop_event, step):
+                    cancelled = True
+                    break
 
         waited = int(round((time.monotonic() - started) * 1000))
         foreground_now = input_mod.foreground_window()
@@ -4724,9 +5016,14 @@ class ComputerUseServer:
             "polls": polls,
             "timeout_ms": timeout_ms,
             "foreground_required": require_foreground,
+            "wake": wake_mode,
+            "events": events,
             "window": _list_row(hit, int((foreground_now or {}).get("hwnd") or 0)) if hit else None,
         }
-        if hit is None:
+        if cancelled:
+            text["interrupted"] = True
+            text["hint"] = "会话在等待中被停止（stop_event）：wait 提前结束，目标窗口未被等到。"
+        elif hit is None:
             text["hint"] = "这段时间里没有等到匹配窗口；可以调大 timeout_ms，这不是错误。"
         return {"content": [{"type": "text", "text": _one_line(text)}], "isError": False}
 
@@ -5356,8 +5653,8 @@ class ComputerUseServer:
             reason = "error"
         elif refused:
             reason = f"refused:{refused}"
-        elif payload.get("interrupted") == "user-input":
-            reason = "interrupted:user-input"
+        elif payload.get("interrupted") in ("user-input", "stop"):
+            reason = f"interrupted:{payload['interrupted']}"
         elif (
             isinstance(sub_args.get("expect_after"), dict)
             and payload.get("postcondition") == "fail"
@@ -5624,6 +5921,39 @@ class ComputerUseServer:
                 input_mod.focus_window(int(previous["hwnd"]))
 
     # -- session lifecycle (start / stop) ---------------------------------
+    def _lease_block(self) -> dict:
+        """Read-only view of the controller lease (mutex name digest only)."""
+        sess = self.session
+        name = ""
+        try:
+            name = session_mod.controller_mutex_name()
+        except Exception:
+            name = ""
+        digest = None
+        if name:
+            cache = self._lease_digest_cache
+            digest = cache.get(name)
+            if digest is None:
+                digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+                cache[name] = digest
+        block = {
+            "held": bool(sess.owns_controller_mutex),
+            "observer": sess.role == "observer",
+            "shared": bool(sess.shared),
+            "recovered_from_crash": bool(sess.recovered_from_crash),
+            "mutex": {
+                "prefix": session_mod.CONTROLLER_MUTEX_PREFIX,
+                "name_sha256_12": digest,
+            },
+            "note": (
+                SHARED_MODE_WARNING
+                if sess.shared
+                else "per-user Windows named mutex; a crashed holder is taken over "
+                "with WAIT_ABANDONED (recovered_from_crash)"
+            ),
+        }
+        return block
+
     def _session_summary(self) -> dict:
         sess = self.session
         now = sess.clock()
@@ -5728,6 +6058,9 @@ class ComputerUseServer:
                 return self._rollback_start(args, "session-busy", "start aborted by stop()")
             lease = session_mod.ControllerLease().acquire(shared=sess.shared)
             start_warnings: list[str] = []
+            if sess.shared:
+                # Audit/alert the documented "what --shared does not protect".
+                start_warnings.append(SHARED_MODE_WARNING)
             # Only the documented "no mutex on this platform" case may fall back
             # to controller; any other lease error fails closed to observer.
             if sess.shared or lease.owned or lease.error == "not-windows":
@@ -5754,6 +6087,9 @@ class ComputerUseServer:
                 lease.release()
             self.audit.rotate_session(sess.session_seq)
             self.images.reset_for_new_session(sess.session_seq)
+            # A new session's baseline can never be a previous session's frame.
+            self._fast_baseline = None
+            self._fast_last_reused = None
             try:
                 self._uia_refs.clear()
             except Exception:
@@ -5987,7 +6323,7 @@ class ComputerUseServer:
         return ok
 
     def _retry_hide_filter(self, backend, session_seq: int) -> None:
-        time.sleep(0.5)
+        self._wait_on(None, 0.5)
         sess = self.session
         with sess.cv:
             # A newer session may have started (and turned a filter back on):
@@ -6106,6 +6442,7 @@ class ComputerUseServer:
             # Stop the timer BEFORE IDLE/notify_all: a woken start() creates the
             # next session's timer, and this older teardown must not stop it.
             self._stop_lease_timer()
+            self._fast_baseline = None
             with sess.cv:
                 sess.state = session_mod.IDLE
                 sess.stop_event = None
@@ -6247,7 +6584,7 @@ class ComputerUseServer:
                 chars_sent = int(delivery.get("chars", len(text_value)) or 0)
                 inject_meta["chars_sent"] = chars_sent
                 if delivery.get("interrupted"):
-                    inject_meta["interrupted"] = "user-input"
+                    inject_meta["interrupted"] = self._interrupt_reason()
                     inject_meta["chars_sent_before_interrupt"] = chars_sent
 
             envelope = self._mutate(
@@ -6283,7 +6620,7 @@ class ComputerUseServer:
                         sent = int(result.get("keys_sent", 0) or 0)
                         key_meta["keys_sent"] = sent
                         if result.get("interrupted"):
-                            key_meta["interrupted"] = "user-input"
+                            key_meta["interrupted"] = self._interrupt_reason()
                             key_meta["keys_sent_before_interrupt"] = sent
                     else:
                         key_meta["keys_sent"] = repeat
@@ -6357,7 +6694,7 @@ class ComputerUseServer:
                     sent = int(result.get("steps_sent", 0) or 0)
                     drag_meta["steps_sent"] = sent
                     if result.get("interrupted"):
-                        drag_meta["interrupted"] = "user-input"
+                        drag_meta["interrupted"] = self._interrupt_reason()
                         drag_meta["steps_sent_before_interrupt"] = sent
 
             envelope = self._mutate(

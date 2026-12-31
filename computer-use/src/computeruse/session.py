@@ -217,6 +217,34 @@ def controller_mutex_name(sid: str | None = None) -> str:
     return CONTROLLER_MUTEX_PREFIX + str(resolved)
 
 
+# One retained handle per mutex name for this process lifetime (see below).
+_RETAINED_MUTEX_HANDLES: dict[str, int] = {}
+_RETAINED_MUTEX_LOCK = threading.Lock()
+
+
+def _retain_mutex_handle(name: str, handle: int) -> bool:
+    """Keep a handle to the named mutex object open for this process lifetime.
+
+    A Windows kernel object dies with its LAST handle.  If the controller is
+    killed and nobody else has the mutex object open, the next CreateMutexW
+    makes a brand-new (never-abandoned) object and WAIT_ABANDONED can never be
+    observed.  An observer (or any second instance that tried and lost) keeps
+    the object alive, so the holder's death leaves it ABANDONED and the next
+    acquire reports `recovered_from_crash: true`.  One handle per name; the OS
+    closes it at process exit.
+
+    Returns True when THIS handle became the retained one.  False means the
+    name already had a retained handle and the CALLER owns closing the new one
+    (otherwise every failed acquire leaks a handle).
+    """
+    key = str(name)
+    with _RETAINED_MUTEX_LOCK:
+        if key in _RETAINED_MUTEX_HANDLES:
+            return False
+        _RETAINED_MUTEX_HANDLES[key] = int(handle)
+        return True
+
+
 class ControllerLease:
     """One attempt at the cross-process controller mutex.
 
@@ -260,12 +288,20 @@ class ControllerLease:
             kernel32.ReleaseMutex.restype = wintypes.BOOL
             kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
             kernel32.CloseHandle.restype = wintypes.BOOL
-            handle = kernel32.CreateMutexW(None, False, controller_mutex_name())
+            name = controller_mutex_name()
+            handle = kernel32.CreateMutexW(None, False, name)
             if not handle:
                 self.error = f"CreateMutexW failed err={ctypes.get_last_error()}"
                 self._done.set()
                 return
-            result = int(kernel32.WaitForSingleObject(handle, 0))
+            try:
+                result = int(kernel32.WaitForSingleObject(handle, 0))
+            except Exception:
+                try:
+                    kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
+                raise
             if result in (WAIT_OBJECT_0, WAIT_ABANDONED):
                 self.owned = True
                 self.recovered_from_crash = result == WAIT_ABANDONED
@@ -281,8 +317,25 @@ class ControllerLease:
                     pass
                 return
             if result != WAIT_TIMEOUT:
+                # An error answer is not "we lost the race": never retain it.
                 self.error = f"WaitForSingleObject returned {result} err={ctypes.get_last_error()}"
-            kernel32.CloseHandle(handle)
+                try:
+                    kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
+                self._done.set()
+                return
+            # Not ours (WAIT_TIMEOUT): keep the mutex OBJECT alive across the
+            # holder's death so its abandonment stays observable.  Only the
+            # FIRST handle per name is retained; a duplicate is closed here.
+            try:
+                if not _retain_mutex_handle(name, handle):
+                    kernel32.CloseHandle(handle)
+            except Exception:
+                try:
+                    kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
             self._done.set()
         except Exception as exc:  # never let the lease thread kill start()
             self.error = f"{type(exc).__name__}: {exc}"

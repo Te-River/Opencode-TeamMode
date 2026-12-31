@@ -76,7 +76,10 @@ def make_server(tmp_path, monkeypatch, *, budget=0):
 
 def record_input(monkeypatch):
     calls = []
-    monkeypatch.setattr(input_mod, "press", lambda combo, repeat=1: calls.append(("press", combo, repeat)))
+    monkeypatch.setattr(
+        input_mod, "press",
+        lambda combo, repeat=1, should_stop=None: calls.append(("press", combo, repeat)),
+    )
     monkeypatch.setattr(input_mod, "click", lambda *a, **k: calls.append(("click", a, k)))
     monkeypatch.setattr(
         input_mod, "type_text_focused",

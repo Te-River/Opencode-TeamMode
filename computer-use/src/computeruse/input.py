@@ -409,7 +409,9 @@ def drag(
             _send(_abs_move(px, py))
             last_xy = (px, py)
             sent += 1
-            time.sleep(max(0.0, duration_ms / 1000.0) / steps)
+            if _cancel_sleep(max(0.0, duration_ms / 1000.0) / steps, should_stop):
+                interrupted = True
+                break
     finally:
         # The release must happen even if a move throws (or a human interrupts
         # the drag), or the desktop is left with the button held down and the
@@ -496,6 +498,35 @@ def _should_stop_now(should_stop) -> bool:
         return False
 
 
+def _cancel_sleep(delay: float, should_stop=None) -> bool:
+    """Wait `delay` seconds; return True (early) when should_stop() fires.
+
+    Cancel-aware: when the checker carries a `cancel_event` (the session
+    stop_event, wired by the server) the wait is on that event, so `stop()`
+    wakes an interval sleep immediately instead of waiting it out.  Without an
+    event the wait is sliced (20 ms) so a physical-input interruption is still
+    seen mid-delay.
+    """
+    if delay <= 0:
+        return bool(_should_stop_now(should_stop))
+    if should_stop is None:
+        time.sleep(delay)
+        return False
+    event = getattr(should_stop, "cancel_event", None)
+    deadline = time.monotonic() + delay
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if event is not None:
+            if event.wait(min(remaining, 0.02)):
+                return True
+        else:
+            time.sleep(min(remaining, 0.02))
+        if _should_stop_now(should_stop):
+            return True
+
+
 def type_unicode(text: str, interval_ms: int = 0, should_stop=None) -> dict:
     """Type literal text via KEYEVENTF_UNICODE — layout independent, no IME."""
     units = str(text).encode("utf-16-le")
@@ -521,8 +552,8 @@ def type_unicode(text: str, interval_ms: int = 0, should_stop=None) -> dict:
         up.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
         _send(down, up)
         sent += 1
-        if delay:
-            time.sleep(delay)
+        if delay and _cancel_sleep(delay, should_stop):
+            return {"chars": sent, "interrupted": True}
     return {"chars": sent, "interrupted": False}
 
 
@@ -665,8 +696,8 @@ def type_text_into(hwnd: int, text: str, interval_ms: int = 0, timeout_ms: int =
                 "interrupted": False,
             }
         sent += 1
-        if delay:
-            time.sleep(delay)
+        if delay and _cancel_sleep(delay, should_stop):
+            return {"chars": sent, "failed_at": None, "error": None, "interrupted": True}
     return {"chars": sent, "failed_at": None, "error": None, "interrupted": False}
 
 

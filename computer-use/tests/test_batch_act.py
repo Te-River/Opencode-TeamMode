@@ -233,7 +233,13 @@ def test_act_wait_2000_is_allowed_inside_batch(tmp_path, monkeypatch):
     srv = _make_server(tmp_path, monkeypatch)
     srv.call_tool("start", {})
     slept = []
-    monkeypatch.setattr(cu_server.time, "sleep", lambda s: slept.append(s))
+    # P4: the wait sleep is cancel-aware (`_wait_on(stop_event, seconds)`),
+    # not a raw time.sleep — record the requested seconds at that seam.
+    monkeypatch.setattr(
+        cu_server.ComputerUseServer,
+        "_wait_on",
+        staticmethod(lambda cancel_event, seconds: slept.append(seconds) or False),
+    )
     body = _body(srv.call_tool("act", {
         "steps": [{"tool": "wait", "args": {"ms": 2000}}],
         "include_image": False,

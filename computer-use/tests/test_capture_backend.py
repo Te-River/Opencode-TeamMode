@@ -599,7 +599,7 @@ def test_coord_space_image_window_basis_maps_drag_from_to_and_path(tmp_path, mon
     assert shot["coord_map"]["attached_image_size"] == [400, 300]
     calls = []
 
-    def fake_drag(frm, to, duration_ms=300, button="left", path=None):
+    def fake_drag(frm, to, duration_ms=300, button="left", path=None, should_stop=None):
         calls.append((frm, to, duration_ms, button, path))
 
     monkeypatch.setattr(input_mod, "drag", fake_drag)
@@ -750,7 +750,7 @@ def test_drag_dispatch_forwards_path_only_when_it_is_given(tmp_path, monkeypatch
     srv.call_tool("start", {})
     calls = []
 
-    def fake_drag(frm, to, duration_ms=300, button="left", path=None):
+    def fake_drag(frm, to, duration_ms=300, button="left", path=None, should_stop=None):
         calls.append((frm, to, duration_ms, button, path))
 
     monkeypatch.setattr(input_mod, "drag", fake_drag)

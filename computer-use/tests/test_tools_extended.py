@@ -225,7 +225,7 @@ def test_scroll_and_drag_dispatch_forward_the_new_parameters(tmp_path, monkeypat
     monkeypatch.setattr(input_mod, "scroll", lambda x, y, delta, horizontal=False: seen.update(scroll=(x, y, delta, horizontal)))
     monkeypatch.setattr(
         input_mod, "drag",
-        lambda frm, to, duration_ms=300, button="left": seen.update(drag=(frm, to, duration_ms, button)),
+        lambda frm, to, duration_ms=300, button="left", should_stop=None: seen.update(drag=(frm, to, duration_ms, button)),
     )
     srv.call_tool("scroll", {"x": 1, "y": 2, "delta": 120, "horizontal": True})
     srv.call_tool("drag", {"from": [3, 4], "to": [5, 6], "duration_ms": 50, "button": "right"})
@@ -664,7 +664,7 @@ def test_type_text_pulses_at_the_foreground_window_centre(tmp_path, monkeypatch)
     _patch_mutate(monkeypatch, srv)
     pulses = []
     srv._indicate = lambda xy=None: pulses.append(xy)
-    monkeypatch.setattr(input_mod, "type_text_focused", lambda text, interval=0: {"path": "wm_char"})
+    monkeypatch.setattr(input_mod, "type_text_focused", lambda text, interval=0, should_stop=None: {"path": "wm_char"})
     body = _body(srv.call_tool("type_text", {"text": "hi", "expect_title": "Target"}))
     assert body["ok"] is True
     assert pulses == [(210, 170)], "WINDOW.rect [10,20,410,320] -> centre"

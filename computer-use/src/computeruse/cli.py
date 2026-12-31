@@ -467,6 +467,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow bypassing the cross-process controller lease (same as CU_SHARED=1)",
     )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="reuse the previous action's in-memory after frame as this action's before "
+             "baseline when capture conditions are unchanged (default off; noise floor is still "
+             "measured live; on a reused action baseline_pct = after frame vs one subsequent "
+             "frame, instead of the normal first vs before)",
+    )
     parser.add_argument("--audit-ttl-days", type=int, default=7, help="days of audit rows/frames to keep (default 7)")
     parser.add_argument("--audit-dir", default=None, help="override the audit root (default %%LOCALAPPDATA%%/te-river/computeruse/audit)")
     parser.add_argument("--selftest", action="store_true", help="print DPI + virtual screen and exit")
@@ -581,6 +589,7 @@ def main(argv: list[str] | None = None) -> int:
         indicator_mode=args.indicator,
         indicator_sound=args.indicator_sound,
         shared=args.shared,
+        fast=args.fast,
     )
     try:
         server._ensure_runtime()
