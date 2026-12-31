@@ -5,6 +5,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning is semver (the 1.4.x train shipped under working labels; the
 registry saw 1.5.0 as the install-script fix release).
 
+## [Unreleased]
+
+### Added
+
+- **computer-use P0：会话括号 `start` / `stop` 与会话屏幕滤镜**（`computer-use/`：`server.py`、`session.py`、`cli.py`、`safety.py`、`input.py`、`indicator.py`、`audit.py`、`capture.py`）：工具面 **11 → 13**——新增 lifecycle 工具 `start`（幂等，可选 `label`，不接受 `window`；回复 `session_seq` / `role` / `filter` / `execution_mode` / `session` / `budget` / `audit` / `warnings`）与 `stop`（`reason: "done"|"abort"|"need_human"`，幂等且**永远可调**——不受会话/急停/预算门禁；撤下会话滤镜、释放控制器租约、**释放仍按住的键/鼠标键**、审计轮转回 `s000000`）；其余工具在 `start` 之前调用一律 `refused:"session-not-started"`。状态机 `IDLE → STARTING → ACTIVE → STOPPING → IDLE`，`session_seq` 每次 `start` 自增；`CU_SESSION_IDLE_S`（300）与 `CU_SESSION_MAX_S`（0 = 不设）到期自动收尾；跨进程 controller 租约（他进程持有时本进程以 `observer` 启动，变动调用 `refused:"controller-busy"`，`observer` 不开滤镜），`--shared` / `CU_SHARED=1` 跳过；`CU_EXECUTION_MODE` 目前只有 `coexist` 生效（其余回落写进 `warnings` / `fallback_applied`）。变动工具接受可选 `dry_run: true`：完整预检返回 `would_do` / `preflight`，不注入、不聚焦、不扣预算，仍写一行审计（`dry_run: true`）。**会话屏幕滤镜**：交互桌面 `CU_SCREEN_FILTER=auto`（默认开）在每次 `start()` 后为每个显示器开全屏淡染 + 2px 边 + 顶部 banner（运行中 `AI CONTROL`，急停后 `PAUSED - HUMAN`），`stop` 撤；`CU_SCREEN_FILTER_STYLE` = `aurora-tint`（默认）/ `minimal-edge` / `high-visibility`（拼错回落 `aurora-tint`）；fail-closed `CU_SCREEN_FILTER_FAIL_CLOSED=1`（探针失败或证明不了不进 AI 截图 → `start` 被拒 `refused:"filter-unavailable"` / `refused:"filter-capture-leak"`，会话回滚 IDLE）；探针结果在 `control_status.filter.probe`，顶层新增 `control_status.filter` 块；`--selftest --filter-probe`（仅与 `--selftest` 合用，exit 0/1/2）、`--selftest --json` 多 `filter` 字段、文本模式多 `filter_capture_excluded:` 行。审计布局改为 `<root>/<day>/<pid>-<sid8>/s<session_seq:06d>/actions.jsonl`，`action_id` 6 位 `a000001`，新增进程级单调 `global_seq`（旧的两级 `<day>/<sid8>` 仍被识别并清扫）。`control_status` 新增 `session` 块、`budget.unlimited`、`image_attachments.session_seq`。输入安全：注入的 Esc（`LLKHF_INJECTED`）不再切 panic；`key` 整段预检与 `click` 的 `modifiers` 命中保留组合（`Ctrl+Alt+Shift` + `F6..F12`）→ `refused:"reserved-hotkey"`；`key` 非法键名整段预检 → isError 文本（不再 JSON-RPC `-32603`）且不扣预算；前台为终端的 `type_text` / `key` → `refused:"sensitive-target"`（人类可设 `CU_ALLOW_TERMINAL_TYPING=1` 打开）。测试：`computer-use/tests/` 新增 `test_session_bracket.py`、`test_session_filter.py`、`test_key_preflight.py`、`test_p0_hard_properties.py`，并更新既有套件。文档同步：`computer-use/README.md`、`docs/computer-use.md`（新增「Session bracket & screen filter」章节）、`README.md`、`README.zh-CN.md`、`AGENTS.md`。**未改版本号、未发版**。
+
+### Changed
+
+- **computer-use P0 breaking 变更**：① 强制 `start` 前置——旧脚本须把调用包进 `start({})` … `stop({})` 的 `try/finally`，否则 `refused:"session-not-started"`；② `--budget` 默认 **0 = 不限**（旧 200 硬顶取消，设了上限才会计耗尽）；③ 默认滤镜开——交互桌面每次 `start()` 屏幕多一层全屏淡染 + 2px 边 + banner，`--indicator off` / `CU_INDICATOR=off` 只关脉冲指示器、**不影响会话滤镜**；④ 审计布局改为按会话分目录（见上）；⑤ `CU_IMAGE_BUDGET_BYTES` 默认 **16 MiB 每 `start()` 会话**（旧 4 MiB 每进程），每次 `start()` 重置本会话计数。
+
+### Removed
+
+- computer-use P0 移除：`--budget` 的默认 200 硬顶；`CU_IMAGE_BUDGET_BYTES` 的每进程 4 MiB 口径；旧 11 工具面无括号调用（现由 `start` / `stop` 夹住）；旧审计布局 `<day>/<sid8>/actions.jsonl` 的写入（旧目录仍被识别与清扫）；「进程只有 4 个窗口」的说法（指示器仍 4 窗，会话滤镜每显示器再加 1 个窗）。
+
 ## [1.11.6] - 2026-12-20
 
 ### Changed

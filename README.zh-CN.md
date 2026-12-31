@@ -169,7 +169,7 @@ opencode service restart
 - **`envProtect: "off"` 不再抬 env 文件路径红线**（`65f738f` + `3df9c2e`）。`off` 如今只管 R6 的细粒度 ask 面 + extra-deny；`.env` / shell rc 家族在任何取值下照旧拒，覆盖 `read` / `write` / `edit` / `glob` / `grep` 与带 env 文件路径的输入字段——发布出去的拒绝语原话写明了这个范围。1.9.8 之前的发布版里 `off` 会把路径面一并短路：那是缺陷，现已修复。
 - **computer-use 升级只要一次重启——一次就是下限**（`b3393a3`）。每个版本装进自己的带版本目录，不替换任何正在运行的文件，安装可以在 OpenCode 开着时做完；那一次重启只是让宿主加载新的 MCP command。1.9.7 及更早的安装器走的是原地 `uv tool install --force` 的两趟程序（历史）。
 - **插件不再对宿主内置浏览器设任何墙。** 2026-11-07 用户决定把 `v2-browser-gate.ts` 整层删除。**已接受并写明的后果**：被提供 `browser_*` 目录的角色经浏览器可达云元数据与私网地址——插件既不拦截、也不弹窗（2.x 本来就没有对话框）。保留的东西：`tm_webfetch` / `tm_search` 自己的地址红线、权限矩阵的角色可见性、`v2-offload` 保留寻址行的快照截断。
-- **computer-use 0.0.9 已发布**——桌面指示器升级为 **v6.1** 视觉（外缘 ~0.24 的极淡极光、向内 60–160px 渐隐；2px `#E6B450` 暖金边；顶部单行 banner；84px 蓝色光标辉光；Esc 停止钩子，从不吞键），**AI 截图零蓝光**不变；0.0.8 引入的 **11 工具面**（`list_windows` / `focus_window` / `move` / `wait`；7 个变动 / 4 个只读）与 0.0.7 的两个预算旋钮（`CU_AUDIT_MAX_BYTES`、`CU_IMAGE_BUDGET_BYTES`）保持不变。
+- **computer-use 0.0.9 已发布**——桌面指示器升级为 **v6.1** 视觉（外缘 ~0.24 的极淡极光、向内 60–160px 渐隐；2px `#E6B450` 暖金边；顶部单行 banner；84px 蓝色光标辉光；Esc 停止钩子，从不吞键），**AI 截图零蓝光**不变。（这里写的 11 工具面与每进程 4 MiB 图预算是 0.0.9 的状态；尚未发版的 P0 源码改动——13 工具、强制 `start`/`stop` 括号、`--budget` 默认不限、默认开启的会话屏幕滤镜——见下方**可选：计算机使用**一节。）
 
 **v2 注册九个受治理工具：** `tm_fetch`、`tm_webfetch`、`tm_search`、`tm_memory`、`tm_join`、`tm_stats`、`tm_board_write`、`tm_ledger`、`tm_goal`。
 
@@ -254,9 +254,9 @@ opencode service restart
 文件都不会被替换：安装这一步本身就能在 OpenCode 开着的时候做完。那一次重启只是为了让宿主加载新的
 command；完全零重启做不到——宿主只在启动时读 MCP 连接，而本安装器从不杀进程。
 
-已发布的 **computer-use 0.0.9** 带来 v6.1 桌面指示器（0.24 极淡极光、2px `#E6B450` 金边、顶部 banner、84px 蓝光标、Esc 停止钩子）并保留 0.0.8 的 11 工具面（7 变动 / 4 只读），0.0.7 的两个旋钮继续有效：`CU_AUDIT_MAX_BYTES`（默认 64 MiB——审计轨的总量上限，`0` = 不设上限）
-与 `CU_IMAGE_BUDGET_BYTES`（默认 4 MiB——本进程允许随回复附出的 JPEG 总预算；一张图没附出，既不等于屏幕是
-空的，也不等于画面没变化）。
+已发布的 **computer-use 0.0.9** 带来 v6.1 桌面指示器（0.24 极淡极光、2px `#E6B450` 金边、顶部 banner、84px 蓝光标、Esc 停止钩子），0.0.7 的审计旋钮继续有效：`CU_AUDIT_MAX_BYTES`（默认 64 MiB——审计轨的总量上限，`0` = 不设上限）。
+
+**0.0.9 之上的 P0 源码改动（尚未发版——breaking）：** 工具面现在是 **13 个**——每次会话都以 `start`（幂等，可带 `label`）开头、`stop`（`reason: done|abort|need_human`，幂等且永远可调）结尾，`start` 之前调用其它任何工具都返回 `refused:"session-not-started"`；`--budget` 默认改为 **0 = 不限**（旧的 200 硬顶已去掉），`--shared` 跳过跨进程控制器租约；**会话屏幕滤镜**在交互桌面默认开（`CU_SCREEN_FILTER=auto`，在指示器的 4 个窗口之外每个显示器再加 1 个全屏窗，fail-closed，探针在 `control_status.filter.probe`；`--indicator off` 关不掉它）；`CU_IMAGE_BUDGET_BYTES` 是**每个 `start()` 会话 16 MiB**（旧的是每进程 4 MiB；一张图没附出，既不等于屏幕是空的，也不等于画面没变化）；审计行改到 `<date>/<pid>-<sid8>/s<session_seq:06d>/actions.jsonl`，`action_id` 6 位并带 `global_seq`；输入安全加入注入 Esc 不切 panic、`reserved-hotkey` 拒绝、终端打字拒绝（`sensitive-target`，人类可设 `CU_ALLOW_TERMINAL_TYPING=1`）以及 `stop` 释放仍按住的键。**迁移：** 把旧调用包进 `start({})` … `stop({})` 的 `try/finally`。
 
 其余一切——带版本的目录如何回收、
 "拒绝"如何被记住从而永不再问、审计格式与撤销——都放在一个**刻意与安装手册分开**的页面里：

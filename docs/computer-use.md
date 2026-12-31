@@ -13,32 +13,69 @@
 |---|---|
 | Package | `computeruse-mcp` (Python), released as a **GitHub Release asset**, never on npm |
 | Tag / asset | `computeruse-v<ver>` / `computeruse_mcp-<ver>-py3-none-any.whl` |
-| Current | **0.0.9** —— 已发布（tag `computeruse-v0.0.9`；wheel 即 v6.1 指示器）。0.0.8 的 11 工具面与 0.0.7 的预算旋钮作为历史基线保留，0.0.7 的叙述在下面 **Budgets / 预算与回收旋钮** 一节（那两个环境变量自 0.0.7 起随包发布；0.0.6 及更早没有） |
+| Current | **0.0.9** —— 已发布（tag `computeruse-v0.0.9`；wheel 即 v6.1 指示器）。0.0.8 的 11 工具面与 0.0.7 的预算旋钮作为历史基线保留，0.0.7 的叙述在下面 **Budgets / 预算与回收旋钮** 一节（那两个环境变量自 0.0.7 起随包发布；0.0.6 及更早没有）。**源码已含 P0 会话括号（`start`/`stop`）与会话屏幕滤镜，尚未发版**——在发表前以源码为准 |
 | MCP server name | `computeruse` (one lowercase token — the host's action prefix stays stable) |
-| Tools | **11**: `screenshot` `click` `type_text` `key` `scroll` `drag` `list_windows` `focus_window` `move` `wait` `control_status` |
-| Budget split | **7 mutating** (`click` `type_text` `key` `scroll` `drag` `focus_window` `move`) count against the action budget; **4 read-only** (`screenshot` `list_windows` `wait` `control_status`) do not |
+| Tools | **13**: `start` `stop` `screenshot` `click` `type_text` `key` `scroll` `drag` `list_windows` `focus_window` `move` `wait` `control_status` |
+| Budget split | **2 lifecycle** (`start` `stop` — never budget-gated, `stop` always allowed) + **7 mutating** (`click` `type_text` `key` `scroll` `drag` `focus_window` `move`) count against the action budget; **4 read-only** (`screenshot` `list_windows` `wait` `control_status`) do not |
 | Allowed roles | `Team` (lead) · `ComputerUser` — the dedicated specialist. `researcher` and `tester` are **not** allowed |
 | Runtime | Python 3.12 + `uv` (`mss`, `Pillow`, `ctypes.SendInput`) |
 
 ---
 
-## Tools / 工具面（11）
+## Tools / 工具面（13）
 
 | tool | budget | arguments | notes |
 |---|---|---|---|
+| `start` | lifecycle | `label` (optional, 1..80) | **must be called before any other tool**; idempotent (`already_active:true`); never accepts `window`; answers `session_seq` / `role` / `filter` / `execution_mode` / `session` / `budget` / `audit` / `warnings` |
+| `stop` | lifecycle | `reason`: `done` (default) / `abort` / `need_human` | idempotent and **always allowed** (never gated by session/panic/budget); takes the session filter down, releases the controller lease and any still-held keys/buttons; `need_human` hands the desktop back for 2FA / CAPTCHA / passwords / logins |
 | `screenshot` | read-only | `display`, `region`, `include_image` (default false), `max_width` (1280), `window` | crops to a window without focusing; returns PNG path + sha1 + active window |
-| `click` | mutating | `x`, `y`, `button`, `clicks`, `modifiers`, `settle_ms`, `window` | returns before/after sha1 + verdict |
-| `type_text` | mutating | `text`, `expect_title` (required), `interval_ms`, `window` | focus mismatch types nothing; the text is never echoed |
-| `key` | mutating | `keys`, `expect_title` (required), `repeat`, `window` | shortcuts such as `ctrl+s` |
-| `scroll` | mutating | `x`, `y`, `delta` (120 = one notch), `horizontal`, `settle_ms`, `window` | vertical positive scrolls up |
-| `drag` | mutating | `from`, `to`, `button`, `duration_ms`, `settle_ms`, `window` | the button is released in a `finally` |
+| `click` | mutating | `x`, `y`, `button`, `clicks`, `modifiers`, `settle_ms`, `window`, `dry_run` | returns before/after sha1 + verdict; a reserved-hotkey modifier combo refuses `reserved-hotkey` |
+| `type_text` | mutating | `text`, `expect_title` (required), `interval_ms`, `window`, `dry_run` | focus mismatch types nothing; the text is never echoed; a terminal foreground refuses `sensitive-target` |
+| `key` | mutating | `keys`, `expect_title` (required), `repeat`, `window`, `dry_run` | shortcuts such as `ctrl+s`; whole-combo preflight (bad key name = isError text, reserved combo = `reserved-hotkey`, no budget charge) |
+| `scroll` | mutating | `x`, `y`, `delta` (120 = one notch), `horizontal`, `settle_ms`, `window`, `dry_run` | vertical positive scrolls up |
+| `drag` | mutating | `from`, `to`, `button`, `duration_ms`, `settle_ms`, `window`, `dry_run` | the button is released in a `finally` |
 | `list_windows` | read-only | `pattern`, `limit` (8), `window` (extra title filter) | never focuses; call it before guessing a title |
-| `focus_window` | mutating | `title` (required), `settle_ms`, `window` (used as the title if omitted) | answers `focus_before`/`focus_after` |
-| `move` | mutating | `x`, `y` | hover only, never a click; ignores `window` |
+| `focus_window` | mutating | `title` (required), `settle_ms`, `window` (used as the title if omitted), `dry_run` | answers `focus_before`/`focus_after` |
+| `move` | mutating | `x`, `y`, `dry_run` | hover only, never a click; ignores `window` |
 | `wait` | read-only | `ms` **or** `window` + `timeout_ms` + `foreground` | polls every 150 ms for a window to appear |
-| `control_status` | read-only | none | the authoritative budget/panic/indicator reading |
+| `control_status` | read-only | none | the authoritative budget/panic/indicator/session/filter reading |
 
-Every tool also accepts the generic `window: "<title substring>"` (see the next section).
+Read-only and mutating tools accept the generic `window: "<title substring>"` (see the next section); **`start` / `stop` do not**. Every mutating tool also accepts `dry_run: true`: full preflight (session / keys / reserved hotkey / terminal / hand-off / lease / panic) answering `would_do` + `preflight`, with no injection, no focus change, **no budget charge** and no after-frame — an audit row is still written (`dry_run: true`).
+
+Any tool other than `start` / `stop` called before `start` answers **`refused:"session-not-started"`** (hint: `Call start() before any computeruse tool; stop() is always allowed.`). Refusal codes are one enum in `server.py:REFUSAL_CODES`.
+
+---
+
+## Session bracket & screen filter — `start` / `stop` / 会话括号与屏幕滤镜
+
+**Breaking change (P0): every session is bracketed by `start` then `stop`.** Before P0 the 11 tools could be called directly; now any non-lifecycle tool before `start` is refused with `session-not-started`. Wrap the old calls:
+
+```python
+try:
+    tools.computeruse.start({})          # idempotent; optional label; no window arg
+    ...                                  # screenshot / click / type_text / key / ...
+finally:
+    tools.computeruse.stop({})           # idempotent; always callable; reason: done|abort|need_human
+```
+
+**会话括号**
+
+- `start` (no `window`): `label` optional (1..80). Idempotent — an already ACTIVE session answers `already_active:true` with the same `session_seq`. The reply carries `session_seq`, `role` (`controller` / `observer`), `filter` (status incl. `probe`), `execution_mode`, `execution_mode_requested`, `session{...}`, `budget`, `audit`, `warnings`.
+- `stop` (no `window`): `reason` ∈ `done` | `abort` | `need_human`. Idempotent and **always allowed** — never gated by session state, panic or budget. It takes the session filter down, releases the controller lease, **releases keys / mouse buttons still held (KEYUP / mouse-up)**, and rotates the audit back to `s000000`. `need_human` is the hand-back reason for 2FA / CAPTCHA / passwords / logins.
+- State machine `IDLE → STARTING → ACTIVE → STOPPING → IDLE`; `session_seq` increments on each `start`. Idle lease `CU_SESSION_IDLE_S` (default 300 s; any tool call refreshes activity) and max lifetime `CU_SESSION_MAX_S` (default 0 = off) auto-teardown like `stop`.
+- **Cross-process controller lease**: if another process holds it, this process starts as `observer` — read-only tools and `dry_run` work, mutating calls answer `refused:"controller-busy"`, and no session filter is shown. `--shared` or `CU_SHARED=1` skips the lease (a warning says so).
+- `CU_EXECUTION_MODE`: only `coexist` is effective in this build; any other request falls back with the reason in `warnings` and `start`'s `fallback_applied` — never silently.
+- Per-session image budget `CU_IMAGE_BUDGET_BYTES` (default **16 MiB**, was 4 MiB per process; `0` = unlimited) resets on each `start()`; the counters are reported by `control_status.image_attachments`.
+
+**会话屏幕滤镜（`start` 后开，`stop` 撤）**
+
+- On an interactive Windows desktop `CU_SCREEN_FILTER=auto` (the **default**) turns the filter ON for every `start()`: each monitor gets a full-screen tint + 2 px edge + a top-centre banner (`AI CONTROL` while active, `PAUSED - HUMAN` after the human presses panic Esc). `stop()` removes it. Style is the human's fixed choice via `CU_SCREEN_FILTER_STYLE`: `aurora-tint` (default — cold blue tint alpha 26 + 2 px edge), `minimal-edge` (no tint, 2 px edge only), `high-visibility` (tint alpha 58); a typo falls back to `aurora-tint`.
+- **`--indicator off` / `CU_INDICATOR=off` turns off the pulse indicator only — never the session filter.** The way out is the human's `CU_SCREEN_FILTER=off`.
+- **Fail-closed** (`CU_SCREEN_FILTER_FAIL_CLOSED`, default `1`): if the filter cannot be enabled, or cannot prove it stays out of AI captures, `start` is refused (`refused:"filter-unavailable"` / `refused:"filter-capture-leak"`), the session rolls back to IDLE and nothing stays armed. Human exits: `CU_SCREEN_FILTER=off` or `CU_SCREEN_FILTER_FAIL_CLOSED=0`.
+- The probe result lives in `control_status.filter.probe`; the top-level `control_status.filter` block carries `enabled` / `backend` / `capture_mode` / `style` / `affinity` / `active` / `probe`. The first `start` runs the probe (a few seconds' delay; the result is cached).
+- `computeruse --selftest --filter-probe` runs the same check from the CLI and prints `filter_capture_excluded: true|false|n/a capture_mode=… style=… reason=…` (exit 0 pass / 1 fail / 2 n/a); `--selftest --json` gains a `filter` field.
+- **The old "4 windows" statement no longer holds**: the pulse indicator still owns 4 windows, but the session filter adds one full-screen window per monitor (`filter_monitor_<i>`). Both are excluded from AI captures the same way (`WDA_EXCLUDEFROMCAPTURE` read-back, hide fallback).
+- The filter shares the indicator's capture exclusion, so the human's own screenshots/recordings do not show it either — the same stated trade-off.
 
 ---
 
@@ -71,9 +108,9 @@ points into uv's own tool dir until its next upgrade).
 
 ---
 
-## Window scope — `window:` on every tool / 窗口作用域
+## Window scope — `window:` on the 11 read-only / mutating tools / 窗口作用域
 
-Pass `window: "<substring of the title>"` and the call is about **that window**:
+Pass `window: "<substring of the title>"` and the call is about **that window** (`start` / `stop` do not accept it):
 
 | tool | behaviour with `window:` |
 |---|---|
@@ -100,8 +137,7 @@ to the largest title match — an app window beats its own dialog.
 
 **v6 design / v6 设计**
 
-- **4 windows:** `ambient_work` (rcWork), `ambient_taskbar` (the band), `banner` (top capsule), `cursor_glow` (84×84).
-  Both bloom windows are adjacent slices of ONE monitor-sized image generated from `seed + t`, so the seam is continuous
+- **4 indicator windows** (`ambient_work` (rcWork), `ambient_taskbar` (the band), `banner` (top capsule), `cursor_glow` (84×84)) **plus one session-filter window per monitor** (`filter_monitor_<i>`, see the session-bracket chapter) — so "4 windows in the process" is no longer true; `control_status.indicator.window_count` counts the indicator's own windows only. The indicator's bloom windows are adjacent slices of ONE monitor-sized image generated from `seed + t`, so the seam is continuous
   (`ambient_boundary_delta` ≤ 2/255). The normal layout never has a monitor-sized window.
 - **Very low aurora, 2 px gold edge.** Outer alpha ~0.24 fading inward:
   `0.02 + 0.22 * (0.75·e^(−d/70) + 0.25·e^(−d/160))`, centre ~0.02. Palette stays
@@ -110,8 +146,8 @@ to the largest title match — an app window beats its own dialog.
   `ambient_fps_target/actual`, `frame_ms_avg/p95`, `dropped_frames`.
 - **Banner:** top-centre 360×36 dark capsule `#141518` alpha ~230, radius 12, 1 px white 0.10 border, no glow; 13 px
   regular `msyh.ttc` white text, centred 7 px dot (#4C9AFF active / #F59E0B paused), **Esc** toggles control. The hook
-  never swallows a key: while visible each fresh Esc press toggles (take over / hand back while paused), auto-repeat does
-  not re-toggle, and `Ctrl+Alt+Shift+F12` remains as fallback.
+  never swallows a key: while visible each fresh **physical** Esc press toggles (take over / hand back while paused), auto-repeat does
+  not re-toggle, an **injected** Esc (hook flag `LLKHF_INJECTED`) is ignored, and `Ctrl+Alt+Shift+F12` remains as fallback.
 - **Cursor glow:** soft blue radial, centre alpha ~0.35, follows `GetCursorPos` at 60 fps; the real cursor is never changed.
 - **Standing-wave breathing, no marquee.** The plasma field localises the edge brightness; 36 sampled phases keep local lobes
   and the global peak jumps between fixed lobes (it does not slide around the frame).
@@ -120,11 +156,11 @@ to the largest title match — an app window beats its own dialog.
 
 **Screenshot zero-pollution / 截图零污染（hard requirement / 硬要求）**
 
-- `capture_mode="affinity"`: every one of the 4 windows gets `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` and a
-  `GetWindowDisplayAffinity` read-back; only an all-`WDA_EXCLUDEFROMCAPTURE` read-back selects this mode.
+- `capture_mode="affinity"`: every indicator window AND every session-filter window gets `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`
+  and a `GetWindowDisplayAffinity` read-back; only an all-`WDA_EXCLUDEFROMCAPTURE` read-back selects this mode.
 - `capture_mode="hide"`: any read-back that is not `true` (including `unknown`) falls back to real hiding with a 50 ms
-  event wait. bloom rendering runs on its own render thread, so the window thread answers `suspend` immediately even with all
-  4 windows up (measured: 10/10 suspends confirmed; 30/30 `_shot` clean, timeout delta 0).
+  event wait. bloom rendering runs on its own render thread, so the window thread answers `suspend` immediately even with the
+  4 indicator windows plus the per-monitor filter windows up (measured: 10/10 suspends confirmed; 30/30 `_shot` clean, timeout delta 0).
 - **Third verdict `capture-contaminated`**: if the indicator cannot be proven excluded during a grab (hide failed/timed out), the
   frame is NOT used as evidence — the reply names contamination instead of claiming `changed`.
 - **Probe evidence**: `--selftest --indicator-probe` prints `capture_excluded` plus `ai_view_blue_pixels` (must be `0`: our overlay
@@ -141,6 +177,9 @@ computeruse --indicator-sound both|start|off # CLI overrides CU_INDICATOR_SOUND
 CU_INDICATOR_FPS=60                          # 24..60; measured value wins over the target
 computeruse --selftest --indicator-probe     # ~1.5 s of light, AI/user view pixel counts, exit 0/1/2
 computeruse --indicator-preview              # writes aurora user (two phases)/ai PNGs to %TEMP%, prints paths+sizes
+# session filter (see the session-bracket chapter): CU_SCREEN_FILTER=auto|on|off (default auto),
+# CU_SCREEN_FILTER_STYLE=aurora-tint|minimal-edge|high-visibility, CU_SCREEN_FILTER_FAIL_CLOSED=1|0 (default 1)
+computeruse --selftest --filter-probe        # session filter probe: filter_capture_excluded: ..., exit 0/1/2
 ```
 
 `--indicator-preview` writes `cu-indicator-preview-aurora-user.png` / `-aurora-user-12.png` (two phases, 1280×720 =
@@ -246,7 +285,7 @@ writes a versioned directory in its place.
 
 ## Budgets / 预算与回收旋钮（**历史：随 computer-use 0.0.7 引入；0.0.8 起仍有效**）
 
-两个环境变量，都在**生成侧**生效，都遵循"非法值回落默认而非关掉闸门"：
+两个环境变量，都在**生成侧**生效，都遵循"非法值回落默认而非关掉闸门"。（动作预算的 `--budget` 自 P0 起**默认 0 = 不限**，旧的 200 硬顶已去掉；`control_status.budget` 用 `limit` / `used` / `unlimited` 如实报告。）
 
 - `CU_AUDIT_MAX_BYTES`（默认 64 MiB；`0` = 不设上限）：审计轨的**总量**上限——TTL 只回答"多旧"，
   从不回答"多少"（本机实测过 27 MB 而时钟远未到点的 run 目录）。回收单位是**整个 run 目录**，
@@ -255,13 +294,13 @@ writes a versioned directory in its place.
   已知边界：单个活跃 run 自身超限时本进程内无可驱逐对象，等下个进程回收。非法值（非整数）回落
   **默认**而不是 0 —— 一次拼写错不能把唯一的体量闸门悄悄关掉；`usage()` 另带 `cap_reason`，
   说清这一趟到底为什么没动。
-- `CU_IMAGE_BUDGET_BYTES`（默认 4 MiB；`0`/负 = 不设上限）：**单进程**附图字节预算；同一 target 上
+- `CU_IMAGE_BUDGET_BYTES`（默认 **16 MiB**，自 P0 起是**每个 `start()` 会话**的额度，旧的是单进程 4 MiB；`0`/负 = 不设上限）：附图字节预算，每次 `start()` 新会话重置本会话计数（repeat-frame 去重始终保留）；同一 target 上
   与上一帧内容等价的画面不再重复附图（截图是非文本部件，JIT 卸载管不到，只能生成侧省）。
   **未附图 ≠ 屏幕空白 ≠ 屏幕没有变化**——PNG 路径、sha1、verdict 与预算无关，照常落盘照常被判定；
-  `control_status` 报附图/去重/预算计数。被预算挡下的那一帧在返回里点名：`image_omitted` +
+  `control_status` 报附图/去重/预算计数，`image_attachments.session_seq` 指明这份计数属于哪次 `start()` 会话。被预算挡下的那一帧在返回里点名：`image_omitted` +
   `image_omitted_reason:"budget"`；去重记忆只在同一 target 内生效（memo 上限 64 个 target），
-  换窗口不等于上一张没发过，这不是跨会话的图像缓存。默认 4 MiB ≈ 10 张全屏帧（按 400 KB/张算）
-  或约 35 张典型小图；非法值同样回落默认，而不是回落成"不设上限"。
+  换窗口不等于上一张没发过，这不是跨会话的图像缓存。默认 16 MiB ≈ 40 张全屏帧（按 400 KB/张算）
+  或约 140 张典型小图；非法值同样回落默认，而不是回落成"不设上限"。
 
 两个值都只在**进程启动时读一次**：改完要重启这个 MCP 服务器才生效，正在跑的进程不会自己重置预算。
 实现事实源：`audit.py`（上限与 `usage()`）、`capture.py` + `server.py`（附图预算与去重）。
@@ -286,7 +325,9 @@ rm -f <config dir>/team-mode.computeruse-declined   # 4. only if you declined
 - **Elevated (UAC) windows are unreachable.** Only a Windows process can touch the secure desktop.
 - **Typed text bypasses the R2/R6 classifiers.** `type_text` sends keystrokes, not a shell
   string, so `shellGuard` / `pathGuard` never see it and the env-variable red line does not
-  exist on that path. Never type credentials with it.
+  exist on that path. A terminal foreground is refused by default (`refused:"sensitive-target"`)
+  unless the human sets `CU_ALLOW_TERMINAL_TYPING=1`; non-terminal editors/browser fields are
+  never refused. Never type credentials with it.
 - **Screenshots are not JIT-governed.** They are non-text parts, so the offload layer passes
   them through. Prefer `include_image:false` unless the model can read pixels.
 - **The role split is three layers, and only the first two are hard**: `permission.evaluate`
@@ -302,8 +343,11 @@ rm -f <config dir>/team-mode.computeruse-declined   # 4. only if you declined
 
 | | |
 |---|---|
-| Budget | 200 mutating actions per process; exhaustion refuses mutating calls and keeps read-only ones working |
-| Audit | `%LOCALAPPDATA%\te-river\computeruse\audit\<date>\<sid8>\actions.jsonl`, one row per action incl. `screenshot`; window titles and `expect_title` stored as length + sha1 **fingerprint**, never text; `type_text` records `text_len` + `text_sha1_8`; 7-day TTL |
+| Session | bracketed by `start` / `stop`; non-lifecycle calls before `start` refuse `session-not-started`; `stop` is idempotent and always allowed; idle `CU_SESSION_IDLE_S` (300 s) / max `CU_SESSION_MAX_S` (0 = off); cross-process controller lease (`observer` unless `--shared` / `CU_SHARED=1`); `CU_EXECUTION_MODE` only `coexist` effective |
+| Budget | `--budget` default **0 = unlimited** (was 200); 7 mutating tools count, 4 read-only + `start`/`stop` do not; optional `dry_run: true` previews without charging; exhaustion refuses mutating calls and keeps read-only ones working |
+| Audit | `<audit-root>\<date>\<pid>-<sid8>\s<session_seq:06d>\actions.jsonl` (`s000000` outside a session; `start` enters, `stop` rotates back), one row per action incl. `screenshot`, plus `session-start` / `session-stop` and `dry_run` rows; `action_id` six-digit per session (`a000001`), plus process-wide monotonic `global_seq`; window titles and `expect_title` stored as length + sha1 **fingerprint**, never text; `type_text` records `text_len` + `text_sha1_8`; 7-day TTL |
+| Filter | session screen filter on by default on an interactive desktop (`CU_SCREEN_FILTER=auto`, style via `CU_SCREEN_FILTER_STYLE`, default `aurora-tint`); fail-closed `CU_SCREEN_FILTER_FAIL_CLOSED=1` refuses `start` (`filter-unavailable` / `filter-capture-leak`); probe in `control_status.filter.probe`; `--indicator off` does **not** affect it; one extra window per monitor |
+| Input safety | injected Esc (`LLKHF_INJECTED`) never toggles panic; reserved combo (`Ctrl+Alt+Shift` + `F6..F12`) via `key`/`click` modifiers refuses `reserved-hotkey`; `key` whole-combo preflight (bad key name → isError text, no budget charge); terminal foreground `type_text` / `key` refuses `sensitive-target` unless `CU_ALLOW_TERMINAL_TYPING=1`; `stop` releases still-held keys/buttons |
 | Panic | a global hotkey toggles model ↔ human control; the ladder tries `Ctrl+Alt+Shift+F12`, then `F11`, then `F10` — `control_status` reports the one that **actually armed**, and `panic_armed:false` with an `error` means none did |
 | Verdict | every mutating tool returns `{before_sha1, after_sha1, changed_pixels_pct, verdict}`; `verdict` is `changed`, `no-observable-change` (an answer, not a failure) or `capture-contaminated` (the indicator could not be excluded, so the frame is not evidence) |
 | DPI | the process is per-monitor-v2 aware; coordinates are capture pixels of the same space |
@@ -320,4 +364,9 @@ rm -f <config dir>/team-mode.computeruse-declined   # 4. only if you declined
 | `control_status.version` ≠ the release you installed | the host is still running the old process → restart once more |
 | `keep <dir> — 有进程从这个目录跑着` | 正常：旧版本还在宿主手里活着。回收从不杀进程；重启之后再来一趟（或直接删 `<releases>` 整棵树） |
 | `computeruse_absent: "declaration-unread"` | the config file could not be parsed; a UTF-8 BOM is handled, anything else is reported rather than guessed |
-| Tools missing from the Code Mode catalog while `mcp connected … tools=11` appears in the log | the request surface and the catalog are different layers — `tm_stats` names which one is empty |
+| Tools missing from the Code Mode catalog while `mcp connected … tools=13` appears in the log | the request surface and the catalog are different layers — `tm_stats` names which one is empty |
+| `refused:"session-not-started"` | the caller did not bracket the work: call `start({})` first (see **Session bracket & screen filter**). `stop({})` is always allowed |
+| `refused:"filter-unavailable"` / `refused:"filter-capture-leak"` on `start` | the session screen filter could not be enabled, or could not prove it stays out of AI captures, with `CU_SCREEN_FILTER_FAIL_CLOSED=1` (default). Check `control_status.filter.probe` / `computeruse --selftest --filter-probe`; the human exits are `CU_SCREEN_FILTER=off` or `CU_SCREEN_FILTER_FAIL_CLOSED=0` |
+| `refused:"reserved-hotkey"` | the combo is `Ctrl+Alt+Shift` + `F6..F12` (human-only panic ladder); nothing was injected and no budget was charged |
+| `refused:"sensitive-target"` | the foreground window is a terminal; use `stop(reason:"need_human")` or have the human set `CU_ALLOW_TERMINAL_TYPING=1` |
+| Audit path changed after P0 | rows now live under `<date>\<pid>-<sid8>\s<session_seq:06d>\actions.jsonl` with 6-digit `action_id` (`a000001`) and a `global_seq`; legacy `<date>\<sid8>` directories are still recognised and swept |
