@@ -199,6 +199,7 @@ WM_APP_FRAME = WM_APP + 5
 WM_APP_FILTER_TICK = WM_APP + 6
 WM_APP_FILTER_ON = WM_APP + 7
 WM_APP_FILTER_OFF = WM_APP + 8
+WM_APP_CONFIRM_TONE = WM_APP + 9
 
 HALFTONE = 4
 COLORONCOLOR = 3
@@ -952,7 +953,8 @@ def banner_text_metrics(width: int, height: int, text: str, font) -> dict:
     }
 
 
-def _rounded_bar(width: int, height: int, panic: bool, hotkey: str, armed: bool, font=None):
+def _rounded_bar(width: int, height: int, panic: bool, hotkey: str, armed: bool, font=None,
+                 text_override: str | None = None):
     """Pre-render the Codex-style top banner: neutral dark capsule, no glow."""
     from PIL import Image, ImageDraw
 
@@ -961,6 +963,8 @@ def _rounded_bar(width: int, height: int, panic: bool, hotkey: str, armed: bool,
     draw = ImageDraw.Draw(image)
     if panic:
         text = "已暂停：你已接管 · 再按 Esc 交还"
+    elif text_override:
+        text = str(text_override)
     elif armed:
         text = "Computer Use 正在操作 · Esc 停止"
     else:
@@ -1850,6 +1854,10 @@ class Indicator:
         self._timer_id = 0
         self._watch_timer_id = 0
         self._wavs: dict = {}
+        # P3-C: temporary confirmation summary shown in the banner while waiting
+        # for the human's physical approve/deny hotkey (None = default text).
+        self._banner_override: str | None = None
+        self._banner_dirty = False
         self._paint_failed = False
         self._resume_silent = False
         self._font = None
@@ -1923,6 +1931,69 @@ class Indicator:
                 with self._lock:
                     self._starting = False
         return self.snapshot()
+
+    def set_banner_text(self, text: str | None) -> None:
+        """Temporarily override the banner text (None restores the default).
+
+        The frame surface belongs to the indicator window thread: when that
+        thread runs the re-render is posted to it (never done on the caller's
+        thread); with no thread (mode off / not started) there is no surface
+        to re-render and only the override is stored.
+        """
+        with self._lock:
+            self._banner_override = (str(text) if text else None)
+            self._banner_dirty = True
+        if self._thread_id:
+            self._post(WM_APP_PULSE)
+            return
+        try:
+            self._render_frames()
+            self._frame_pick.pop(BANNER_KEY, None)
+        except Exception:
+            pass
+
+    def clear_banner_text(self) -> None:
+        self.set_banner_text(None)
+
+    def show_banner_now(self, text: str | None = None) -> None:
+        """Show the banner immediately with (optional) override text.
+
+        A confirmation wait can outlive the idle hide, so this refreshes the
+        pulse clock AND posts the re-render + show to the window thread.
+        """
+        try:
+            with self._lock:
+                if text is not None:
+                    self._banner_override = str(text) if text else None
+                self._banner_dirty = True
+                self._last_pulse = time.monotonic()
+                self._pulse_gen += 1
+                self._pulses += 1
+            if self._thread_id:
+                self._post(WM_APP_PULSE)
+                return
+            self._render_frames()
+            self._frame_pick.pop(BANNER_KEY, None)
+        except Exception as exc:
+            self._set_error(exc)
+
+    def banner_text(self) -> str | None:
+        with self._lock:
+            return self._banner_override
+
+    def play_confirm_tone(self) -> bool:
+        """One short confirmation prompt tone (honours CU_INDICATOR_SOUND)."""
+        if self._sound_mode == "off":
+            return False
+        try:
+            if self._thread_id:
+                # WAV bookkeeping belongs to the window thread; post it there.
+                self._post(WM_APP_CONFIRM_TONE)
+            else:
+                self._play("confirm")
+            return True
+        except Exception:
+            return False
 
     def pulse(self, x=None, y=None) -> None:
         """Show/reset the indicator for an action at (x, y); omit for the primary monitor."""
@@ -2306,6 +2377,8 @@ class Indicator:
                 self._show_ack.set()
         elif message == WM_APP_FRAME:
             self._tick()
+        elif message == WM_APP_CONFIRM_TONE:
+            self._play("confirm")
         elif message == WM_APP_FILTER_TICK:
             self._filter_tick()
         elif message == WM_APP_FILTER_ON:
@@ -3232,9 +3305,13 @@ class Indicator:
         bl, bt, br, bb = self._rects[BANNER_KEY]
         banner_w = max(1, br - bl)
         banner_h = max(1, bb - bt)
+        with self._lock:
+            override = self._banner_override
         self._frames[BANNER_KEY] = {
-            "action": [_pill_bytes(banner_w, banner_h, False, self._hotkey_text(), self._armed_now(), self._font)],
-            "panic": [_pill_bytes(banner_w, banner_h, True, self._hotkey_text(), True, self._font)],
+            "action": [_pill_bytes(banner_w, banner_h, False, self._hotkey_text(), self._armed_now(), self._font,
+                                   text_override=override)],
+            "panic": [_pill_bytes(banner_w, banner_h, True, self._hotkey_text(), True, self._font,
+                                  text_override=override)],
         }
         glow = _premultiplied_bgra(_cursor_glow_image())
         self._frames[CURSOR_GLOW_KEY] = {"action": [glow], "panic": [glow]}
@@ -3438,6 +3515,17 @@ class Indicator:
         with self._lock:
             target = self._target
             suspended = self._suspended
+            dirty = self._banner_dirty
+            self._banner_dirty = False
+        if dirty:
+            # The banner override changed: re-rasterise on THIS (window) thread.
+            try:
+                self._render_frames()
+                self._frame_pick.pop(BANNER_KEY, None)
+                self._last_pill_alpha = -1
+                self._last_pill_variant = None
+            except Exception as exc:
+                self._set_error(exc)
         self._forced_hide_at = None
         if not self._windows:
             return
@@ -3562,6 +3650,9 @@ class Indicator:
             last = self._last_pulse
             gen = self._pulse_gen
             suspended = self._suspended
+            # An override is a pending human question (confirmation wait): it
+            # holds the banner visible past the idle fade until it is cleared.
+            held = bool(self._banner_override)
 
         forced = self._forced_hide_at
         if forced is not None and now >= forced:
@@ -3590,14 +3681,14 @@ class Indicator:
         else:
             self._panic_deadline = None
             idle_end = last + self._idle_s
-            active = (last > 0.0) and (now < idle_end + FADE_OUT_S)
+            active = held or ((last > 0.0) and (now < idle_end + FADE_OUT_S))
             variant = "action"
             phase = flow_phase(now)
             fade = 1.0
             breath = BREATH_MIN + (1.0 - BREATH_MIN) * (
                 0.5 + 0.5 * math.sin(2 * math.pi * (now % BREATH_PERIOD_S) / BREATH_PERIOD_S)
             )
-            if active and now >= idle_end:
+            if not held and active and now >= idle_end:
                 fade = max(0.0, 1.0 - ((now - idle_end) / FADE_OUT_S))
 
         if forced is not None:
@@ -3661,6 +3752,10 @@ class Indicator:
                 path = base + "-stop.wav"
                 write_tone_wav(path, [(520.0, 50.0)])
                 self._wavs["stop"] = path
+            if "confirm" not in self._wavs:
+                path = base + "-confirm.wav"
+                write_tone_wav(path, [(880.0, 55.0), (1175.0, 70.0)])
+                self._wavs["confirm"] = path
         except Exception as exc:
             with self._lock:
                 self._sound_error = f"{type(exc).__name__}: {exc}"
@@ -3691,8 +3786,12 @@ class Indicator:
         self._wavs = {}
 
 
-def _pill_bytes(width: int, height: int, panic: bool, hotkey: str, armed: bool, font=None) -> bytes:
-    return _premultiplied_bgra(_rounded_bar(width, height, panic, hotkey, armed, font=font))
+def _pill_bytes(width: int, height: int, panic: bool, hotkey: str, armed: bool, font=None,
+                text_override: str | None = None) -> bytes:
+    return _premultiplied_bgra(
+        _rounded_bar(width, height, panic, hotkey, armed, font=font,
+                     text_override=text_override)
+    )
 
 
 # =========================================================================

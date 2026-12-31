@@ -64,6 +64,88 @@ DEFAULT_RESTORE_CURSOR = False
 
 WM_QUIT = 0x0012
 
+# P3-C physical confirmation hotkeys: Ctrl+Alt+Shift+F9 approve / F8 deny.
+# Detected on the EXISTING WH_KEYBOARD_LL hook thread (never RegisterHotKey, so
+# err=1409 exclusive-reservation conflicts cannot happen).
+CONFIRM_APPROVE_VK = 0x78  # F9
+CONFIRM_DENY_VK = 0x77     # F8
+_MOD_VKS = {
+    "ctrl": frozenset({0x11, 0xA2, 0xA3}),   # VK_CONTROL / LCONTROL / RCONTROL
+    "alt": frozenset({0x12, 0xA4, 0xA5}),    # VK_MENU / LMENU / RMENU
+    "shift": frozenset({0x10, 0xA0, 0xA1}),  # VK_SHIFT / LSHIFT / RSHIFT
+}
+
+
+def _state_mods(state) -> dict:
+    """Accept a dict ({ctrl/alt/shift: bool}) or a set/list of held modifier VKs."""
+    if isinstance(state, (set, frozenset, list, tuple)):
+        held = {int(v) for v in state if isinstance(v, int) or str(v).isdigit()}
+        return {name: bool(held & vks) for name, vks in _MOD_VKS.items()}
+    state = state if isinstance(state, dict) else {}
+    out = {"ctrl": False, "alt": False, "shift": False}
+    for key, value in state.items():
+        name = str(key).strip().lower()
+        if name in ("ctrl", "control"):
+            out["ctrl"] = bool(value)
+        elif name in ("alt", "menu"):
+            out["alt"] = bool(value)
+        elif name == "shift":
+            out["shift"] = bool(value)
+    return out
+
+
+def confirm_hotkey_action(vk, physical_mod_state, injected) -> str | None:
+    """'approve' (Ctrl+Alt+Shift+F9) | 'deny' (F8 combo) | None.
+
+    Injected events (our own SendInput or a lower-IL injector) never count;
+    all three modifier keys must be PHYSICALLY held right now.
+    """
+    if bool(injected):
+        return None
+    mods = _state_mods(physical_mod_state)
+    if not (mods["ctrl"] and mods["alt"] and mods["shift"]):
+        return None
+    try:
+        code = int(vk)
+    except Exception:
+        return None
+    if code == CONFIRM_APPROVE_VK:
+        return "approve"
+    if code == CONFIRM_DENY_VK:
+        return "deny"
+    return None
+
+
+def is_confirm_hotkey(vk, physical_mod_state, injected) -> bool:
+    """True when `vk` is F9/F8 with all three physical modifiers held (physical only)."""
+    return confirm_hotkey_action(vk, physical_mod_state, injected) is not None
+
+
+def async_modifier_state() -> dict | None:
+    """GetAsyncKeyState cross-check of the modifiers physically down right now.
+
+    The hook-tracked modifier set can get stuck when a keyup event is lost
+    (desktop switch, hook restart) — that would let an unmodified F9/F8 act as
+    a confirmation.  This is the OS's own answer: None when it cannot be read
+    (non-Windows), otherwise {ctrl, alt, shift: bool}.
+    """
+    if not IS_WINDOWS:
+        return None
+    try:
+        user32, _ = _win_libs()
+    except Exception:
+        return None
+    out = {"ctrl": False, "alt": False, "shift": False}
+    try:
+        for name, vk in (("ctrl", 0x11), ("alt", 0x12), ("shift", 0x10)):
+            out[name] = bool(int(user32.GetAsyncKeyState(int(vk))) & 0x8000)
+    except Exception:
+        return None
+    return out
+
+
+_AUTO_CROSSCHECK = object()
+
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
     _fields_ = [
@@ -102,6 +184,10 @@ def is_physical_mouse_flags(flags) -> bool:
 
 def is_key_down_message(msg) -> bool:
     return int(msg) in KEY_DOWN_MESSAGES
+
+
+def is_key_up_message(msg) -> bool:
+    return int(msg) in KEY_UP_MESSAGES
 
 
 def is_mouse_down_message(msg) -> bool:
@@ -261,8 +347,11 @@ _MS_PROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t, c
 class PhysicalInputMonitor:
     """Dedicated message-pump thread owning WH_KEYBOARD_LL + WH_MOUSE_LL."""
 
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, mod_crosscheck=_AUTO_CROSSCHECK):
         self._clock = clock
+        if mod_crosscheck is _AUTO_CROSSCHECK:
+            mod_crosscheck = async_modifier_state if IS_WINDOWS else None
+        self._mod_crosscheck = mod_crosscheck if callable(mod_crosscheck) else None
         self._lock = threading.Lock()
         self._armed = False
         self._error: str | None = None
@@ -270,6 +359,10 @@ class PhysicalInputMonitor:
         self._buttons_down = 0
         self._last_button_event_mono: float | None = None
         self._event_seq = 0
+        # P3-C confirmation hotkey state (physical keys only).
+        self._mod_keys_down: set[int] = set()
+        self._confirm_seq = 0
+        self._confirm_action: str | None = None
         self._thread: threading.Thread | None = None
         self._thread_id = 0
         self._stop = threading.Event()
@@ -288,6 +381,8 @@ class PhysicalInputMonitor:
             self._error = None
             self._buttons_down = 0
             self._last_button_event_mono = None
+            self._mod_keys_down = set()
+            self._confirm_action = None
         if not IS_WINDOWS:
             with self._lock:
                 self._error = "not-windows"
@@ -337,6 +432,8 @@ class PhysicalInputMonitor:
             self._thread_id = 0
             self._buttons_down = 0
             self._last_button_event_mono = None
+            self._mod_keys_down = set()
+            self._confirm_action = None
 
     @property
     def armed(self) -> bool:
@@ -416,7 +513,7 @@ class PhysicalInputMonitor:
         try:
             if n_code >= 0:
                 kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                self._record_keyboard(int(wparam), int(kb.flags))
+                self._record_keyboard(int(wparam), int(kb.flags), vk=int(kb.vkCode))
         except Exception:
             pass
         try:
@@ -437,15 +534,78 @@ class PhysicalInputMonitor:
             return 0
 
     # -- state transitions (pure enough to drive from tests) --------------
-    def _record_keyboard(self, wparam, flags) -> bool:
+    def _physical_mod_state_locked(self) -> dict:
+        return {
+            name: bool(self._mod_keys_down & vks) for name, vks in _MOD_VKS.items()
+        }
+
+    def _record_keyboard(self, wparam, flags, vk=None) -> bool:
         if not is_physical_keyboard_flags(flags):
+            # Injected keys never touch the physical modifier state or confirm.
             return False
         now = self._clock()
         with self._lock:
             self._last_input_mono = now
             if is_key_down_message(wparam):
                 self._event_seq += 1
+            if vk is not None:
+                try:
+                    code = int(vk)
+                except Exception:
+                    code = None
+                if code is not None:
+                    if is_key_down_message(wparam):
+                        if any(code in vks for vks in _MOD_VKS.values()):
+                            self._mod_keys_down.add(code)
+                        # Cross-check ONLY on the confirm key itself: inside a
+                        # WH_KEYBOARD_LL callback the event is not yet in the
+                        # OS async key state (a blocked key never updates it),
+                        # so cross-checking a modifier's own keydown would read
+                        # "up" and heal away the key just pressed.
+                        if code in (CONFIRM_APPROVE_VK, CONFIRM_DENY_VK):
+                            action = self._cross_checked_confirm_action_locked(code)
+                            if action is not None:
+                                self._confirm_seq += 1
+                                self._confirm_action = action
+                    elif is_key_up_message(wparam):
+                        self._mod_keys_down.discard(code)
         return True
+
+    def _cross_checked_confirm_action_locked(self, vk: int) -> str | None:
+        fn = self._mod_crosscheck
+        if fn is not None:
+            try:
+                cross = fn()
+            except Exception:
+                cross = None
+            if isinstance(cross, dict) and cross:
+                mods = _state_mods(cross)
+                for name, vks in _MOD_VKS.items():
+                    if not mods[name]:
+                        # A lost keyup leaves the tracked set stuck ON; the OS
+                        # async state is ground truth, so heal and refuse —
+                        # an unmodified F9/F8 must never confirm.
+                        self._mod_keys_down -= set(vks)
+                if not (mods["ctrl"] and mods["alt"] and mods["shift"]):
+                    return None
+        return confirm_hotkey_action(
+            vk, self._physical_mod_state_locked(), False
+        )
+
+    def physical_modifier_state(self) -> dict:
+        with self._lock:
+            return self._physical_mod_state_locked()
+
+    def confirm_event_seq(self) -> int:
+        with self._lock:
+            return int(self._confirm_seq)
+
+    def confirm_action_since(self, seq: int) -> str | None:
+        """'approve' | 'deny' when a physical confirm hotkey landed AFTER `seq`."""
+        with self._lock:
+            if self._confirm_seq > int(seq):
+                return self._confirm_action
+            return None
 
     def _record_mouse(self, wparam, flags) -> bool:
         if not is_physical_mouse_flags(flags):
@@ -464,6 +624,11 @@ class PhysicalInputMonitor:
         with self._lock:
             self._buttons_down = 0
             self._last_button_event_mono = None
+
+    def reset_modifiers(self) -> None:
+        """Desktop-switch self-heal: clear a possibly-stuck physical modifier set."""
+        with self._lock:
+            self._mod_keys_down = set()
 
     def _heal_buttons_locked(self, now: float) -> None:
         if self._buttons_down > 0 and self._last_button_event_mono is not None:

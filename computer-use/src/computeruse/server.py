@@ -28,7 +28,7 @@ import time
 import traceback
 from datetime import datetime
 
-from . import SERVER_NAME, __version__, audit as audit_mod, capture, capture_backend as capture_backend_mod, diff, dpi, indicator as indicator_mod, input as input_mod, native_input, postcondition as postcondition_mod, risk as risk_mod, safety, session as session_mod, uia as uia_mod
+from . import SERVER_NAME, __version__, audit as audit_mod, capture, capture_backend as capture_backend_mod, confirmation as confirmation_mod, diff, dpi, indicator as indicator_mod, input as input_mod, native_input, postcondition as postcondition_mod, risk as risk_mod, safety, session as session_mod, uia as uia_mod
 
 DEFAULT_BUDGET = 0
 DEFAULT_TTL_DAYS = 7
@@ -152,6 +152,19 @@ HINT_CAPTCHA_RISK = (
 HINT_CONFIRMATION_UNAVAILABLE = (
     "Human confirmation hook is not armed; call stop() or ask the human to check "
     "keyboard hook / set CU_CONFIRM_RISK=0."
+)
+HINT_CONFIRMATION_TIMEOUT = (
+    "Human physical confirmation timed out ({seconds}s; no Ctrl+Alt+Shift+F9); "
+    "nothing was injected and the budget was not charged. Ask the human to confirm and retry, "
+    "or set CU_CONFIRM_RISK=0."
+)
+HINT_CONFIRMATION_DENIED = (
+    "Human pressed Ctrl+Alt+Shift+F8 (deny); nothing was injected and the budget was not charged. "
+    "Do not retry blindly — ask the human whether to proceed."
+)
+HINT_CONFIRMATION_STALE = (
+    "The approved confirmation bound a target/session snapshot that changed before execution "
+    "(stale; {reason}); nothing was injected. Re-observe the target and retry."
 )
 
 # An attachment was withheld: what the reply says, and what it must never be read
@@ -1045,6 +1058,9 @@ class ComputerUseServer:
         self._yield_stats = {"waits": 0, "total_waited_ms": 0, "busy_refusals": 0}
         # P3-B risk/confirmation policy: env knobs are read ONCE at startup.
         self._risk_policy = risk_mod.read_policy()
+        # P3-C: per-call approved confirmation snapshot (in-memory only; no hash
+        # ever leaves the process).
+        self._confirmed_binding: dict | None = None
         self.audit = audit_mod.AuditTrail(root=audit_root, ttl_days=ttl_days)
         if self._risk_policy.get("pattern_errors"):
             log(
@@ -1124,8 +1140,13 @@ class ComputerUseServer:
         hotkey = self.panic.start()
         if not hotkey["armed"]:
             self._log(f"WARNING panic hotkey not armed: {hotkey['error']}")
-        # CU_HUMAN_YIELD=0: do not install system-wide LL hooks at all.
-        if self._human_policy.get("human_yield"):
+        # CU_HUMAN_YIELD=0: do not install system-wide LL hooks at all — unless
+        # CU_CONFIRM_RISK=1 needs the same WH_KEYBOARD_LL hook for the physical
+        # confirmation hotkeys (Ctrl+Alt+Shift+F9 approve / F8 deny).
+        need_monitor = bool(self._human_policy.get("human_yield")) or bool(
+            self._risk_policy.get("confirm_risk")
+        )
+        if need_monitor:
             self._monitor_attempted = True
             try:
                 monitor_state = self.input_monitor.start()
@@ -1513,9 +1534,15 @@ class ComputerUseServer:
             block["error"] = snap["error"]
         return block
 
-    def _busy_from_snapshot(self, snap: dict) -> tuple[bool, str | None]:
+    def _busy_from_snapshot(
+        self, snap: dict, *, ignore_recent: bool = False
+    ) -> tuple[bool, str | None]:
         if int(snap.get("physical_buttons_down") or 0) > 0:
             return True, "buttons-down"
+        if ignore_recent:
+            # The physical approve hotkey itself is recent input: the yield gate
+            # must not read it as the human typing.  Held buttons still count.
+            return False, None
         age = snap.get("last_physical_input_age_ms")
         threshold = int(self._human_policy.get("yield_ms") or 0)
         if age is not None and threshold > 0 and int(age) < threshold:
@@ -1540,7 +1567,7 @@ class ComputerUseServer:
             self._yield_stats["waits"] += 1
             self._yield_stats["total_waited_ms"] += waited_ms
 
-    def _human_yield_wait(self) -> str:
+    def _human_yield_wait(self, *, ignore_recent: bool = False) -> str:
         """P1.5 yield gate: 'ok' | 'busy' | 'cancelled'.
 
         Uses ONLY the physical-input monitor (never GetLastInputInfo).  Disabled
@@ -1558,7 +1585,7 @@ class ComputerUseServer:
             return "ok"
         if not snap.get("armed"):
             return "ok"
-        busy, _why = self._busy_from_snapshot(snap)
+        busy, _why = self._busy_from_snapshot(snap, ignore_recent=ignore_recent)
         if not busy:
             return "ok"
         max_wait_s = max(0.0, int(policy.get("yield_max_wait_ms") or 0) / 1000.0)
@@ -1586,7 +1613,7 @@ class ComputerUseServer:
                 break
             if not snap.get("armed"):
                 break
-            busy, _why = self._busy_from_snapshot(snap)
+            busy, _why = self._busy_from_snapshot(snap, ignore_recent=ignore_recent)
             if not busy:
                 self._record_yield_wait(started)
                 return "ok"
@@ -1622,8 +1649,11 @@ class ComputerUseServer:
             redact_from=redact_from,
         )
 
-    def _yield_precheck(self, action: str, args_echo: dict, pulse_xy=None, redact_from=None) -> dict | None:
-        outcome = self._human_yield_wait()
+    def _yield_precheck(
+        self, action: str, args_echo: dict, pulse_xy=None, redact_from=None,
+        ignore_recent: bool = False,
+    ) -> dict | None:
+        outcome = self._human_yield_wait(ignore_recent=ignore_recent)
         if outcome == "busy":
             return self._user_input_busy_refusal(action, args_echo, redact_from)
         if outcome == "cancelled":
@@ -1652,16 +1682,18 @@ class ComputerUseServer:
         return (lambda: self._physical_event_seq() > start), True
 
     def _reset_input_buttons(self) -> None:
-        """Desktop-switch self-heal: clear a possibly-stale buttons-down count."""
+        """Desktop-switch self-heal: clear a possibly-stale buttons-down count
+        and a possibly-stuck physical modifier set."""
         mon = self.input_monitor
         if mon is None:
             return
-        try:
-            fn = getattr(mon, "reset_buttons", None)
-            if callable(fn):
-                fn()
-        except Exception:
-            pass
+        for name in ("reset_buttons", "reset_modifiers"):
+            try:
+                fn = getattr(mon, name, None)
+                if callable(fn):
+                    fn()
+            except Exception:
+                pass
 
     def _app_policy_active(self) -> bool:
         policy = self._human_policy
@@ -1820,7 +1852,10 @@ class ComputerUseServer:
             cls = safety.window_class_of(hwnd)
         title = str(info.get("title") or "")
         process = str(info.get("process") or "")
-        if hwnd and not title and not process:
+        if hwnd and not title and (not process or process.casefold() == "unknown"):
+            # A dead HWND describes as title="" / process="unknown"; that must
+            # stay a fail-closed classification error, never silently degrade
+            # to "reversible" (which would skip the confirmation gate).
             raise RuntimeError("target window metadata unreadable")
         if not (hwnd or title or process):
             return None
@@ -2060,6 +2095,473 @@ class ComputerUseServer:
                 extra["target"] = info.get("_elevation_target")
         return self._refuse(action, code, args_echo, hint, extra, redact_from=redact_from)
 
+    # -- P3-C physical human confirmation -----------------------------------
+    def _confirmation_armed(self) -> bool:
+        """True when the keyboard hook is installed AND exposes confirm events."""
+        mon = self.input_monitor
+        if mon is None:
+            return False
+        try:
+            snap = mon.snapshot() or {}
+            armed = bool(snap.get("armed", False))
+        except Exception:
+            return False
+        if not armed:
+            return False
+        return callable(getattr(mon, "confirm_event_seq", None)) and callable(
+            getattr(mon, "confirm_action_since", None)
+        )
+
+    def _confirmation_seq(self) -> int:
+        mon = self.input_monitor
+        try:
+            return int(mon.confirm_event_seq())
+        except Exception:
+            return 0
+
+    def _confirmation_action_since(self, seq: int) -> str | None:
+        mon = self.input_monitor
+        try:
+            action = mon.confirm_action_since(int(seq))
+        except Exception:
+            return None
+        return action if action in ("approve", "deny") else None
+
+    @staticmethod
+    def _confirmation_selector(action: str, raw_args) -> str | None:
+        """The window selector the caller named (`window:` or focus_window title)."""
+        args = raw_args if isinstance(raw_args, dict) else {}
+        win = args.get("window")
+        if win and action != "move":
+            # `move` acts on coordinates and ignores `window:`.
+            return str(win)
+        if action == "focus_window":
+            title = args.get("title")
+            if title:
+                return str(title)
+        return None
+
+    def _confirmation_target_hwnd(
+        self, action: str, raw_args, *, target_window=None, risk_element=None,
+        window_selector=None,
+    ) -> int:
+        args = raw_args if isinstance(raw_args, dict) else {}
+        selector = window_selector or self._confirmation_selector(action, args)
+        if selector:
+            try:
+                win = _resolve_window(
+                    str(selector), exclude_hwnds=self._own_overlay_hwnds()
+                )
+                if int(win.get("hwnd") or 0):
+                    return int(win.get("hwnd"))
+            except Exception:
+                pass  # fall through to the caller's resolved target / point probe
+        if isinstance(target_window, dict) and target_window.get("hwnd"):
+            return int(target_window.get("hwnd") or 0)
+        if isinstance(risk_element, dict) and risk_element.get("hwnd"):
+            return int(risk_element.get("hwnd") or 0)
+        try:
+            if action in ("type_text", "key"):
+                return int((input_mod.foreground_window() or {}).get("hwnd") or 0)
+            if action in ("click", "scroll", "move"):
+                x, y = args.get("x"), args.get("y")
+                if isinstance(x, int) and isinstance(y, int):
+                    win = input_mod.window_at_skip_own(
+                        x, y, self._own_overlay_hwnds()
+                    ) or {}
+                    return int(win.get("hwnd") or 0)
+            if action == "drag":
+                to = args.get("to")
+                if isinstance(to, (list, tuple)) and len(to) >= 2:
+                    win = input_mod.window_at_skip_own(
+                        int(to[0]), int(to[1]), self._own_overlay_hwnds()
+                    ) or {}
+                    return int(win.get("hwnd") or 0)
+        except Exception:
+            return 0
+        return 0
+
+    def _confirmation_snapshot(
+        self, action: str, raw_args, *, target_window=None, risk_element=None,
+        window_selector=None,
+    ) -> dict:
+        """Frozen in-memory confirmation snapshot (binding hash never leaves)."""
+        args = raw_args if isinstance(raw_args, dict) else {}
+        sess = self.session
+        selector = window_selector or self._confirmation_selector(action, args)
+        selector = str(selector) if selector else None
+        hwnd = self._confirmation_target_hwnd(
+            action, args, target_window=target_window, risk_element=risk_element,
+            window_selector=selector,
+        )
+        expect_tree = args.get("expect_tree_sha1")
+        ref = args.get("ref")
+        return {
+            "binding_sha256": confirmation_mod.binding_sha256(
+                action, args, target_hwnd=hwnd,
+                expect_tree_sha1=expect_tree, ref=ref,
+                session_seq=int(sess.session_seq),
+            ),
+            "target_hwnd": int(hwnd),
+            # Kept so a stale recheck re-resolves the ORIGINAL selector instead
+            # of trusting a pre-wait window dict that a dead window cannot refute.
+            "window": selector,
+            "expect_tree_sha1": expect_tree,
+            "ref": ref,
+            "session_seq": int(sess.session_seq),
+            "workspace_entered": bool(
+                getattr(sess, "workspace_entered_by_session", False)
+            ),
+            "exec_mode": str(getattr(sess, "exec_mode_effective", "")),
+        }
+
+    def _confirmation_snapshot_matches(
+        self, stored, action: str, raw_args, *, target_window=None, risk_element=None
+    ) -> bool:
+        if not isinstance(stored, dict) or not stored.get("binding_sha256"):
+            return False
+        try:
+            current = self._confirmation_snapshot(
+                action, raw_args, target_window=target_window, risk_element=risk_element,
+                window_selector=stored.get("window"),
+            )
+        except Exception:
+            return False
+        return (
+            stored.get("binding_sha256") == current.get("binding_sha256")
+            and int(stored.get("session_seq", -1)) == int(current.get("session_seq", -2))
+        )
+
+    def _confirmation_banner_text(
+        self, action: str, raw_args, *, target_window=None, risk_element=None
+    ) -> str:
+        target_title = None
+        args = raw_args if isinstance(raw_args, dict) else {}
+        try:
+            if isinstance(target_window, dict):
+                win = self._window_risk_info(target_window) or {}
+                target_title = win.get("title") or target_window.get("title")
+            elif isinstance(risk_element, dict) and risk_element.get("hwnd"):
+                win = self._window_risk_info(
+                    {"hwnd": int(risk_element.get("hwnd") or 0)}
+                ) or {}
+                target_title = win.get("title")
+            elif action in ("type_text", "key"):
+                win = self._window_risk_info(input_mod.foreground_window()) or {}
+                target_title = win.get("title")
+            elif action in ("click", "scroll", "move"):
+                x, y = args.get("x"), args.get("y")
+                if isinstance(x, int) and isinstance(y, int):
+                    win = self._window_risk_info(
+                        input_mod.window_at_skip_own(x, y, self._own_overlay_hwnds())
+                        or {}
+                    ) or {}
+                    target_title = win.get("title")
+            elif action == "drag":
+                to = args.get("to")
+                if isinstance(to, (list, tuple)) and len(to) >= 2:
+                    win = self._window_risk_info(
+                        input_mod.window_at_skip_own(
+                            int(to[0]), int(to[1]), self._own_overlay_hwnds()
+                        )
+                        or {}
+                    ) or {}
+                    target_title = win.get("title")
+            elif action == "focus_window":
+                title = str(args.get("title") or args.get("window") or "")
+                if title:
+                    try:
+                        resolved = _resolve_window(
+                            title, exclude_hwnds=self._own_overlay_hwnds()
+                        )
+                        target_title = (resolved or {}).get("title") or title
+                    except Exception:
+                        target_title = title
+        except Exception:
+            target_title = None
+        element_name = None
+        if isinstance(risk_element, dict):
+            element_name = str(risk_element.get("name") or "")
+        return confirmation_mod.confirmation_banner_text(
+            action, raw_args, target_title=target_title, element_name=element_name
+        )
+
+    def _confirmation_banner_show(self, text: str) -> bool:
+        ind = self.indicator
+        if ind is None:
+            return False  # CU_INDICATOR off / bare server: hotkey-only, no banner
+        show = getattr(ind, "show_banner_now", None)
+        if callable(show):
+            try:
+                show(text)
+                return True
+            except Exception:
+                pass
+        fn = getattr(ind, "set_banner_text", None)
+        if callable(fn):
+            try:
+                fn(text)
+                return True
+            except Exception:
+                return False
+        return False
+
+    def _confirmation_banner_clear(self) -> None:
+        ind = self.indicator
+        if ind is None:
+            return
+        fn = getattr(ind, "set_banner_text", None)
+        if callable(fn):
+            try:
+                fn(None)
+                return
+            except Exception:
+                pass
+        fn = getattr(ind, "clear_banner_text", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def _confirmation_sound(self) -> None:
+        ind = self.indicator
+        if ind is None:
+            return
+        fn = getattr(ind, "play_confirm_tone", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def _confirmation_window_alive(self, hwnd: int) -> bool:
+        """True when `hwnd` still names a live window.
+
+        `input.describe_window(dead)` is still a truthy dict (title "", process
+        "unknown", pid 0, rect None), so truthiness proves nothing: a dead
+        window has no title, no real process AND no class name.
+        """
+        try:
+            info = input_mod.describe_window(int(hwnd)) or {}
+        except Exception:
+            return False
+        if not isinstance(info, dict) or not info:
+            return False
+        title = str(info.get("title") or "").strip()
+        process = str(info.get("process") or "").strip().lower()
+        if title or process not in ("", "unknown"):
+            return True
+        try:
+            cls = str(safety.window_class_of(int(hwnd)) or "").strip()
+        except Exception:
+            cls = ""
+        return bool(cls)
+
+    def _confirmation_stale_reason(
+        self, snapshot, action: str, raw_args, *, target_window=None,
+        risk_element=None, include_probes: bool = True,
+    ) -> str | None:
+        """Why the approved snapshot no longer holds (None = still valid).
+
+        `include_probes=False` runs inside the inject lock: only cheap checks
+        (in-memory state + Win32 window liveness/resolution) — the slow UIA
+        `probe_runtime_alive` stays outside the lock.
+        """
+        if not isinstance(snapshot, dict):
+            return "no-snapshot"
+        if self.panic.state != "ai":
+            return "user-took-control"
+        sess = self.session
+        stop_event = getattr(sess, "stop_event", None)
+        if sess.state != session_mod.ACTIVE or (
+            stop_event is not None and stop_event.is_set()
+        ):
+            return "session-stopped"
+        if int(sess.session_seq) != int(snapshot.get("session_seq", -1)):
+            return "session-seq-changed"
+        if bool((safety.secure_desktop_probe() or {}).get("active")):
+            return "desktop-changed"
+        if bool(getattr(sess, "workspace_entered_by_session", False)) != bool(
+            snapshot.get("workspace_entered", False)
+        ):
+            return "workspace-changed"
+        if str(getattr(sess, "exec_mode_effective", "")) != str(
+            snapshot.get("exec_mode", "")
+        ):
+            return "desktop-changed"
+        target_hwnd = int(snapshot.get("target_hwnd") or 0)
+        selector = snapshot.get("window")
+        reeval_window = target_window
+        if selector:
+            # Re-resolve the ORIGINAL selector: the pre-wait window dict is
+            # stale by definition and its hwnd would always "match" itself.
+            try:
+                reeval_window = _resolve_window(
+                    str(selector), exclude_hwnds=self._own_overlay_hwnds()
+                )
+            except Exception:
+                return "target-window-gone"
+            fresh_hwnd = int((reeval_window or {}).get("hwnd") or 0)
+            if not fresh_hwnd:
+                return "target-window-gone"
+            if not self._confirmation_window_alive(fresh_hwnd):
+                return "target-window-gone"
+            if target_hwnd and fresh_hwnd != target_hwnd:
+                return "target-changed"
+            target_hwnd = fresh_hwnd
+        elif target_hwnd:
+            if not self._confirmation_window_alive(target_hwnd):
+                return "target-window-gone"
+        try:
+            current = self._confirmation_snapshot(
+                action, raw_args, target_window=reeval_window,
+                risk_element=risk_element, window_selector=selector,
+            )
+        except Exception:
+            return "target-changed"
+        if int(current.get("target_hwnd") or 0) != target_hwnd:
+            return "target-changed"
+        if current.get("binding_sha256") != snapshot.get("binding_sha256"):
+            return "binding-mismatch"
+        if include_probes:
+            ref = snapshot.get("ref")
+            if ref:
+                entry = self._uia_refs.get(str(ref))
+                if entry is None:
+                    return "ref-gone"
+                try:
+                    alive = uia_mod.probe_runtime_alive(
+                        {"hwnd": int(entry.get("hwnd") or 0)}, dict(entry)
+                    )
+                except Exception:
+                    return "ref-unverified"
+                if alive.get("found") is not True:
+                    return "ref-gone" if alive.get("found") is False else "ref-unverified"
+        return None
+
+    def _confirmation_stale_refusal(
+        self, snapshot, action: str, raw_args, *, target_window=None,
+        risk_element=None, risk_fields=None, redact_from=None, args_echo=None,
+        include_probes: bool = True,
+    ) -> dict | None:
+        reason = self._confirmation_stale_reason(
+            snapshot, action, raw_args,
+            target_window=target_window, risk_element=risk_element,
+            include_probes=include_probes,
+        )
+        if reason is None:
+            return None
+        fields = dict(risk_fields or {})
+        echo = (
+            args_echo if isinstance(args_echo, dict)
+            else (raw_args if isinstance(raw_args, dict) else {})
+        )
+        if reason == "user-took-control":
+            return self._refuse(
+                action, "user-took-control", echo, self._hint_user_control(),
+                {**fields, "state": self.panic.snapshot(), "confirm_armed": True},
+                redact_from=redact_from,
+            )
+        return self._refuse(
+            action, "confirmation-stale", echo,
+            HINT_CONFIRMATION_STALE.format(reason=reason),
+            {**fields, "confirm_armed": True, "detail": reason},
+            redact_from=redact_from,
+        )
+
+    def _run_confirmation(
+        self, action: str, args_echo: dict, raw_args, *, target_window=None,
+        risk_fields=None, risk_element=None, redact_from=None, window_selector=None,
+    ) -> dict | None:
+        """Block until physical Ctrl+Alt+Shift+F9/F8; returns refusal or None."""
+        risk_fields = dict(risk_fields or {})
+        if not self._confirmation_armed():
+            return self._refuse(
+                action, "confirmation-unavailable", args_echo,
+                HINT_CONFIRMATION_UNAVAILABLE,
+                {**risk_fields, "confirm_armed": False},
+                redact_from=redact_from,
+            )
+        snapshot = self._confirmation_snapshot(
+            action, raw_args, target_window=target_window, risk_element=risk_element,
+            window_selector=window_selector,
+        )
+        start_seq = self._confirmation_seq()
+        banner = self._confirmation_banner_text(
+            action, raw_args, target_window=target_window, risk_element=risk_element
+        )
+        self._confirmation_banner_show(banner)
+        self._confirmation_sound()
+        outcome = None
+        cancel_detail = "session-stopped"
+        try:
+            timeout_s = max(
+                0.0, float(self._risk_policy.get("confirm_timeout_s") or 15)
+            )
+            deadline = time.monotonic() + timeout_s
+            sess = self.session
+            stop_event = getattr(sess, "stop_event", None)
+            while True:
+                if self.panic.state != "ai":
+                    outcome = "panic"
+                    break
+                if sess.state != session_mod.ACTIVE or (
+                    stop_event is not None and stop_event.is_set()
+                ):
+                    outcome = "cancelled"
+                    if stop_event is not None and stop_event.is_set():
+                        cancel_detail = "session-stopped"
+                    else:
+                        cancel_detail = "session-not-started"
+                    break
+                fired = self._confirmation_action_since(start_seq)
+                if fired == "approve":
+                    outcome = "approved"
+                    break
+                if fired == "deny":
+                    outcome = "denied"
+                    break
+                now = time.monotonic()
+                if now >= deadline:
+                    outcome = "timeout"
+                    break
+                step = min(confirmation_mod.CONFIRM_POLL_S, max(0.0, deadline - now))
+                if stop_event is not None:
+                    stop_event.wait(step)
+                else:
+                    time.sleep(step)
+        finally:
+            self._confirmation_banner_clear()
+        if outcome == "approved":
+            self._confirmed_binding = snapshot
+            return None
+        if outcome == "denied":
+            return self._refuse(
+                action, "confirmation-denied", args_echo, HINT_CONFIRMATION_DENIED,
+                {**risk_fields, "confirm_armed": True}, redact_from=redact_from,
+            )
+        if outcome == "timeout":
+            return self._refuse(
+                action, "confirmation-timeout", args_echo,
+                HINT_CONFIRMATION_TIMEOUT.format(seconds=int(round(timeout_s))),
+                {**risk_fields, "confirm_armed": True}, redact_from=redact_from,
+            )
+        if outcome == "panic":
+            return self._refuse(
+                action, "user-took-control", args_echo, self._hint_user_control(),
+                {**risk_fields, "state": self.panic.snapshot(), "confirm_armed": True},
+                redact_from=redact_from,
+            )
+        # Stop / session ended mid-wait: the panic state is still "ai", so a
+        # user-took-control refusal would contradict itself.
+        return self._refuse(
+            action, "confirmation-stale", args_echo,
+            HINT_CONFIRMATION_STALE.format(reason=cancel_detail),
+            {**risk_fields, "confirm_armed": True, "detail": cancel_detail},
+            redact_from=redact_from,
+        )
+
     def _postcondition_root_window(self, target_window: dict | None) -> dict:
         hwnd = int((target_window or {}).get("hwnd") or 0)
         if hwnd:
@@ -2219,10 +2721,11 @@ class ComputerUseServer:
                 redact_from=redact_from,
             )
 
-        # 2c) P3-B server-side risk grading (the model cannot self-report it).
+        raw_args = redact_from if isinstance(redact_from, dict) else args_echo
+        # 2c) P3-B server-side risk grading + P3-C physical confirmation.
         risk_info = self._assess_action_risk(
             action,
-            redact_from if isinstance(redact_from, dict) else args_echo,
+            raw_args,
             target_window=target_window,
             risk_window=risk_window,
             risk_element=risk_element,
@@ -2232,15 +2735,35 @@ class ComputerUseServer:
             return self._sensitive_risk_refusal(
                 action, args_echo, risk_info, redact_from=redact_from
             )
+        approved_snapshot = None
         if risk_info.get("confirmation_required"):
-            # P3-2 adds the physical-confirmation wait; until then a required
-            # confirmation must FAIL CLOSED (never execute unconfirmed).
-            return self._refuse(
-                action, "confirmation-unavailable", args_echo,
-                HINT_CONFIRMATION_UNAVAILABLE,
-                {**risk_fields, "confirm_armed": False},
-                redact_from=redact_from,
+            confirm_window = (
+                target_window
+                if isinstance(target_window, dict) and target_window
+                else risk_window
             )
+            stored = getattr(self, "_confirmed_binding", None)
+            if not self._confirmation_snapshot_matches(
+                stored, action, raw_args, target_window=confirm_window,
+                risk_element=risk_element,
+            ):
+                refusal = self._run_confirmation(
+                    action, args_echo, raw_args,
+                    target_window=confirm_window, risk_fields=risk_fields,
+                    risk_element=risk_element, redact_from=redact_from,
+                )
+                if refusal is not None:
+                    return refusal
+                stored = getattr(self, "_confirmed_binding", None)
+            stale = self._confirmation_stale_refusal(
+                stored, action, raw_args,
+                target_window=confirm_window, risk_element=risk_element,
+                risk_fields=risk_fields, redact_from=redact_from, args_echo=args_echo,
+            )
+            if stale is not None:
+                return stale
+            approved_snapshot = stored
+            risk_fields = {**risk_fields, "confirmation": "approved"}
 
         # 2b) P1.5 human-yield gate (physical-input monitor only; never
         # GetLastInputInfo). Patterns/UIA set_value pass yield_gate=False.
@@ -2251,6 +2774,7 @@ class ComputerUseServer:
                 action, args_echo,
                 pulse_xy if pulse_xy is not None else elevation_xy,
                 redact_from=redact_from,
+                ignore_recent=approved_snapshot is not None,
             )
             if refusal is not None:
                 return refusal
@@ -2349,9 +2873,22 @@ class ComputerUseServer:
                     action, args_echo,
                     pulse_xy if pulse_xy is not None else elevation_xy,
                     redact_from=redact_from,
+                    ignore_recent=approved_snapshot is not None,
                 )
                 if refusal is not None:
                     return refusal
+            if approved_snapshot is not None:
+                # Re-run the stale check right before budget/inject: the
+                # approved target/session snapshot must still hold.  The slow
+                # UIA RuntimeId probe stays outside the inject lock.
+                stale = self._confirmation_stale_refusal(
+                    approved_snapshot, action, raw_args,
+                    target_window=confirm_window, risk_element=risk_element,
+                    risk_fields=risk_fields, redact_from=redact_from,
+                    args_echo=args_echo, include_probes=False,
+                )
+                if stale is not None:
+                    return stale
             # budget — consumed before the injection, never after
             if not self.budget.try_consume():
                 snapshot = self.budget.snapshot()
@@ -2970,14 +3507,17 @@ class ComputerUseServer:
             "confirmation": {
                 "confirm_risk": bool(self._risk_policy.get("confirm_risk")),
                 "confirm_timeout_s": int(self._risk_policy.get("confirm_timeout_s") or 15),
-                "confirm_armed": False,
+                "confirm_armed": self._confirmation_armed(),
                 "risk_patterns_error_count": len(
                     self._risk_policy.get("pattern_errors") or []
                 ),
                 "note": (
-                    "policy read at startup; physical confirmation is P3-2. "
-                    "While confirm_armed is false, CU_CONFIRM_RISK=1 hard-refuses "
-                    "consequential actions with confirmation-unavailable."
+                    "physical confirmation armed: Ctrl+Alt+Shift+F9 approve / "
+                    "Ctrl+Alt+Shift+F8 deny; CU_CONFIRM_RISK=1 blocks consequential actions "
+                    "up to confirm_timeout_s"
+                    if self._confirmation_armed()
+                    else "physical confirmation hook not armed: CU_CONFIRM_RISK=1 hard-refuses "
+                    "consequential actions with confirmation-unavailable"
                 ),
             },
             # 附图治理的权威读数：发过几张 / 多少字节 / 上限 / 被去重几次 / 被预算挡下几次。
@@ -4006,16 +4546,28 @@ class ComputerUseServer:
             return _content(
                 self._sensitive_risk_refusal("move", args_echo, risk_info, redact_from=args)
             )
+        approved_snapshot = None
         if risk_info.get("confirmation_required"):
-            return _content(self._refuse(
-                "move", "confirmation-unavailable", args_echo,
-                HINT_CONFIRMATION_UNAVAILABLE,
-                {**risk_fields, "confirm_armed": False},
-                redact_from=args,
-            ))
+            stored = getattr(self, "_confirmed_binding", None)
+            if not self._confirmation_snapshot_matches(stored, "move", args):
+                refusal = self._run_confirmation(
+                    "move", args_echo, args, risk_fields=risk_fields, redact_from=args
+                )
+                if refusal is not None:
+                    return _content(refusal)
+                stored = getattr(self, "_confirmed_binding", None)
+            stale = self._confirmation_stale_refusal(
+                stored, "move", args,
+                risk_fields=risk_fields, redact_from=args, args_echo=args_echo,
+            )
+            if stale is not None:
+                return _content(stale)
+            approved_snapshot = stored
+            risk_fields = {**risk_fields, "confirmation": "approved"}
         degraded_warnings = self._human_yield_warnings()
         refusal = self._risk_refuse_with(
-            risk_fields, self._yield_precheck, "move", args_echo, (x, y)
+            risk_fields, self._yield_precheck, "move", args_echo, (x, y),
+            ignore_recent=approved_snapshot is not None,
         )
         if refusal is not None:
             return _content(refusal)
@@ -4026,10 +4578,19 @@ class ComputerUseServer:
             if refusal is not None:
                 return _content(refusal)
             refusal = self._risk_refuse_with(
-                risk_fields, self._yield_precheck, "move", args_echo, (x, y)
+                risk_fields, self._yield_precheck, "move", args_echo, (x, y),
+                ignore_recent=approved_snapshot is not None,
             )
             if refusal is not None:
                 return _content(refusal)
+            if approved_snapshot is not None:
+                stale = self._confirmation_stale_refusal(
+                    approved_snapshot, "move", args,
+                    risk_fields=risk_fields, redact_from=args, args_echo=args_echo,
+                    include_probes=False,
+                )
+                if stale is not None:
+                    return _content(stale)
             if not self.budget.try_consume():
                 snapshot = self.budget.snapshot()
                 return _content(self._risk_refuse_with(
@@ -4186,6 +4747,7 @@ class ComputerUseServer:
             args = {}
         if not isinstance(args, dict):
             raise ToolFailure("args: expected object")
+        self._confirmed_binding = None
         if self.session.state == session_mod.ACTIVE:
             # Any MCP call — refused or not — is activity for the idle lease.
             self.session.refresh_lease()
@@ -4517,7 +5079,8 @@ class ComputerUseServer:
         if would_refuse is None and risk_info.get("risk") == risk_mod.RISK_SENSITIVE:
             would_refuse = risk_mod.refusal_code_for(risk_info.get("risk_reason"))
         if would_refuse is None and risk_info.get("confirmation_required"):
-            would_refuse = "confirmation-unavailable"
+            if not self._confirmation_armed():
+                would_refuse = "confirmation-unavailable"
         if would_refuse is None and name in ("type_text", "key"):
             expect = str(args.get("expect_title") or "")
             if expect:
@@ -4550,6 +5113,15 @@ class ComputerUseServer:
                 if elev.get("verdict") == "elevated":
                     would_refuse = "needs-elevation"
         would_do["would_refuse"] = would_refuse
+        if (
+            would_refuse is None
+            and risk_info.get("confirmation_required")
+            and self._confirmation_armed()
+        ):
+            # Armed physical confirmation: the call would BLOCK waiting for
+            # Ctrl+Alt+Shift+F9/F8 — not a static refusal, but the caller must
+            # know it will wait.
+            would_do["would_wait_confirmation"] = True
 
         preflight_block = {
             "session": {
@@ -4997,11 +5569,40 @@ class ComputerUseServer:
         if mapped is None:
             # Refuse BEFORE focusing: a missing basis must not steal the foreground.
             return self._coord_missing_response(name, args)
+        # P3-C: risk grading + physical confirmation BEFORE focus_window, so a
+        # denied / timed-out / stale confirmation can never move the human's
+        # foreground window.
+        risk_info = self._assess_action_risk(name, mapped, target_window=target)
+        risk_fields = self._risk_fields(risk_info)
+        if risk_info["risk"] == risk_mod.RISK_SENSITIVE:
+            return _content(
+                self._sensitive_risk_refusal(name, args, risk_info, redact_from=args)
+            )
+        if risk_info.get("confirmation_required"):
+            refusal = self._run_confirmation(
+                name, args, mapped, target_window=target,
+                risk_fields=risk_fields, redact_from=args, window_selector=window,
+            )
+            if refusal is not None:
+                return _content(refusal)
+            stale = self._confirmation_stale_refusal(
+                self._confirmed_binding, name, mapped, target_window=target,
+                risk_fields={**risk_fields, "confirmation": "approved"},
+                redact_from=args, args_echo=args,
+            )
+            if stale is not None:
+                return _content(stale)
         # P1.5: yield BEFORE stealing focus.  While the human is typing, their
         # window must stay in the foreground — focusing our target first would
         # route their keystrokes into it for the whole yield wait.  `_mutate`'s
         # precheck + in-lock recheck stay as the TOCTOU backstop.
-        refusal = self._yield_precheck(name, args, pulse_xy=None, redact_from=args)
+        refusal = self._yield_precheck(
+            name, args, pulse_xy=None, redact_from=args,
+            ignore_recent=bool(
+                risk_info.get("confirmation_required")
+                and self._confirmed_binding is not None
+            ),
+        )
         if refusal is not None:
             return _content(refusal)
         previous = input_mod.foreground_window()
