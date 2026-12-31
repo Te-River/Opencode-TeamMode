@@ -180,6 +180,24 @@ def _redact_expect_after(value) -> dict:
     return out
 
 
+def _redact_act_steps(steps) -> list:
+    """Audit-safe echo of `act` steps: each sub-step's args redacted by its own tool."""
+    out: list = []
+    for step in steps if isinstance(steps, list) else ():
+        if not isinstance(step, dict):
+            out.append(_truncate(step))
+            continue
+        tool = str(step.get("tool") or "")
+        sub_args = step.get("args")
+        entry = {"tool": tool}
+        if isinstance(sub_args, dict):
+            entry["args"] = redact_args(tool, sub_args)
+        else:
+            entry["args"] = _truncate(sub_args)
+        out.append(entry)
+    return out
+
+
 def redact_args(action: str, args: dict) -> dict:
     """The audit-safe echo of a tool's arguments.
 
@@ -195,6 +213,8 @@ def redact_args(action: str, args: dict) -> dict:
     safe = {k: _truncate(v) for k, v in args.items() if k not in _HIDDEN_FIELDS}
     if "expect_after" in args:
         safe["expect_after"] = _redact_expect_after(args.get("expect_after"))
+    if "steps" in args and (action == "act" or isinstance(args.get("steps"), list)):
+        safe["steps"] = _redact_act_steps(args.get("steps"))
     for field in _FINGERPRINT_FIELDS:
         if field in args:
             fp = fingerprint(args.get(field))

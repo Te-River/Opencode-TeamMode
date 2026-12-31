@@ -52,6 +52,7 @@ MINIMAL_ARGS = {
     "inspect": {},
     "click_element": {"ref": "e1"},
     "set_value": {"ref": "e1", "text": TEXT_MARKER},
+    "act": {"steps": [{"tool": "wait", "args": {"ms": 0}}]},
 }
 CURRENT_NON_LC = sorted({t["name"] for t in TOOL_SPECS} - LIFECYCLE)
 
@@ -216,7 +217,7 @@ def test_terminal_contract_sets_and_session_gate_coverage():
     union = set().union(*sets)
     non_lifecycle = READ_ONLY | WORKSPACE_SET | MUTATING | COMPOSITE
     assert len(union) == 18
-    assert len(non_lifecycle) == 16
+    assert len(non_lifecycle) == 16  # includes unimplemented workspace (17 shipped = left minus workspace)
     assert non_lifecycle.isdisjoint(LIFECYCLE)
     assert non_lifecycle | LIFECYCLE == union
     for spec in TOOL_SPECS:

@@ -39,9 +39,9 @@ def test_current_tools_with_the_designed_names():
     assert names == [
         "start", "stop", "screenshot", "click", "type_text", "key", "scroll", "drag",
         "list_windows", "focus_window", "move", "wait", "control_status", "inspect",
-        "click_element", "set_value",
+        "click_element", "set_value", "act",
     ]
-    assert len(names) == len(TOOL_SPECS)
+    assert len(names) == len(TOOL_SPECS) == 17
 
 
 def test_terminal_tool_contract_sets_are_disjoint_and_cover_eighteen_names():
@@ -80,6 +80,21 @@ def test_current_build_is_a_subset_of_the_contract_sets():
         ]
         assert len(owners) == 1, f"{name} belongs to {owners}"
     assert NO_FOCUS == (LIFECYCLE | READ_ONLY | WORKSPACE_SET | COMPOSITE | {"move"})
+
+
+def test_terminal_tool_surface_is_the_final_seventeen_names():
+    """P2-A hard pin: `tools/list` is EXACTLY the final 17-tool surface.
+
+    Repo decision: WORKSPACE_SET ({"workspace"}) is NOT implemented (P0.5 was
+    skipped), so the shipped surface is LIFECYCLE | READ_ONLY | MUTATING |
+    COMPOSITE (17 names).  The five-set union stays 18 as the constant contract
+    pinned by `test_terminal_tool_contract_sets_are_disjoint_and_cover_eighteen_names`.
+    """
+    current_names = {t["name"] for t in TOOL_SPECS}
+    assert current_names == (LIFECYCLE | READ_ONLY | MUTATING | COMPOSITE)
+    assert len(current_names) == 17
+    assert "workspace" not in current_names
+    assert len(LIFECYCLE | READ_ONLY | WORKSPACE_SET | MUTATING | COMPOSITE) == 18
 
 
 def test_every_mutating_tool_is_in_the_budget_set():

@@ -180,6 +180,20 @@ class ToolFailure(Exception):
 
 _OBJECT = "object"
 
+# P2-A `act`: controlled short batch.  The length cap is a static schema limit
+# between observations, never a task-wide action cap; wait inside a batch is
+# sleep-only and short so a batch cannot park the session on polling.
+ACT_MAX_STEPS = 16
+ACT_WAIT_MAX_MS = 2000
+# Wall-clock cap for one batch (the host MCP call times out around 60 s; 16
+# worst-case steps would blow past that): checked BEFORE each step; once spent,
+# the remaining steps are skipped with stop_reason "batch-time-budget".
+ACT_BATCH_WALL_BUDGET_S = 45.0
+ACT_SUB_TOOLS = (
+    "click", "click_element", "type_text", "key", "scroll",
+    "set_value", "focus_window", "move", "wait",
+)
+
 TOOL_SPECS: list[dict] = [
     {
         "name": "start",
@@ -560,6 +574,49 @@ TOOL_SPECS: list[dict] = [
                     "maxLength": 128,
                     "description": "tree_sha1 from a DEFAULT-argument inspect of the same window (non-default control_types/max_nodes/root_ref/include_offscreen shas do not match and report tree_changed:true)",
                 },
+            },
+        },
+    },
+    {
+        "name": "act",
+        "description": (
+            "Run a controlled short batch of steps sequentially (max 16 per batch — a length cap "
+            "between observations, NOT a task-wide action cap; the task total is unlimited). Each "
+            "step names one tool from click/click_element/type_text/key/scroll/set_value/"
+            "focus_window/move/wait with its formal args (wait inside a batch: ms <= 2000 only, no "
+            "window polling; no nested act; no dry_run). Every step independently runs the full "
+            "gates and action budget; the FIRST error/refusal/interrupted step, a failed "
+            "expect_after (postcondition=fail), or a set session stop_event stops the batch and "
+            "marks the remaining steps skipped — results always has one entry per input step. "
+            "After the batch one screenshot is taken (include_image defaults true: attached as an "
+            "MCP image block plus the `screenshot` field, subject to repeat-frame dedup and the "
+            "per-session image budget; path + coord_map are always returned)."
+        ),
+        "inputSchema": {
+            "type": _OBJECT,
+            "additionalProperties": False,
+            "required": ["steps"],
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": ACT_MAX_STEPS,
+                    "description": "ordered batch steps; the 16-step cap is per batch, not a task total",
+                    "items": {
+                        "type": _OBJECT,
+                        "additionalProperties": False,
+                        "required": ["tool", "args"],
+                        "properties": {
+                            "tool": {"type": "string", "enum": list(ACT_SUB_TOOLS)},
+                            "args": {
+                                "type": _OBJECT,
+                                "description": "validated against the named tool's formal inputSchema (additionalProperties:false; dry_run not allowed in a batch)",
+                            },
+                        },
+                    },
+                },
+                "include_image": {"type": "boolean", "default": True},
+                "max_width": {"type": "integer", "minimum": 320, "maximum": 3840, "default": 1280},
             },
         },
     },
@@ -1024,6 +1081,10 @@ class ComputerUseServer:
         # The resolved window of the call currently being dispatched (set around
         # _dispatch_tool in _execute_local): window capture evidence reads it.
         self._dispatch_target: dict | None = None
+        # P2-A `act`: batch counter (separate from the action_id sequence) and
+        # the current sub-step context merged into sub-step audit rows.
+        self._batch_counter = 0
+        self._batch_ctx: dict | None = None
 
     # -- runtime init ------------------------------------------------------
     def _ensure_runtime(self) -> None:
@@ -1316,9 +1377,22 @@ class ComputerUseServer:
                 "focus": audit_mod.redact_focus((extra or {}).get("focus")),
                 "duration_ms": 0,
                 "budget_used": self.budget.snapshot()["used"],
+                **self._batch_audit_fields(),
             }
         )
         return envelope
+
+    def _batch_audit_fields(self) -> dict:
+        """batch_id/step_index for a sub-step audit row (empty outside `act`)."""
+        ctx = getattr(self, "_batch_ctx", None)
+        if not isinstance(ctx, dict):
+            return {}
+        fields = {}
+        if ctx.get("batch_id") is not None:
+            fields["batch_id"] = ctx["batch_id"]
+        if ctx.get("step_index") is not None:
+            fields["step_index"] = ctx["step_index"]
+        return fields
 
     # -- human-yield / physical-input gate (P1.5) --------------------------
     def _physical_event_seq(self) -> int:
@@ -2039,6 +2113,7 @@ class ComputerUseServer:
             "budget_used": self.budget.snapshot()["used"],
             "frames": frames,
             "injection_error": injection_error,
+            **self._batch_audit_fields(),
         }
         if target_window is not None:
             audit_row["capture_backend"] = "screen-crop"
@@ -2377,6 +2452,7 @@ class ComputerUseServer:
             "capture_reason": text.get("capture_reason", reason),
             "active_window": audit_mod.redact_focus(active),
             "budget_used": self.budget.snapshot()["used"],
+            **self._batch_audit_fields(),
         }
         if window_target is not None:
             audit_row["capture_backend"] = shot["backend"]
@@ -3509,6 +3585,7 @@ class ComputerUseServer:
                 "duration_ms": duration_ms,
                 "budget_used": self.budget.snapshot()["used"],
                 "injection_error": injection_error,
+                **self._batch_audit_fields(),
             }
         )
         envelope = {
@@ -3654,6 +3731,10 @@ class ComputerUseServer:
         errors = validate(spec["inputSchema"], validation_args)
         if errors:
             raise ToolFailure("; ".join(errors))
+        if name == "act":
+            # Static batch preflight: any invalid step rejects the WHOLE batch
+            # with zero actions (ToolFailure names the step).
+            self._validate_act_args(args)
         if name == "key":
             refusal = self._preflight_key(args)
             if refusal is not None:
@@ -3945,6 +4026,273 @@ class ComputerUseServer:
         except Exception:
             pass
         return response
+
+    # -- P2-A `act`: controlled short batch --------------------------------
+    def _validate_act_args(self, args: dict) -> None:
+        """Static batch preflight: any invalid step rejects the WHOLE batch (zero actions)."""
+        steps = args.get("steps")
+        if not isinstance(steps, list) or not steps:
+            raise ToolFailure("act: steps must be a non-empty array")
+        for index, step in enumerate(steps):
+            tool = step.get("tool") if isinstance(step, dict) else None
+            if tool not in ACT_SUB_TOOLS:
+                raise ToolFailure(
+                    f"act step {index}: tool {tool!r} is not allowed inside act "
+                    f"(allowed: {', '.join(ACT_SUB_TOOLS)})"
+                )
+            sub_args = step.get("args")
+            if not isinstance(sub_args, dict):
+                raise ToolFailure(f"act step {index} ({tool}): args must be an object")
+            if "dry_run" in sub_args:
+                raise ToolFailure(
+                    f"act step {index} ({tool}): dry_run is not allowed inside act — "
+                    "preview a single call outside act with dry_run:true"
+                )
+            spec = next((t for t in TOOL_SPECS if t["name"] == tool), None)
+            if spec is None:
+                raise ToolFailure(f"act step {index}: unknown tool {tool!r}")
+            validation_args = sub_args
+            if tool == "focus_window" and sub_args.get("window") and not sub_args.get("title"):
+                validation_args = dict(sub_args, title=str(sub_args["window"]))
+            errors = validate(spec["inputSchema"], validation_args)
+            if errors:
+                raise ToolFailure(f"act step {index} ({tool}): " + "; ".join(errors))
+            if tool == "wait":
+                if any(key in sub_args for key in ("timeout_ms", "window", "foreground")):
+                    raise ToolFailure(
+                        f"act step {index} (wait): window polling (window/timeout_ms/foreground) "
+                        "is not allowed inside act; only ms (0..2000) — call wait outside act to poll"
+                    )
+                if sub_args.get("ms") is None:
+                    raise ToolFailure(
+                        f"act step {index} (wait): args.ms is required inside act (0..2000)"
+                    )
+                if int(sub_args["ms"]) > ACT_WAIT_MAX_MS:
+                    raise ToolFailure(
+                        f"act step {index} (wait): ms must be <= {ACT_WAIT_MAX_MS} inside act "
+                        "(long waits belong outside act)"
+                    )
+            if tool == "key":
+                # Static combo validation WITHOUT the side-effectful `_preflight_key`
+                # refusal path (reserved hotkeys must reject the whole batch with
+                # zero actions and zero audit rows, not emit a runtime refusal row).
+                keys = str(sub_args.get("keys") or "")
+                segments = [seg.strip() for seg in keys.split("+")]
+                if any(not seg for seg in segments):
+                    raise ToolFailure(
+                        f"act step {index} (key): invalid keys: empty segment in {keys!r}"
+                    )
+                vks: list[int] = []
+                try:
+                    for seg in segments:
+                        vks.append(input_mod.vk_for(seg))
+                except ValueError as exc:
+                    raise ToolFailure(f"act step {index} (key): invalid keys: {exc}") from exc
+                if safety.is_reserved_hotkey(vks):
+                    raise ToolFailure(f"act step {index} (key): reserved hotkey")
+
+    def _execute_action(self, name: str, args: dict, cancel_event=None) -> dict:
+        """One `act` sub-step through the normal entry (every gate re-runs per step)."""
+        if cancel_event is not None and cancel_event.is_set():
+            return _content({
+                "ok": False,
+                "stopped": True,
+                "hint": "session stop_event is set — step not executed",
+            })
+        return self.call_tool(name, args)
+
+    def _classify_batch_step(
+        self, index: int, tool: str, sub_args: dict, mcp_result: dict, stop_event
+    ) -> tuple[dict, str | None]:
+        is_error = bool(mcp_result.get("isError"))
+        payload = None
+        raw_text = None
+        try:
+            content = mcp_result.get("content")
+            if isinstance(content, list) and content and isinstance(content[0], dict):
+                raw_text = content[0].get("text")
+                payload = json.loads(raw_text or "")
+                if not isinstance(payload, dict):
+                    payload = None
+        except Exception:
+            payload = None
+        if payload is None:
+            payload = {
+                "ok": False,
+                "isError": bool(is_error),
+                "error": str(raw_text or "tool returned no parseable payload"),
+            }
+        refused = payload.get("refused")
+        if refused:
+            status = "refused"
+        elif is_error or payload.get("ok") is False or payload.get("stopped") is True:
+            status = "error"
+        else:
+            status = "ok"
+        reason = None
+        if is_error or payload.get("injection_error"):
+            reason = "error"
+        elif refused:
+            reason = f"refused:{refused}"
+        elif payload.get("interrupted") == "user-input":
+            reason = "interrupted:user-input"
+        elif (
+            isinstance(sub_args.get("expect_after"), dict)
+            and payload.get("postcondition") == "fail"
+        ):
+            reason = "postcondition-fail"
+        elif payload.get("stopped") is True:
+            reason = "session-stopped"
+        elif stop_event is not None and stop_event.is_set():
+            reason = "session-stopped"
+        if reason is None and status == "error":
+            reason = "error"
+        entry = {"index": index, "tool": tool, "status": status, "result": payload}
+        return entry, reason
+
+    def _act(self, args: dict) -> dict:
+        """Run the short batch in order; first stop condition marks the rest skipped."""
+        started = time.perf_counter()
+        steps = args.get("steps")
+        if not isinstance(steps, list) or not steps:
+            raise ToolFailure("act: steps must be a non-empty array")
+        include_image = bool(args.get("include_image", True))
+        max_width = int(args.get("max_width", 1280))
+        self._batch_counter = int(getattr(self, "_batch_counter", 0)) + 1
+        batch_id = f"b{self._batch_counter:06d}"
+        stop_event = getattr(self.session, "stop_event", None)
+        results: list[dict] = []
+        executed = 0
+        stop_reason: str | None = None
+        stopped_at: int | None = None
+        for index, step in enumerate(steps):
+            tool = str(step.get("tool") or "")
+            sub_args = dict(step.get("args") or {})
+            if stop_reason is None and stop_event is not None and stop_event.is_set():
+                stop_reason = "session-stopped"
+                stopped_at = index
+            if (
+                stop_reason is None
+                and (time.perf_counter() - started) >= ACT_BATCH_WALL_BUDGET_S
+            ):
+                stop_reason = "batch-time-budget"
+                stopped_at = index
+            if stop_reason is not None:
+                results.append({
+                    "index": index,
+                    "tool": tool,
+                    "status": "skipped",
+                    "skipped_reason": f"not-executed: earlier step stopped ({stop_reason})",
+                })
+                continue
+            self._batch_ctx = {"batch_id": batch_id, "step_index": index}
+            try:
+                try:
+                    mcp_result = self._execute_action(tool, sub_args, cancel_event=stop_event)
+                except ToolFailure as exc:
+                    mcp_result = {
+                        "content": [{"type": "text", "text": f"error: {exc}"}],
+                        "isError": True,
+                    }
+                except Exception as exc:
+                    mcp_result = {
+                        "content": [{
+                            "type": "text",
+                            "text": f"error: {type(exc).__name__}: {exc}",
+                        }],
+                        "isError": True,
+                    }
+                entry, reason = self._classify_batch_step(
+                    index, tool, sub_args, mcp_result, stop_event
+                )
+            finally:
+                self._batch_ctx = None
+            results.append(entry)
+            executed += 1
+            if reason is not None:
+                stop_reason = reason
+                stopped_at = index
+        completed = stop_reason is None
+        skipped = len(steps) - executed
+        duration_ms = int(round((time.perf_counter() - started) * 1000))
+        audit_info = self.audit.append({
+            "ts": datetime.now().isoformat(timespec="milliseconds"),
+            "action_id": None,
+            "action": "act",
+            "batch_id": batch_id,
+            "total_steps": len(steps),
+            "executed_steps": executed,
+            "skipped_steps": skipped,
+            "stop_reason": stop_reason,
+            "completed": completed,
+            "duration_ms": duration_ms,
+            "steps": [str(step.get("tool") or "") for step in steps],
+            "budget_used": self.budget.snapshot()["used"],
+        })
+        envelope = {
+            "ok": completed,
+            "batch_id": batch_id,
+            "total_steps": len(steps),
+            "completed": completed,
+            "stopped_at": stopped_at,
+            "stop_reason": stop_reason,
+            "executed_steps": executed,
+            "skipped_steps": skipped,
+            "results": results,
+            "duration_ms": duration_ms,
+            "budget": self._budget_block(),
+            "audit": audit_info,
+            "screenshot": None,
+            "hint": None,
+        }
+        content: list[dict] = [{"type": "text", "text": ""}]
+        if stop_reason == "session-stopped":
+            # The session was stopped mid-batch: take no frame, write no shot,
+            # write no screenshot audit row.
+            envelope["screenshot"] = {"ok": False, "skipped": "session-stopped"}
+        else:
+            # The trailing screenshot audit row still belongs to this batch:
+            # keep batch_id (no step_index) on the context for its row.
+            self._batch_ctx = {"batch_id": batch_id}
+            try:
+                try:
+                    shot_result = self._screenshot({
+                        "include_image": include_image, "max_width": max_width,
+                    })
+                except ToolFailure as exc:
+                    envelope["screenshot"] = {"ok": False, "error": str(exc)}
+                except Exception as exc:
+                    envelope["screenshot"] = {
+                        "ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    }
+                else:
+                    shot_payload = None
+                    for block in shot_result.get("content") or []:
+                        if not isinstance(block, dict):
+                            continue
+                        if block.get("type") == "image":
+                            content.append(block)
+                        elif block.get("type") == "text" and shot_payload is None:
+                            try:
+                                parsed = json.loads(block.get("text") or "{}")
+                            except Exception:
+                                parsed = None
+                            shot_payload = (
+                                parsed if isinstance(parsed, dict)
+                                else {"ok": False, "error": "screenshot payload unparseable"}
+                            )
+                    envelope["screenshot"] = (
+                        shot_payload if shot_payload is not None
+                        else {"ok": False, "error": "screenshot returned no payload"}
+                    )
+            finally:
+                self._batch_ctx = None
+        if not completed and stop_reason is not None:
+            envelope["hint"] = (
+                f"批次在步骤 {stopped_at} 停止（{stop_reason}）；后续步骤未执行（见 skipped_reason）。"
+            )
+        content[0]["text"] = _one_line(envelope)
+        return {"content": content, "isError": False}
 
     def _execute_local(self, name: str, args: dict) -> dict:
         """Post-preflight local routing: `window:` resolution, focus, dispatch, restore."""
@@ -4577,10 +4925,12 @@ class ComputerUseServer:
 
     def _dispatch_tool(self, name: str, args: dict) -> dict:
         """Run one tool body after preflight and routing.  No gates live here."""
-        assert name in MUTATING or name in READ_ONLY, f"{name} is missing from the tool contract sets"
+        assert name in MUTATING or name in READ_ONLY or name in COMPOSITE, f"{name} is missing from the tool contract sets"
         self._ensure_runtime()
         target = getattr(self, "_dispatch_target", None)
         target_window = dict(target) if target else None
+        if name == "act":
+            return self._act(args)
         if name == "screenshot":
             return self._screenshot(args)
         if name == "control_status":
