@@ -13,34 +13,37 @@
 |---|---|
 | Package | `computeruse-mcp` (Python), released as a **GitHub Release asset**, never on npm |
 | Tag / asset | `computeruse-v<ver>` / `computeruse_mcp-<ver>-py3-none-any.whl` |
-| Current | **0.0.9** —— 已发布（tag `computeruse-v0.0.9`；wheel 即 v6.1 指示器）。0.0.8 的 11 工具面与 0.0.7 的预算旋钮作为历史基线保留，0.0.7 的叙述在下面 **Budgets / 预算与回收旋钮** 一节（那两个环境变量自 0.0.7 起随包发布；0.0.6 及更早没有）。**源码已含 P0 会话括号（`start`/`stop`）与会话屏幕滤镜，尚未发版**——在发表前以源码为准 |
+| Current | **0.0.9** —— 已发布（tag `computeruse-v0.0.9`；wheel 即 v6.1 指示器）。0.0.8 的 11 工具面与 0.0.7 的预算旋钮作为历史基线保留，0.0.7 的叙述在下面 **Budgets / 预算与回收旋钮** 一节（那两个环境变量自 0.0.7 起随包发布；0.0.6 及更早没有）。**源码已含 P0（会话括号 `start`/`stop`、会话屏幕滤镜）与 P1（UIA `inspect`/`click_element`/`set_value`、坐标契约、捕获后端），尚未发版**——在发表前以源码为准 |
 | MCP server name | `computeruse` (one lowercase token — the host's action prefix stays stable) |
-| Tools | **13**: `start` `stop` `screenshot` `click` `type_text` `key` `scroll` `drag` `list_windows` `focus_window` `move` `wait` `control_status` |
-| Budget split | **2 lifecycle** (`start` `stop` — never budget-gated, `stop` always allowed) + **7 mutating** (`click` `type_text` `key` `scroll` `drag` `focus_window` `move`) count against the action budget; **4 read-only** (`screenshot` `list_windows` `wait` `control_status`) do not |
+| Tools | **16**: `start` `stop` `screenshot` `click` `type_text` `key` `scroll` `drag` `list_windows` `focus_window` `move` `wait` `control_status` `inspect` `click_element` `set_value` |
+| Budget split | **2 lifecycle** (`start` `stop` — never budget-gated, `stop` always allowed) + **9 mutating** (`click` `type_text` `key` `scroll` `drag` `focus_window` `move` `click_element` `set_value`) count against the action budget; **5 read-only** (`screenshot` `list_windows` `wait` `control_status` `inspect`) do not |
 | Allowed roles | `Team` (lead) · `ComputerUser` — the dedicated specialist. `researcher` and `tester` are **not** allowed |
-| Runtime | Python 3.12 + `uv` (`mss`, `Pillow`, `ctypes.SendInput`) |
+| Runtime | Python 3.12 + `uv` (`mss`, `Pillow`, `comtypes>=1.4,<2`, `ctypes.SendInput`). `comtypes` is pure Python for the UIA static interfaces; without it (or off Windows) the server still imports and answers `uia_available:false` |
 
 ---
 
-## Tools / 工具面（13）
+## Tools / 工具面（16）
 
 | tool | budget | arguments | notes |
 |---|---|---|---|
 | `start` | lifecycle | `label` (optional, 1..80) | **must be called before any other tool**; idempotent (`already_active:true`); never accepts `window`; answers `session_seq` / `role` / `filter` / `execution_mode` / `session` / `budget` / `audit` / `warnings` |
 | `stop` | lifecycle | `reason`: `done` (default) / `abort` / `need_human` | idempotent and **always allowed** (never gated by session/panic/budget); takes the session filter down, releases the controller lease and any still-held keys/buttons; `need_human` hands the desktop back for 2FA / CAPTCHA / passwords / logins |
-| `screenshot` | read-only | `display`, `region`, `include_image` (default false), `max_width` (1280), `window` | crops to a window without focusing; returns PNG path + sha1 + active window |
-| `click` | mutating | `x`, `y`, `button`, `clicks`, `modifiers`, `settle_ms`, `window`, `dry_run` | returns before/after sha1 + verdict; a reserved-hotkey modifier combo refuses `reserved-hotkey` |
+| `screenshot` | read-only | `display`, `region`, `include_image` (default false), `max_width` (1280), `capture_backend` (`auto` default / `screen-crop` / `print-window`; `print-window` needs `window`), `window` | crops to a window without focusing; returns PNG path + sha1 + active window + `coord_map`; window shots also carry `capture_backend` / `occlusion_free` / `target_visible` / `pixel_evidence_valid` (+ `occluded_fraction` / `occluded_by` / `print_window_failed`) |
+| `click` | mutating | `x`, `y`, `button`, `clicks`, `modifiers`, `coord_space` (`capture` default / `image`), `settle_ms`, `window`, `dry_run` | returns before/after sha1 + verdict; a reserved-hotkey modifier combo refuses `reserved-hotkey` |
 | `type_text` | mutating | `text`, `expect_title` (required), `interval_ms`, `window`, `dry_run` | focus mismatch types nothing; the text is never echoed; a terminal foreground refuses `sensitive-target` |
 | `key` | mutating | `keys`, `expect_title` (required), `repeat`, `window`, `dry_run` | shortcuts such as `ctrl+s`; whole-combo preflight (bad key name = isError text, reserved combo = `reserved-hotkey`, no budget charge) |
-| `scroll` | mutating | `x`, `y`, `delta` (120 = one notch), `horizontal`, `settle_ms`, `window`, `dry_run` | vertical positive scrolls up |
-| `drag` | mutating | `from`, `to`, `button`, `duration_ms`, `settle_ms`, `window`, `dry_run` | the button is released in a `finally` |
+| `scroll` | mutating | `x`, `y`, `delta` (120 = one notch), `horizontal`, `coord_space`, `settle_ms`, `window`, `dry_run` | vertical positive scrolls up |
+| `drag` | mutating | `from`, `to`, `path` (optional waypoints `<=64`), `button`, `coord_space`, `duration_ms`, `settle_ms`, `window`, `dry_run` | the button is released in a `finally`; `coord_space:"image"` maps `from` / `to` / `path` |
 | `list_windows` | read-only | `pattern`, `limit` (8), `window` (extra title filter) | never focuses; call it before guessing a title |
 | `focus_window` | mutating | `title` (required), `settle_ms`, `window` (used as the title if omitted), `dry_run` | answers `focus_before`/`focus_after` |
-| `move` | mutating | `x`, `y`, `dry_run` | hover only, never a click; ignores `window` |
+| `move` | mutating | `x`, `y`, `coord_space`, `dry_run` | hover only, never a click; ignores `window` |
 | `wait` | read-only | `ms` **or** `window` + `timeout_ms` + `foreground` | polls every 150 ms for a window to appear |
 | `control_status` | read-only | none | the authoritative budget/panic/indicator/session/filter reading |
+| `inspect` | read-only | `window`, `max_depth` (6 / max 16), `max_nodes` (80 / max 500), `control_types` (≤24), `include_offscreen` (false), `root_ref`, `annotate` (false), `include_image` (false), `max_width` (1280) | UIA tree of a window or `root_ref` subtree: short refs `e1..`, roles, names, ids, capture-pixel rects, patterns, `tree_sha1`; password values never read; never focuses, no budget |
+| `click_element` | mutating | `ref` (required), `expect_tree_sha1`, `method` (`auto` default / `pattern` / `point`), `button`, `clicks` (1..2), `settle_ms`, `window`, `dry_run` | native UIA Pattern (Invoke/Toggle/Select/ExpandCollapse) or point click; `window:` only asserts the ref's window (`target-mismatch`) and **never focuses**; answers `delivery` + `element_after` |
+| `set_value` | mutating | `ref` (required), `text`, `expect_tree_sha1`, `window`, `dry_run` | `ValuePattern.SetValue(text)`; disabled / read-only / password / elevated refused; replies `value_matches` / `value_len` / `readback_available`; the text is never echoed or audited |
 
-Read-only and mutating tools accept the generic `window: "<title substring>"` (see the next section); **`start` / `stop` do not**. Every mutating tool also accepts `dry_run: true`: full preflight (session / keys / reserved hotkey / terminal / hand-off / lease / panic) answering `would_do` + `preflight`, with no injection, no focus change, **no budget charge** and no after-frame — an audit row is still written (`dry_run: true`).
+Read-only and mutating tools accept the generic `window: "<title substring>"` (see the next section); **`start` / `stop` do not**. For `click_element` / `set_value` `window:` is only a check that the ref belongs to that window — it **never takes focus**. Every mutating tool also accepts `dry_run: true`: full preflight (session / keys / reserved hotkey / terminal / hand-off / lease / panic) answering `would_do` + `preflight`, with no injection, no focus change, **no budget charge** and no after-frame — an audit row is still written (`dry_run: true`).
 
 Any tool other than `start` / `stop` called before `start` answers **`refused:"session-not-started"`** (hint: `Call start() before any computeruse tool; stop() is always allowed.`). Refusal codes are one enum in `server.py:REFUSAL_CODES`.
 
@@ -89,7 +92,8 @@ bash scripts/install.sh --computer-use      # POSIX
 ```
 
 The installer downloads the pinned wheel, **verifies its sha256 before installing**, runs
-`--selftest`, and only then writes `mcp.computeruse`:
+`--selftest` (which now also prints `uia_available: true|false reason=…` — false only degrades
+UIA, never changes the exit code), and only then writes `mcp.computeruse`:
 
 ```jsonc
 "mcp": { "computeruse": { "type": "local",
@@ -108,7 +112,7 @@ points into uv's own tool dir until its next upgrade).
 
 ---
 
-## Window scope — `window:` on the 11 read-only / mutating tools / 窗口作用域
+## Window scope — `window:` on the 14 read-only / mutating tools / 窗口作用域
 
 Pass `window: "<substring of the title>"` and the call is about **that window** (`start` / `stop` do not accept it):
 
@@ -116,6 +120,8 @@ Pass `window: "<substring of the title>"` and the call is about **that window** 
 |---|---|
 | `screenshot` | crops to the window's rect and **never changes focus**; the returned `rect` is absolute, so a local coordinate is `absolute − rect origin` |
 | `click` `scroll` `drag` `type_text` `key` | focuses the window, runs the action, then **restores the previous foreground window** |
+| `inspect` | picks the UIA root window (reading never takes focus; `root_ref` overrides `window:`) |
+| `click_element` `set_value` | **asserts** the ref belongs to this window (`target-mismatch` otherwise); **never focuses** |
 
 Zero matches is an answer, not a crash: `window-not-found` names the pattern and
 tells the caller to screenshot and read `active_window` first. Ambiguity resolves
@@ -123,6 +129,38 @@ to the largest title match — an app window beats its own dialog.
 
 不传 `window:` 就还是在「最上面那个窗口」上动手，这正是这个角色不打扰用户的关键。
 没有匹配不是崩溃：`window-not-found` 会点名你给的那个子串，并让你先截图看 `active_window`。
+
+---
+
+## UIA perception & element actions — `inspect` / `click_element` / `set_value`
+
+UIA runs through `comtypes>=1.4,<2` (pure Python static interfaces) on a dedicated STA worker thread with a CacheRequest. **Without `comtypes` or off Windows the server still imports and degrades**: `inspect` answers `uia_available:false` + `reason` (`comtypes-unavailable` / `not-windows`) and a hint pointing at the coordinate path; `click_element` / `set_value` fail with a ToolFailure (nothing is done). `--selftest` prints `uia_available: true|false reason=…`, `--selftest --json` adds `uia_available` / `uia_reason`; **the exit code is unchanged**.
+
+**`inspect`** (read-only, no action budget, never takes focus): `inspect(window?, max_depth=6, max_nodes=80, control_types?, include_offscreen=false, root_ref?, annotate=false, include_image=false, max_width=1280)`. The reply carries `tree_sha1`, `ref_count`, `nodes_returned`, `truncated`, `uia_available`, `source:"uia"`, `root_hwnd`, `coord_map` and `nodes[]` with `ref` (`e1..`), `role`, `name`, `automation_id`, `class`, `rect`, `enabled`, `focused`, `offscreen`, `patterns`, `is_password`, `value` (**password fields never read their value**; a missing `is_password` flag is treated as a password field). A truncated tree adds `truncated_root_refs` + hint (pass a container's ref as `root_ref` instead of raising `max_nodes`). `annotate:true` draws SoM-style ref labels on the attached-image copy (best effort); only `include_image:true` attaches a JPEG (still under the image budget and dedup). **`tree_sha1` is the DEFAULT-projection hash** (depth 6, 80 nodes, offscreen filtered, no `control_types` / `root_ref`) — pass THAT value as `expect_tree_sha1`; a sha from a filtered or `root_ref` snapshot will not match. The audit row is a summary (node/ref counts, `tree_sha1`, fingerprinted title, `uia_available`) and **never stores node name/value**. Chromium/Electron may expose very few nodes: the hint names the coordinate path (and `print-window` when occluded).
+
+**`click_element`** (mutating; `click_element(ref, expect_tree_sha1?, method="auto"|"pattern"|"point", button="left", clicks=1, settle_ms=250)`): `method="auto"` prefers a native UIA Pattern (no mouse, no focus, no cursor move): CheckBox→Toggle, otherwise Invoke, ListItem/TabItem→Select, ComboBox/TreeItem→Expand/Collapse; an offscreen element or no applicable pattern falls back to a point click. `method="pattern"` never touches the mouse and fails with a ToolFailure when no pattern applies (no fallback); `method="point"` scrolls an offscreen element into view via `ScrollIntoView` **after the gates and the budget**, refuses `element-offscreen` when still offscreen and `element-occluded` when another window covers the centre (`WindowFromPoint` is not the target window). The reply carries `delivery:{method: uia-invoke|uia-toggle|uia-select|uia-expand|mouse, pattern_used, [pattern_action]}` and `element_after` (a UIA action may land in the background: a pixel `no-observable-change` does not mean it failed — read `element_after` / the postcondition). `expect_tree_sha1` has three outcomes: RuntimeId alive and identity preserved → proceed and report `tree_changed` / `target_identity_preserved`; RuntimeId alive but ControlType/AutomationId changed, or RuntimeId gone with a same-shape candidate → `element-stale`; RuntimeId gone with `expect_tree_sha1` still matching or no candidate → `element-not-found`. Disabled elements → `element-disabled`; elevated targets → `needs-elevation`; `window:` naming a different window than the ref → `target-mismatch`. `dry_run` runs the read-only preflight (`would_refuse`, `mode`, `delivery_plan`).
+
+**`set_value`** (mutating; `set_value(ref, text, expect_tree_sha1?)`): `ValuePattern.SetValue(text)` — no keystrokes, so it bypasses TSF/IME. IsPassword (or a password-manager process) → `refused:"sensitive-target"`; `IsEnabled=false` → `element-disabled`; elevated target → `needs-elevation`; no ValuePattern → ToolFailure; read-only (`CurrentIsReadOnly` true or unreadable) → ToolFailure text `element-readonly: …` (nothing injected). After writing it reads the value back in memory and answers `value_matches` / `value_len` / `readback_available`; a mismatch adds `value_normalized_hint` (the control may mask or reformat it — verify through the UI or `inspect`, never assume the exact text landed). **Audit stores only `text_len` / `text_sha1_8`, never the text.**
+
+---
+
+## Coordinate contract: `coord_map`, `coord_space`, zoom / 坐标与放大
+
+- **`coord_map`** (in both `screenshot` and `inspect` replies): `{space:"capture-pixels", origin:[x,y], capture_size:[w,h], attached_image_size:[w,h]|null, attached_to_capture_scale:[sx,sy]|null, formula:"screen_x = origin_x + attached_px_x * attached_to_capture_scale_x; screen_y likewise"}`. No attached image → `attached_image_size` / scale are `null`. **Coordinates read off an attached image must go through this formula** — the image may be downscaled by `max_width`.
+- **`coord_space`: `"capture"` (default) | `"image"`** on `click` / `scroll` / `drag` / `move`: `"image"` means the numbers are pixels on the **last successfully attached image of that target**; the server maps them with that image's basis (`screen = origin + image_px * capture/image`) and echoes `coord_mapping:{used_from_sha1, image_size, capture_origin, capture_size, mapped_xy, [mapped_path]}`. No basis → **`refused:"coord-basis-missing"`** (take `screenshot(..., include_image=true)` first, with the same `window:` for a window target). On a multi-display desktop with no `full` basis, several `display:N` bases coexisting **does not default to display:0** → also `coord-basis-missing` (use `coord_space:"capture"` or a `window:` basis).
+- **`drag` `path`**: optional intermediate waypoints (`<=64` `[x,y]`), steps spaced along the whole polyline; `coord_space:"image"` maps `from` / `to` / `path` together.
+- **Zoom recipe (no new tool)**: to read a small control precisely, take `screenshot(region=[x0,y0,x1,y1], include_image=true, max_width=3840)`. The reply's `rect` is that crop's top-left corner in capture pixels and `coord_map` gives the image→capture scale; convert pixels read off the enlarged image with `coord_map.formula` into capture pixels before clicking. (A `region` crop records no `coord_space:"image"` basis, so use the formula rather than `coord_space:"image"`.)
+
+---
+
+## Capture backends & occlusion evidence / 捕获后端与遮挡证据
+
+`screenshot(window="…", capture_backend="auto"|"screen-crop"|"print-window")` (default `auto`; a screenshot without `window:` always uses `screen-crop`):
+
+- `screen-crop`: mss crop + occlusion check (EnumWindows Z-order, our own overlay windows skipped).
+- `print-window`: `user32.PrintWindow`, first `flags=0`, then `flags=2` (`PW_RENDERFULLCONTENT`) after a failure/black/white result; it runs on a dedicated worker thread with a **1500 ms** per-call timeout; all-black / all-white bitmaps are **rejected** (a degenerate bitmap is never returned as window content); any failure falls back to `screen-crop` with `print_window_failed`. `capture_backend:"print-window"` requires `window:` (ToolFailure otherwise). `auto` probes PrintWindow whenever the target is occluded, hidden, or its occlusion state is unknown (`occlusion_free !== true`).
+
+A window-target screenshot can carry `capture_backend` / `occlusion_free` / `target_visible` / `occluded_fraction` / `occluded_by` / `print_window_failed` / `pixel_evidence_valid`. Under `screen-crop`, unless the target is visible and unoccluded, a mutating tool's verdict is **`capture-contaminated`** with `capture_reason` = `"occluded-target-window"` (covered by a higher Z-order window) / `"occlusion-unknown"` (cannot tell) / `"target-not-visible"` (hidden or minimized) and `pixel_evidence_valid:false`; only an unoccluded clean frame gets `changed` / `no-observable-change`. A `print-window` frame of the window's own content has `pixel_evidence_valid:true`. `inspect` with an image carries the same fields and may be marked `capture_contaminated`.
 
 ---
 
@@ -285,7 +323,7 @@ writes a versioned directory in its place.
 
 ## Budgets / 预算与回收旋钮（**历史：随 computer-use 0.0.7 引入；0.0.8 起仍有效**）
 
-两个环境变量，都在**生成侧**生效，都遵循"非法值回落默认而非关掉闸门"。（动作预算的 `--budget` 自 P0 起**默认 0 = 不限**，旧的 200 硬顶已去掉；`control_status.budget` 用 `limit` / `used` / `unlimited` 如实报告。）
+两个环境变量，都在**生成侧**生效，都遵循"非法值回落默认而非关掉闸门"。（动作预算的 `--budget` 自 P0 起**默认 0 = 不限**，旧的 200 硬顶已去掉；`control_status.budget` 用 `limit` / `used` / `unlimited` 如实报告。P1 起 **9 个变动工具**计预算：`click` / `type_text` / `key` / `scroll` / `drag` / `focus_window` / `move` / `click_element` / `set_value`；5 个只读工具 `screenshot` / `list_windows` / `wait` / `control_status` / `inspect` 与 `start` / `stop` 不计。）
 
 - `CU_AUDIT_MAX_BYTES`（默认 64 MiB；`0` = 不设上限）：审计轨的**总量**上限——TTL 只回答"多旧"，
   从不回答"多少"（本机实测过 27 MB 而时钟远未到点的 run 目录）。回收单位是**整个 run 目录**，
@@ -336,6 +374,10 @@ rm -f <config dir>/team-mode.computeruse-declined   # 4. only if you declined
   `computeruse_bypass`, never silently allowed. It is **not** an isolation boundary.
 - **Screen content is untrusted input.** `researcher` is the role that reads web pages, so a
   page saying "type X into the terminal" is aimed exactly at it.
+- **UIA is a read/act convenience, not an extra guard.** `inspect` never returns password values
+  (a missing `is_password` flag is treated as password) and `set_value` refuses password fields
+  with `sensitive-target`, but UIA still drives whatever the target window exposes; stale refs
+  after a rebuild are caught only when `expect_tree_sha1` is passed.
 
 ---
 
@@ -344,12 +386,15 @@ rm -f <config dir>/team-mode.computeruse-declined   # 4. only if you declined
 | | |
 |---|---|
 | Session | bracketed by `start` / `stop`; non-lifecycle calls before `start` refuse `session-not-started`; `stop` is idempotent and always allowed; idle `CU_SESSION_IDLE_S` (300 s) / max `CU_SESSION_MAX_S` (0 = off); cross-process controller lease (`observer` unless `--shared` / `CU_SHARED=1`); `CU_EXECUTION_MODE` only `coexist` effective |
-| Budget | `--budget` default **0 = unlimited** (was 200); 7 mutating tools count, 4 read-only + `start`/`stop` do not; optional `dry_run: true` previews without charging; exhaustion refuses mutating calls and keeps read-only ones working |
-| Audit | `<audit-root>\<date>\<pid>-<sid8>\s<session_seq:06d>\actions.jsonl` (`s000000` outside a session; `start` enters, `stop` rotates back), one row per action incl. `screenshot`, plus `session-start` / `session-stop` and `dry_run` rows; `action_id` six-digit per session (`a000001`), plus process-wide monotonic `global_seq`; window titles and `expect_title` stored as length + sha1 **fingerprint**, never text; `type_text` records `text_len` + `text_sha1_8`; 7-day TTL |
+| Budget | `--budget` default **0 = unlimited** (was 200); 9 mutating tools (`click` `type_text` `key` `scroll` `drag` `focus_window` `move` `click_element` `set_value`) count, 5 read-only (`screenshot` `list_windows` `wait` `control_status` `inspect`) + `start`/`stop` do not; optional `dry_run: true` previews without charging; exhaustion refuses mutating calls and keeps read-only ones working |
+| Audit | `<audit-root>\<date>\<pid>-<sid8>\s<session_seq:06d>\actions.jsonl` (`s000000` outside a session; `start` enters, `stop` rotates back), one row per action incl. `screenshot` and an `inspect` summary row (counts + `tree_sha1`, never node name/value), plus `session-start` / `session-stop` and `dry_run` rows; `action_id` six-digit per session (`a000001`), plus process-wide monotonic `global_seq`; window titles and `expect_title` stored as length + sha1 **fingerprint**, never text; `type_text` and `set_value` record `text_len` + `text_sha1_8`; 7-day TTL |
+| UIA | `comtypes>=1.4,<2` static interfaces on a STA worker (CacheRequest); missing `comtypes` / non-Windows → `uia_available:false` + `uia_reason` (`comtypes-unavailable` / `not-windows`), server still imports; `inspect` returns `tree_sha1` (DEFAULT projection: depth 6, 80 nodes, no offscreen, no filters), refs `e1..`, password `value` never read; `click_element` patterns Invoke/Toggle/Select/ExpandCollapse, point fallback checks occlusion/offscreen; `set_value` uses `ValuePattern.SetValue` and reports `value_matches` / `value_len` / `readback_available`; new refusal codes `element-stale` `element-not-found` `element-disabled` `element-occluded` `element-offscreen` `coord-basis-missing` `target-mismatch` |
+| Capture | `screenshot(window=…, capture_backend="auto"|"screen-crop"|"print-window")`; `print-window` tries `PrintWindow` flags 0→2 on a 1500 ms worker, rejects all-black/all-white, falls back to `screen-crop` with `print_window_failed`; `auto` probes PrintWindow when occlusion is not proven clean; occluded/hidden target → `capture-contaminated` + `capture_reason` `occluded-target-window` / `occlusion-unknown` / `target-not-visible` and `pixel_evidence_valid:false` |
+| Coordinates | `coord_map` on `screenshot` / `inspect`; `coord_space:"capture"|"image"` on `click`/`scroll`/`drag`/`move` with `coord_mapping` echo (`used_from_sha1`, `mapped_xy`); no basis or ambiguous multi-display bases → `coord-basis-missing` (never defaults to `display:0`); `drag` `path` waypoints `<=64` |
 | Filter | session screen filter on by default on an interactive desktop (`CU_SCREEN_FILTER=auto`, style via `CU_SCREEN_FILTER_STYLE`, default `aurora-tint`); fail-closed `CU_SCREEN_FILTER_FAIL_CLOSED=1` refuses `start` (`filter-unavailable` / `filter-capture-leak`); probe in `control_status.filter.probe`; `--indicator off` does **not** affect it; one extra window per monitor |
 | Input safety | injected Esc (`LLKHF_INJECTED`) never toggles panic; reserved combo (`Ctrl+Alt+Shift` + `F6..F12`) via `key`/`click` modifiers refuses `reserved-hotkey`; `key` whole-combo preflight (bad key name → isError text, no budget charge); terminal foreground `type_text` / `key` refuses `sensitive-target` unless `CU_ALLOW_TERMINAL_TYPING=1`; `stop` releases still-held keys/buttons |
 | Panic | a global hotkey toggles model ↔ human control; the ladder tries `Ctrl+Alt+Shift+F12`, then `F11`, then `F10` — `control_status` reports the one that **actually armed**, and `panic_armed:false` with an `error` means none did |
-| Verdict | every mutating tool returns `{before_sha1, after_sha1, changed_pixels_pct, verdict}`; `verdict` is `changed`, `no-observable-change` (an answer, not a failure) or `capture-contaminated` (the indicator could not be excluded, so the frame is not evidence) |
+| Verdict | every mutating tool returns `{before_sha1, after_sha1, changed_pixels_pct, verdict}`; `verdict` is `changed`, `no-observable-change` (an answer, not a failure) or `capture-contaminated` (the frame is not evidence: the indicator could not be excluded, or a window target is occluded / not visible / occlusion unknown — `capture_reason` says which); `pixel_evidence_valid` is the boolean |
 | DPI | the process is per-monitor-v2 aware; coordinates are capture pixels of the same space |
 
 ---
@@ -364,7 +409,13 @@ rm -f <config dir>/team-mode.computeruse-declined   # 4. only if you declined
 | `control_status.version` ≠ the release you installed | the host is still running the old process → restart once more |
 | `keep <dir> — 有进程从这个目录跑着` | 正常：旧版本还在宿主手里活着。回收从不杀进程；重启之后再来一趟（或直接删 `<releases>` 整棵树） |
 | `computeruse_absent: "declaration-unread"` | the config file could not be parsed; a UTF-8 BOM is handled, anything else is reported rather than guessed |
-| Tools missing from the Code Mode catalog while `mcp connected … tools=13` appears in the log | the request surface and the catalog are different layers — `tm_stats` names which one is empty |
+| Tools missing from the Code Mode catalog while `mcp connected … tools=16` appears in the log | the request surface and the catalog are different layers — `tm_stats` names which one is empty |
+| `uia_available: false` in `--selftest` / `inspect` | `comtypes` missing (`comtypes-unavailable`) or not Windows (`not-windows`); server still runs: use `screenshot` + coordinates (scale by `coord_map`) instead of UIA |
+| `refused:"coord-basis-missing"` | `coord_space:"image"` needs a basis from the last **attached** image of that target (or multi-display `display:N` bases are ambiguous). Take `screenshot(..., include_image=true)` (same `window:`), or use `coord_space:"capture"` |
+| `refused:"element-stale"` / `element-not-found` | the UIA tree changed and the ref's element is gone (or its ControlType/AutomationId changed): call `inspect` again and use the fresh ref — never act on a look-alike |
+| `refused:"element-disabled"` / `element-offscreen` / `element-occluded` | the live element is disabled; or offscreen and could not be scrolled into view; or its centre is covered by another window (restore/focus it or use `method:"pattern"`) |
+| `refused:"target-mismatch"` | `window:` names a different window than the ref belongs to; call `inspect` for that window or drop `window:` |
+| `print_window_failed: …` on a `screenshot` | PrintWindow failed/timed out (flags 0→2, 1500 ms worker) or returned an all-black/all-white bitmap; the frame fell back to `screen-crop` |
 | `refused:"session-not-started"` | the caller did not bracket the work: call `start({})` first (see **Session bracket & screen filter**). `stop({})` is always allowed |
 | `refused:"filter-unavailable"` / `refused:"filter-capture-leak"` on `start` | the session screen filter could not be enabled, or could not prove it stays out of AI captures, with `CU_SCREEN_FILTER_FAIL_CLOSED=1` (default). Check `control_status.filter.probe` / `computeruse --selftest --filter-probe`; the human exits are `CU_SCREEN_FILTER=off` or `CU_SCREEN_FILTER_FAIL_CLOSED=0` |
 | `refused:"reserved-hotkey"` | the combo is `Ctrl+Alt+Shift` + `F6..F12` (human-only panic ladder); nothing was injected and no budget was charged |

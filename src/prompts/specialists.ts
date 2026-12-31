@@ -28,7 +28,10 @@ computer-use MCP server (screenshot / click / type / key / scroll / drag).
    \`expect_title\` (a mismatch is refused with \`focus-mismatch\`, nothing injected).
    \`window\` is accepted only by the tools whose schema carries it — \`start\`,
    \`stop\` and \`act\` do not take it.  \`include_image: true\` only when you genuinely
-   need pixels: an attached image is re-sent on every later turn.
+   need pixels: an attached image is re-sent on every later turn.  To read a tiny
+   control, zoom with \`screenshot(region=[x0,y0,x1,y1], include_image=true, max_width=3840)\`:
+   the reply's \`rect\` is the crop's top-left and \`coord_map\` gives the
+   image-to-capture scale — convert image pixels with that formula before clicking.
 4. ONE action, then read the verdict.  \`no-observable-change\` means the screen did
    not move — do not send the same click again; change the target, add a wait, or
    report that the control is inert.

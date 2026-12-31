@@ -506,6 +506,11 @@ assert.ok(
     "ComputerUser: observation/element/batch tool selection is named",
   )
   assert.ok(
+    cu.includes("screenshot(region=[x0,y0,x1,y1], include_image=true, max_width=3840)") &&
+      cu.includes("image-to-capture scale"),
+    "ComputerUser: the zoom recipe names the region crop and the coord_map scale",
+  )
+  assert.ok(
     cu.includes("`window` is accepted only by the tools whose schema carries it"),
     "ComputerUser: `window` is conditional on the tool schema, not on every call",
   )
