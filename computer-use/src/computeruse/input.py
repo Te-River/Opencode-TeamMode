@@ -15,6 +15,7 @@ Nothing in this module decides whether an action is allowed — that is
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import threading
 import time
@@ -330,16 +331,75 @@ def scroll(x: int, y: int, delta: int, horizontal: bool = False) -> None:
     _send(_abs_move(int(x), int(y)), _mouse_event(flag, data=int(delta)))
 
 
-def drag(from_xy: tuple[int, int], to_xy: tuple[int, int], duration_ms: int = 300, button: str = "left") -> None:
+MAX_DRAG_PATH_POINTS = 64
+
+
+def drag_waypoints(from_xy, to_xy, path=None) -> list[tuple[int, int]]:
+    """Validate and normalise the polyline `from -> path... -> to`."""
+    if path is not None and len(path) > MAX_DRAG_PATH_POINTS:
+        raise ValueError(
+            f"drag path supports at most {MAX_DRAG_PATH_POINTS} waypoints, got {len(path)}"
+        )
+    points = [(int(from_xy[0]), int(from_xy[1]))]
+    for point in path or ():
+        if len(point) != 2:
+            raise ValueError(f"drag path point needs [x, y], got {point!r}")
+        points.append((int(point[0]), int(point[1])))
+    points.append((int(to_xy[0]), int(to_xy[1])))
+    return points
+
+
+def drag_points(from_xy, to_xy, path=None, duration_ms: int = 300) -> list[tuple[int, int]]:
+    """The interpolated drag path, evenly spaced by arc length.
+
+    `duration_ms` still decides the step count (same 4..60 ladder as a straight
+    drag); each step advances a fixed fraction of the TOTAL polyline length, so
+    a waypoint on the route is actually passed over instead of the drag cutting
+    the corner.
+    """
+    points = drag_waypoints(from_xy, to_xy, path)
+    steps = max(4, min(60, int(duration_ms) // 15))
+    segments = []
+    total = 0.0
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        length = math.hypot(x1 - x0, y1 - y0)
+        segments.append((x0, y0, x1, y1, length))
+        total += length
+    if total <= 0.0:
+        return [points[-1]] * steps
+    out: list[tuple[int, int]] = []
+    seg_index = 0
+    walked = 0.0
+    for i in range(1, steps + 1):
+        target = total * i / steps
+        while seg_index < len(segments) - 1 and walked + segments[seg_index][4] < target:
+            walked += segments[seg_index][4]
+            seg_index += 1
+        x0, y0, x1, y1, length = segments[seg_index]
+        if length <= 0.0:
+            out.append((x1, y1))
+            continue
+        t = max(0.0, min(1.0, (target - walked) / length))
+        out.append((int(round(x0 + (x1 - x0) * t)), int(round(y0 + (y1 - y0) * t))))
+    return out
+
+
+def drag(
+    from_xy: tuple[int, int],
+    to_xy: tuple[int, int],
+    duration_ms: int = 300,
+    button: str = "left",
+    path=None,
+) -> None:
     down, up = _BUTTONS[button]
+    points = drag_points(from_xy, to_xy, path, duration_ms)
     x0, y0 = int(from_xy[0]), int(from_xy[1])
     x1, y1 = int(to_xy[0]), int(to_xy[1])
-    steps = max(4, min(60, int(duration_ms) // 15))
+    steps = len(points)
     _send(_abs_move(x0, y0), _mouse_event(down))
     try:
-        for i in range(1, steps + 1):
-            t = i / steps
-            _send(_abs_move(int(round(x0 + (x1 - x0) * t)), int(round(y0 + (y1 - y0) * t))))
+        for (px, py) in points:
+            _send(_abs_move(px, py))
             time.sleep(max(0.0, duration_ms / 1000.0) / steps)
     finally:
         # The release must happen even if a move throws, or the desktop is left

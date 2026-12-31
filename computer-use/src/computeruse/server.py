@@ -27,7 +27,7 @@ import time
 import traceback
 from datetime import datetime
 
-from . import SERVER_NAME, __version__, audit as audit_mod, capture, diff, dpi, indicator as indicator_mod, input as input_mod, safety, session as session_mod, uia as uia_mod
+from . import SERVER_NAME, __version__, audit as audit_mod, capture, capture_backend as capture_backend_mod, diff, dpi, indicator as indicator_mod, input as input_mod, safety, session as session_mod, uia as uia_mod
 
 DEFAULT_BUDGET = 0
 DEFAULT_TTL_DAYS = 7
@@ -43,6 +43,24 @@ NEWEST_PROTOCOL = PROTOCOL_VERSIONS[-1]
 HINT_NO_CHANGE = (
     "屏幕没有可观测变化。先重新 screenshot 确认焦点窗口与坐标，再换坐标、改用 key，"
     "或把 settle_ms 调大后重试。"
+)
+HINT_COORD_BASIS_MISSING = (
+    "coord_space='image' 需要该目标最近一次成功附图的基准：先 screenshot(include_image=true)"
+    "（目标是窗口就传同一个 window:），再传刚看到的那张图上的像素坐标；或改用 coord_space='capture'。"
+)
+HINT_OCCLUDED_TARGET = (
+    "目标窗口被更高 Z 序窗口遮挡（occluded-target-window）：这帧像素不能证明窗口内容的变化。"
+    "用 screenshot(window=…, capture_backend='print-window') 重读画面，或依据 inspect 的 UIA 树判断结果。"
+)
+HINT_TARGET_NOT_VISIBLE = (
+    "目标窗口当前不可见或已最小化（target-not-visible）：这帧像素不能证明窗口的内容或变化。"
+    "先恢复/显示窗口（focus_window 或 wait window=…），或用 "
+    "screenshot(window=…, capture_backend='print-window') 重读画面。"
+)
+HINT_OCCLUSION_UNKNOWN = (
+    "无法判定目标窗口是否被遮挡（occlusion-unknown）：没有给像素 verdict。"
+    "用 screenshot(window=…, capture_backend='print-window') 重读画面，"
+    "或依据 inspect 的 UIA 树判断结果。"
 )
 HINT_BUDGET = (
     "The human-configured mutating-action budget is exhausted ({used}/{limit}). "
@@ -186,6 +204,12 @@ TOOL_SPECS: list[dict] = [
                 },
                 "include_image": {"type": "boolean", "default": False},
                 "max_width": {"type": "integer", "minimum": 320, "maximum": 3840, "default": 1280},
+                "capture_backend": {
+                    "type": "string",
+                    "enum": ["auto", "screen-crop", "print-window"],
+                    "default": "auto",
+                    "description": "window capture backend for window:: auto = screen-crop, or PrintWindow when the target is occluded; screen-crop = mss crop + occlusion check; print-window = user32.PrintWindow then screen-crop fallback",
+                },
             },
         },
     },
@@ -213,6 +237,12 @@ TOOL_SPECS: list[dict] = [
                     "uniqueItems": True,
                     "default": [],
                     "description": "modifier keys held around the click (duplicates are collapsed); released even if the click throws",
+                },
+                "coord_space": {
+                    "type": "string",
+                    "enum": ["capture", "image"],
+                    "default": "capture",
+                    "description": "capture = capture pixels (default); image = pixels on the last attached image for this target (server maps them; refuses coord-basis-missing without one)",
                 },
                 "settle_ms": {"type": "integer", "minimum": 0, "maximum": 2000, "default": 250},
             },
@@ -269,6 +299,12 @@ TOOL_SPECS: list[dict] = [
                 "y": {"type": "integer"},
                 "delta": {"type": "integer", "minimum": -1200, "maximum": 1200},
                 "horizontal": {"type": "boolean", "default": False, "description": "true = horizontal wheel; positive delta scrolls right"},
+                "coord_space": {
+                    "type": "string",
+                    "enum": ["capture", "image"],
+                    "default": "capture",
+                    "description": "capture = capture pixels (default); image = pixels on the last attached image for this target (server maps them; refuses coord-basis-missing without one)",
+                },
                 "settle_ms": {"type": "integer", "minimum": 0, "maximum": 2000, "default": 250},
             },
         },
@@ -276,8 +312,10 @@ TOOL_SPECS: list[dict] = [
     {
         "name": "drag",
         "description": (
-            "Drag from [x,y] to [x,y] with the chosen button; both are capture pixels. The button is "
-            "released in a finally, so a failed move never leaves it held. Same verdict shape as click."
+            "Drag from [x,y] to [x,y] with the chosen button; both are capture pixels. Optional path "
+            "adds intermediate waypoints (<=64) spaced along the whole route; coord_space='image' maps "
+            "from/to/path from the last attached image. The button is released in a finally, so a "
+            "failed move never leaves it held. Same verdict shape as click."
         ),
         "inputSchema": {
             "type": _OBJECT,
@@ -286,7 +324,19 @@ TOOL_SPECS: list[dict] = [
             "properties": {
                 "from": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
                 "to": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
+                "path": {
+                    "type": "array",
+                    "items": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
+                    "maxItems": 64,
+                    "description": "optional intermediate waypoints between from and to (<=64); steps are spaced along the whole polyline",
+                },
                 "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
+                "coord_space": {
+                    "type": "string",
+                    "enum": ["capture", "image"],
+                    "default": "capture",
+                    "description": "capture = capture pixels (default); image = pixels on the last attached image for this target (from/to/path are all mapped)",
+                },
                 "duration_ms": {"type": "integer", "minimum": 50, "maximum": 2000, "default": 300},
                 "settle_ms": {"type": "integer", "minimum": 0, "maximum": 2000, "default": 250},
             },
@@ -343,6 +393,12 @@ TOOL_SPECS: list[dict] = [
             "properties": {
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
+                "coord_space": {
+                    "type": "string",
+                    "enum": ["capture", "image"],
+                    "default": "capture",
+                    "description": "capture = capture pixels (default); image = pixels on the last attached image for this target (server maps them; refuses coord-basis-missing without one)",
+                },
             },
         },
     },
@@ -505,6 +561,9 @@ for _name, _description in _WINDOW_DESCRIPTION_OVERRIDES.items():
 # outside the reading/execution focus path receives it untouched and must never
 # be focused/restored by the generic wrapper — derived from the contract sets.
 NO_FOCUS = LIFECYCLE | READ_ONLY | WORKSPACE_SET | COMPOSITE | {"move"}
+
+# Tools whose coordinates `coord_space` can reinterpret ('capture' | 'image').
+COORD_TOOLS = frozenset({"click", "scroll", "drag", "move"})
 
 
 # =========================================================================
@@ -797,6 +856,12 @@ class ComputerUseServer:
         # Session-scoped UIA ref map (ref "e12" -> RuntimeId + hwnd) shared across
         # inspect calls so `root_ref` can name a container from an earlier snapshot.
         self._uia_refs = uia_mod.RefMap()
+        # Last successfully attached screenshot image per target ('full', 'hwnd:N',
+        # 'display:N') for coord_space='image' mapping.
+        self._coord_bases = capture.CoordBasisStore()
+        # The resolved window of the call currently being dispatched (set around
+        # _dispatch_tool in _execute_local): window capture evidence reads it.
+        self._dispatch_target: dict | None = None
 
     # -- runtime init ------------------------------------------------------
     def _ensure_runtime(self) -> None:
@@ -847,7 +912,15 @@ class ComputerUseServer:
         except Exception:
             pass
         try:
+            self._coord_bases.clear()
+        except Exception:
+            pass
+        try:
             uia_mod.reset_default_worker()
+        except Exception:
+            pass
+        try:
+            capture_backend_mod.reset_print_worker()
         except Exception:
             pass
         self.panic.stop()
@@ -946,6 +1019,38 @@ class ComputerUseServer:
                 except Exception:
                     pass
         return frame, frame.to_image(), clean, reason
+
+    def _window_occlusion(self, target_window: dict | None) -> dict:
+        """Is a higher-Z window covering the target?  (screen-crop evidence)
+
+        The target rect prefers DWMWA_EXTENDED_FRAME_BOUNDS (the visible frame);
+        the find_windows rect or GetWindowRect is only a fallback, because the
+        latter carries the invisible DWM resize border.
+        """
+        if not target_window:
+            return {
+                "occlusion_free": None,
+                "target_found": False,
+                "target_visible": None,
+                "occluded_by": [],
+                "occluded_fraction": None,
+                "error": "no-target",
+            }
+        hwnd = int(target_window.get("hwnd") or 0)
+        rect = None
+        if hwnd:
+            try:
+                rect = capture_backend_mod.visible_window_rect(hwnd)
+            except Exception:
+                rect = None
+        if not rect:
+            rect = target_window.get("rect")
+        if not rect and hwnd:
+            try:
+                rect = input_mod.window_rect(hwnd)
+            except Exception:
+                rect = None
+        return capture_backend_mod.window_occlusion(hwnd, rect, own_hwnds=self._own_overlay_hwnds())
 
     def _budget_block(self) -> dict:
         snapshot = self.budget.snapshot()
@@ -1073,6 +1178,7 @@ class ComputerUseServer:
         expect_title: str | None = None,
         elevation_xy: tuple[int, int] | None = None,
         pulse_xy: tuple[int, int] | None = None,
+        target_window: dict | None = None,
         redact_from: dict | None = None,
     ) -> dict:
         started = time.perf_counter()
@@ -1092,6 +1198,10 @@ class ComputerUseServer:
         # 3) first frame — as early as the pre-checks allow
         timeouts_before = self._indicator_timeouts()
         first_frame, first_img, first_clean, first_reason = self._shot(region, display)
+        # ONE Z-order snapshot per action (not per frame): occlusion is an
+        # action-time property of the target and three EnumWindows passes per
+        # click were measurable overhead on a real desktop.
+        occ_state = self._window_occlusion(target_window) if target_window is not None else None
         if diff.is_black(first_img):
             # A second, frame-based secure-desktop signal. Checked BEFORE the
             # budget is charged so a locked session never burns the user's
@@ -1178,12 +1288,36 @@ class ComputerUseServer:
         reason = first_reason or before_reason or after_reason
         if clean:
             reason = None
-        if clean:
+        # Window-target evidence: a screen crop only testifies for the target
+        # window when the target was visible and unoccluded (one measurement at
+        # action start).  A covered/hidden window's crop is not its own pixels.
+        occlusion_free = None
+        target_visible = None
+        if occ_state is not None:
+            occlusion_free = occ_state.get("occlusion_free")
+            target_visible = occ_state.get("target_visible")
+        occluded = target_window is not None and occlusion_free is False
+        target_not_visible = target_window is not None and target_visible is False
+        occlusion_unknown = (
+            target_window is not None and occlusion_free is None and not target_not_visible
+        )
+        occluded_by = list((occ_state or {}).get("occluded_by") or [])
+        if occluded:
+            reason = "occluded-target-window"
+        elif target_not_visible:
+            reason = "target-not-visible"
+        elif occlusion_unknown:
+            reason = "occlusion-unknown"
+        pixel_evidence_valid = bool(
+            clean and not occluded and not target_not_visible and not occlusion_unknown
+        )
+        if pixel_evidence_valid:
             comparison = diff.compare(before_img, after_img)
             verdict = diff.verdict(comparison["changed_pixels_pct"], floor)
         else:
-            # A frame that may contain our own border cannot testify about what
-            # changed on the desktop; a numeric verdict here would be a guess.
+            # A frame that may contain our own border (or another window over the
+            # target, a hidden target, or an unmeasured occlusion state) cannot
+            # testify about what changed; a numeric verdict here would be a guess.
             comparison = {"changed_pixels_pct": None}
             verdict = "capture-contaminated"
 
@@ -1197,28 +1331,32 @@ class ComputerUseServer:
         }
 
         duration_ms = int(round((time.perf_counter() - started) * 1000))
-        audit_info = self.audit.append(
-            {
-                "ts": datetime.now().isoformat(timespec="milliseconds"),
-                "action_id": action_id,
-                "action": action,
-                "args_echo": audit_mod.redact_args(action, redact_from if redact_from is not None else args_echo),
-                "before_sha1": before_frame.sha1,
-                "after_sha1": after_frame.sha1,
-                "changed_pixels_pct": comparison["changed_pixels_pct"],
-                "baseline_pct": baseline["changed_pixels_pct"],
-                "noise_floor_pct": floor,
-                "verdict": verdict,
-                "capture_contaminated": not clean,
-                "capture_timeouts": capture_timeouts,
-                "capture_reason": reason,
-                "focus": audit_mod.redact_focus(focus),
-                "duration_ms": duration_ms,
-                "budget_used": self.budget.snapshot()["used"],
-                "frames": frames,
-                "injection_error": injection_error,
-            }
-        )
+        audit_row = {
+            "ts": datetime.now().isoformat(timespec="milliseconds"),
+            "action_id": action_id,
+            "action": action,
+            "args_echo": audit_mod.redact_args(action, redact_from if redact_from is not None else args_echo),
+            "before_sha1": before_frame.sha1,
+            "after_sha1": after_frame.sha1,
+            "changed_pixels_pct": comparison["changed_pixels_pct"],
+            "baseline_pct": baseline["changed_pixels_pct"],
+            "noise_floor_pct": floor,
+            "verdict": verdict,
+            "capture_contaminated": not pixel_evidence_valid,
+            "pixel_evidence_valid": pixel_evidence_valid,
+            "capture_timeouts": capture_timeouts,
+            "capture_reason": reason,
+            "focus": audit_mod.redact_focus(focus),
+            "duration_ms": duration_ms,
+            "budget_used": self.budget.snapshot()["used"],
+            "frames": frames,
+            "injection_error": injection_error,
+        }
+        if target_window is not None:
+            audit_row["capture_backend"] = "screen-crop"
+            audit_row["occlusion_free"] = occlusion_free
+            audit_row["target_visible"] = target_visible
+        audit_info = self.audit.append(audit_row)
 
         envelope = {
             "ok": injection_error is None,
@@ -1233,7 +1371,8 @@ class ComputerUseServer:
             "baseline_pct": baseline["changed_pixels_pct"],
             "noise_floor_pct": floor,
             "verdict": verdict,
-            "capture_contaminated": not clean,
+            "capture_contaminated": not pixel_evidence_valid,
+            "pixel_evidence_valid": pixel_evidence_valid,
             "capture_timeouts": capture_timeouts,
             "capture_reason": reason,
             "target": {
@@ -1252,10 +1391,24 @@ class ComputerUseServer:
             "audit": audit_info,
             "hint": None,
         }
+        if target_window is not None:
+            envelope["occlusion_free"] = occlusion_free
+            envelope["target_visible"] = target_visible
+            envelope["capture_backend"] = "screen-crop"
+            if occ_state is not None and occ_state.get("occluded_fraction") is not None:
+                envelope["occluded_fraction"] = occ_state["occluded_fraction"]
+            if occluded_by:
+                envelope["occluded_by"] = occluded_by
         if injection_error:
             envelope["ok"] = False
             envelope["injection_error"] = injection_error
             envelope["hint"] = "注入失败，什么都没有发生：" + injection_error
+        elif occluded:
+            envelope["hint"] = HINT_OCCLUDED_TARGET
+        elif target_not_visible:
+            envelope["hint"] = HINT_TARGET_NOT_VISIBLE
+        elif occlusion_unknown:
+            envelope["hint"] = HINT_OCCLUSION_UNKNOWN
         elif not clean:
             reason_text = {
                 "timeout": "hide 模式 suspend 超时",
@@ -1284,14 +1437,119 @@ class ComputerUseServer:
             f"|display={int(display or 0)}|max_width={int(max_width)}"
         )
 
+    def _window_frame(self, region, display, window_target, backend_pref: str) -> dict:
+        """Capture a frame for `screenshot`, honouring the native window backend.
+
+        A plain screenshot (no window target) always uses screen-crop.  A window
+        target consults the EnumWindows Z-order: `auto` keeps the fast
+        screen-crop when the target is unoccluded and probes PrintWindow when it
+        is not; `print-window` always probes PrintWindow; either falls back to
+        screen-crop (with print_window_failed) when PrintWindow fails, times out
+        or returns a blank bitmap.
+        """
+        if window_target is None:
+            frame, image, clean, reason = self._shot(region, display)
+            return {
+                "frame": frame,
+                "image": image,
+                "clean": clean,
+                "reason": reason,
+                "backend": "screen-crop",
+                "occlusion_free": None,
+                "target_visible": None,
+                "occluded_fraction": None,
+                "pixel_evidence_valid": bool(clean and reason is None),
+                "print_window_failed": None,
+                "occluded_by": [],
+            }
+        hwnd = int(window_target.get("hwnd") or 0)
+        occ = self._window_occlusion(window_target)
+        occlusion_free = occ.get("occlusion_free")
+        target_visible = occ.get("target_visible")
+        occluded_by = list(occ.get("occluded_by") or [])
+        occluded_fraction = occ.get("occluded_fraction")
+        print_window_failed = None
+        # `auto` probes PrintWindow whenever screen-crop is NOT proven clean:
+        # occluded, hidden/minimized target, or an unmeasured state (unknown is
+        # never treated as free).
+        if backend_pref == "print-window" or (
+            backend_pref == "auto" and occlusion_free is not True
+        ):
+            attempt = capture_backend_mod.print_window_attempt(hwnd)
+            print_window_failed = attempt.get("failed")
+            image = attempt.get("image")
+            if image is not None:
+                frame = capture_backend_mod.frame_from_image(
+                    image, int(attempt.get("left") or 0), int(attempt.get("top") or 0)
+                )
+                return {
+                    "frame": frame,
+                    "image": image,
+                    "clean": True,
+                    "reason": None,
+                    "backend": "print-window",
+                    "occlusion_free": occlusion_free,
+                    "target_visible": target_visible,
+                    "occluded_fraction": occluded_fraction,
+                    "pixel_evidence_valid": True,
+                    "print_window_failed": None,
+                    "occluded_by": occluded_by,
+                }
+        frame, image, clean, reason = self._shot(region, display)
+        if target_visible is False:
+            pixel_valid = False  # target hidden/minimized: the crop is not its content
+        elif occlusion_free is None:
+            pixel_valid = None  # occlusion unknown: never claimed as valid
+        else:
+            pixel_valid = bool(clean and reason is None and occlusion_free is True)
+        return {
+            "frame": frame,
+            "image": image,
+            "clean": clean,
+            "reason": reason,
+            "backend": "screen-crop",
+            "occlusion_free": occlusion_free,
+            "target_visible": target_visible,
+            "occluded_fraction": occluded_fraction,
+            "pixel_evidence_valid": pixel_valid,
+            "print_window_failed": print_window_failed,
+            "occluded_by": occluded_by,
+        }
+
+    @staticmethod
+    def _display_is_virtual_screen(display: int) -> bool:
+        """True when display N's rect IS the whole virtual screen."""
+        try:
+            monitors = capture.monitors()
+            idx = int(display)
+            if idx < 0 or idx >= len(monitors):
+                return False
+            mon = monitors[idx]
+            vs = capture.virtual_screen()
+            return (int(mon["x"]), int(mon["y"]), int(mon["w"]), int(mon["h"])) == (
+                int(vs["x"]),
+                int(vs["y"]),
+                int(vs["w"]),
+                int(vs["h"]),
+            )
+        except Exception:
+            return False
+
     def _screenshot(self, args: dict) -> dict:
         region = args.get("region")
         display = args.get("display")
         include_image = bool(args.get("include_image", False))
         max_width = int(args.get("max_width", 1280))
+        backend_pref = str(args.get("capture_backend") or "auto")
+        window_target = self._dispatch_target
+        if backend_pref == "print-window" and window_target is None:
+            raise ToolFailure(
+                "screenshot: capture_backend 'print-window' needs window: (a title substring)"
+            )
 
         timeouts_before = self._indicator_timeouts()
-        frame, image, clean, reason = self._shot(region, display)
+        shot = self._window_frame(region, display, window_target, backend_pref)
+        frame, image, clean, reason = shot["frame"], shot["image"], shot["clean"], shot["reason"]
         action_id = self.audit.next_action_id()
         png_path = self.audit.save_shot(image, action_id)
 
@@ -1315,6 +1573,17 @@ class ComputerUseServer:
             "thumb": {"path": thumb_path, "width": thumb_image.width, "height": thumb_image.height} if thumb_path else None,
             "display": int(display or 0),
         }
+        if window_target is not None:
+            text["capture_backend"] = shot["backend"]
+            text["occlusion_free"] = shot["occlusion_free"]
+            text["target_visible"] = shot["target_visible"]
+            text["pixel_evidence_valid"] = shot["pixel_evidence_valid"]
+            if shot["occluded_fraction"] is not None:
+                text["occluded_fraction"] = shot["occluded_fraction"]
+            if shot["print_window_failed"]:
+                text["print_window_failed"] = shot["print_window_failed"]
+            if shot["occluded_by"]:
+                text["occluded_by"] = shot["occluded_by"]
 
         if diff.is_black(image):
             # Never let a black frame read as "the window was empty": say which
@@ -1340,40 +1609,66 @@ class ComputerUseServer:
                 f"本帧可能含指示器边框（{reason_text}；本轮 capture_timeouts={capture_timeouts}）："
                 "解读画面时先排除边框；这不是“屏幕本来如此”。可重试，或先看 control_status.indicator。"
             )
+        if window_target is not None and shot["backend"] == "screen-crop":
+            if shot["occlusion_free"] is False:
+                text["capture_contaminated"] = True
+                text["capture_reason"] = "occluded-target-window"
+                text["capture_note"] = HINT_OCCLUDED_TARGET
+            elif shot["target_visible"] is False:
+                text["capture_contaminated"] = True
+                text["capture_reason"] = "target-not-visible"
+                text["capture_note"] = HINT_TARGET_NOT_VISIBLE
 
         # Read-only is not unaudited: the tool that can put a whole screen on
         # disk writes a row like every mutating tool.  The row names its files
         # RELATIVE to the audit dir (an absolute path would name the user's
         # folders for no reviewer benefit), never carries the decoded image, and
         # fingerprints the window title like every other row.
-        audit_info = self.audit.append(
-            {
-                "ts": datetime.now().isoformat(timespec="milliseconds"),
-                "action_id": action_id,
-                "action": "screenshot",
-                "args_echo": audit_mod.redact_args(
-                    "screenshot",
-                    {"region": region, "display": display, "include_image": include_image, "max_width": max_width},
-                ),
-                "sha1": frame.sha1,
-                "width": frame.width,
-                "height": frame.height,
-                "rect": [frame.left, frame.top, frame.left + frame.width, frame.top + frame.height],
-                "display": int(display or 0),
-                "scale": report["scale"],
-                "dpi": report["dpi"],
-                "shot": f"shots/{action_id}.png" if png_path else None,
-                "thumb": f"shots/{action_id}-thumb.jpg" if thumb_path else None,
-                "blank": bool(text.get("blank", False)),
-                "capture_contaminated": not clean,
-                "capture_reason": reason,
-                "active_window": audit_mod.redact_focus(active),
-                "budget_used": self.budget.snapshot()["used"],
-            }
-        )
+        audit_row = {
+            "ts": datetime.now().isoformat(timespec="milliseconds"),
+            "action_id": action_id,
+            "action": "screenshot",
+            "args_echo": audit_mod.redact_args(
+                "screenshot",
+                {
+                    "region": region,
+                    "display": display,
+                    "include_image": include_image,
+                    "max_width": max_width,
+                    "capture_backend": backend_pref,
+                },
+            ),
+            "sha1": frame.sha1,
+            "width": frame.width,
+            "height": frame.height,
+            "rect": [frame.left, frame.top, frame.left + frame.width, frame.top + frame.height],
+            "display": int(display or 0),
+            "scale": report["scale"],
+            "dpi": report["dpi"],
+            "shot": f"shots/{action_id}.png" if png_path else None,
+            "thumb": f"shots/{action_id}-thumb.jpg" if thumb_path else None,
+            "blank": bool(text.get("blank", False)),
+            "capture_contaminated": bool(
+                (not clean)
+                or (window_target is not None and shot["occlusion_free"] is False)
+                or (window_target is not None and shot["target_visible"] is False)
+            ),
+            "capture_reason": text.get("capture_reason", reason),
+            "active_window": audit_mod.redact_focus(active),
+            "budget_used": self.budget.snapshot()["used"],
+        }
+        if window_target is not None:
+            audit_row["capture_backend"] = shot["backend"]
+            audit_row["occlusion_free"] = shot["occlusion_free"]
+            audit_row["target_visible"] = shot["target_visible"]
+            audit_row["pixel_evidence_valid"] = shot["pixel_evidence_valid"]
+            if shot["occluded_fraction"] is not None:
+                audit_row["occluded_fraction"] = shot["occluded_fraction"]
+        audit_info = self.audit.append(audit_row)
         text["audit"] = audit_info
 
-        content = [{"type": "text", "text": _one_line(text)}]
+        content = [{"type": "text", "text": ""}]
+        attached_size = None
         if include_image:
             key = self._attach_key(frame, display, max_width)
             if self.images.is_repeat(key, frame.sha1):
@@ -1394,8 +1689,32 @@ class ComputerUseServer:
                 else:
                     self.images.note_attached(key, frame.sha1, len(data))
                     text["image"] = detail
+                    attached_size = [int(detail["width"]), int(detail["height"])]
                     content.append({"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": "image/jpeg"})
-            content[0]["text"] = _one_line(text)
+        if attached_size is not None:
+            basis_keys: list[str] = []
+            if window_target is not None:
+                basis_keys.append(f"hwnd:{int(window_target.get('hwnd') or 0)}")
+            elif display is not None:
+                basis_keys.append(f"display:{int(display)}")
+                if self._display_is_virtual_screen(int(display)):
+                    basis_keys.append("full")
+            elif region is None:
+                basis_keys.append("full")
+            for basis_key in basis_keys:
+                self._coord_bases.record(
+                    basis_key,
+                    origin=[int(frame.left), int(frame.top)],
+                    capture_size=[int(frame.width), int(frame.height)],
+                    image_size=attached_size,
+                    sha1=frame.sha1,
+                )
+        text["coord_map"] = uia_mod.build_coord_map(
+            [int(frame.left), int(frame.top)],
+            [int(frame.width), int(frame.height)],
+            attached_size,
+        )
+        content[0]["text"] = _one_line(text)
         return {"content": content, "isError": False}
 
     def _audit_usage(self) -> dict:
@@ -1576,12 +1895,36 @@ class ComputerUseServer:
         png_path = None
         capture_clean = True
         capture_reason = None
+        shot_sha1 = None
+        occ_fields: dict = {}
+        inspect_contaminated = False
         if include_image or annotate:
-            frame, image, clean, reason = self._shot(window_region, None)
+            inspect_target = (
+                {"hwnd": hwnd, "rect": window_region} if window_region else None
+            )
+            shot = self._window_frame(window_region, None, inspect_target, "screen-crop")
+            frame, image, clean, reason = shot["frame"], shot["image"], shot["clean"], shot["reason"]
             capture_clean = bool(clean)
             capture_reason = reason
+            shot_sha1 = frame.sha1
             capture_origin = [int(frame.left), int(frame.top)]
             capture_size = [int(frame.width), int(frame.height)]
+            if inspect_target is not None:
+                occ_fields = {
+                    "capture_backend": shot["backend"],
+                    "occlusion_free": shot["occlusion_free"],
+                    "target_visible": shot["target_visible"],
+                }
+                if shot["occluded_fraction"] is not None:
+                    occ_fields["occluded_fraction"] = shot["occluded_fraction"]
+                if shot["occluded_by"]:
+                    occ_fields["occluded_by"] = shot["occluded_by"]
+                if shot["occlusion_free"] is False:
+                    inspect_contaminated = True
+                    capture_reason = "occluded-target-window"
+                elif shot["target_visible"] is False:
+                    inspect_contaminated = True
+                    capture_reason = "target-not-visible"
             target_image = _annotate_nodes(image, nodes, frame.left, frame.top) if annotate else image
             png_path = self.audit.save_shot(target_image, action_id)
             # attach ONLY when the caller asked for include_image; annotate alone
@@ -1612,6 +1955,14 @@ class ComputerUseServer:
                             "mimeType": "image/jpeg",
                         }
 
+        if attached_size is not None:
+            self._coord_bases.record(
+                f"hwnd:{hwnd}",
+                origin=capture_origin,
+                capture_size=capture_size,
+                image_size=attached_size,
+                sha1=shot_sha1 or "",
+            )
         coord_map = uia_mod.build_coord_map(capture_origin, capture_size, attached_size)
         payload["coord_map"] = coord_map
         duration_ms = int(round((time.perf_counter() - started) * 1000))
@@ -1656,6 +2007,10 @@ class ComputerUseServer:
             "audit": audit_info,
             "hint": payload.get("hint"),
         }
+        if shot_sha1:
+            text["sha1"] = shot_sha1
+        if occ_fields:
+            text.update(occ_fields)
         if payload.get("truncated_root_refs") is not None:
             text["truncated_root_refs"] = payload.get("truncated_root_refs")
         if payload.get("reason"):
@@ -1667,7 +2022,7 @@ class ComputerUseServer:
             text["image_omitted_reason"] = image_omitted_reason
         if annotate:
             text["annotated"] = True
-        if not capture_clean:
+        if inspect_contaminated or not capture_clean:
             text["capture_contaminated"] = True
             text["capture_reason"] = capture_reason
         content = [{"type": "text", "text": _one_line(text)}]
@@ -1830,6 +2185,10 @@ class ComputerUseServer:
         """Pointer hover: panic/secure-desktop pre-checks + budget, no pixel verdict."""
         x, y = int(args["x"]), int(args["y"])
         args_echo = {"x": x, "y": y}
+        if args.get("coord_space") == "image":
+            args_echo["coord_space"] = "image"
+            if args.get("coord_mapping"):
+                args_echo["coord_mapping"] = args["coord_mapping"]
         if self.panic.state != "ai":
             self._indicate((x, y))
             return _content(
@@ -2129,6 +2488,21 @@ class ComputerUseServer:
     def _dry_run_result(self, name: str, args: dict) -> dict:
         """would_do + preflight conclusion; no inject, no focus, no used, no frames."""
         sess = self.session
+        coord_mapping = None
+        if name in COORD_TOOLS and str(args.get("coord_space") or "capture") == "image":
+            target_key = "full"
+            if args.get("window"):
+                try:
+                    target = _resolve_window(
+                        str(args["window"]), exclude_hwnds=self._own_overlay_hwnds()
+                    )
+                except Exception:
+                    return self._coord_missing_response(name, args)
+                target_key = f"hwnd:{int(target['hwnd'])}"
+            mapped, coord_mapping = self._coord_args(name, args, "image", target_key)
+            if mapped is None:
+                return self._coord_missing_response(name, args)
+            args = mapped
         redacted = audit_mod.redact_args(name, {k: v for k, v in args.items() if k != "dry_run"})
         requires_focus = (name == "focus_window") or (
             name not in NO_FOCUS and bool(args.get("window"))
@@ -2186,30 +2560,134 @@ class ComputerUseServer:
             "audit": audit_info,
             "hint": None,
         }
+        if coord_mapping is not None:
+            envelope["coord_mapping"] = coord_mapping
         return _content(envelope)
+
+    def _coord_args(self, name: str, args: dict, coord_space: str, target_key: str):
+        """(args_for_dispatch, coord_mapping); (None, None) when the basis is missing.
+
+        `coord_space='image'` means the caller's numbers were read off the last
+        attached image of THIS target: map them with that image's basis, never
+        guess a scale.  A missing basis is a refusal (`coord-basis-missing`).
+        """
+        if coord_space != "image" or name not in COORD_TOOLS:
+            return args, None
+        basis = self._coord_bases.get(target_key)
+        if basis is None and target_key == "full":
+            # A coordinate tool has no display selector; accept the current
+            # display basis explicitly (display:0) or the only display entry.
+            basis = self._coord_bases.get("display:0") or self._coord_bases.unique_display()
+        if basis is None:
+            return None, None
+        origin = basis["origin"]
+        capture_size = basis["capture_size"]
+        image_size = basis["image_size"]
+
+        def _map(x, y):
+            return uia_mod.map_image_coords(origin, capture_size, image_size, x, y)
+
+        out = dict(args)
+        mapping = {
+            "used_from_sha1": basis.get("sha1"),
+            "image_size": list(image_size),
+            "capture_origin": list(origin),
+            "capture_size": list(capture_size),
+        }
+        if name in ("click", "scroll", "move"):
+            mapped = _map(int(args["x"]), int(args["y"]))
+            out["x"], out["y"] = mapped[0], mapped[1]
+            mapping["mapped_xy"] = mapped
+        elif name == "drag":
+            frm = _map(int(args["from"][0]), int(args["from"][1]))
+            to = _map(int(args["to"][0]), int(args["to"][1]))
+            out["from"], out["to"] = frm, to
+            mapping["mapped_xy"] = frm
+            mapping["mapped_from"] = frm
+            mapping["mapped_to"] = to
+            path = args.get("path")
+            if path:
+                mapped_path = [_map(int(p[0]), int(p[1])) for p in path]
+                out["path"] = mapped_path
+                mapping["mapped_path"] = mapped_path
+        # Carried into the dispatch args so the audit args_echo records the
+        # image->capture mapping alongside the mapped coordinates.
+        out["coord_mapping"] = mapping
+        return out, mapping
+
+    def _coord_missing_response(self, name: str, args: dict) -> dict:
+        return _content(
+            self._refuse(
+                name, "coord-basis-missing", args, HINT_COORD_BASIS_MISSING, redact_from=args
+            )
+        )
+
+    @staticmethod
+    def _attach_coord_mapping(response: dict, mapping: dict | None) -> dict:
+        if not mapping:
+            return response
+        try:
+            content = response.get("content")
+            if isinstance(content, list) and content and isinstance(content[0], dict):
+                payload = json.loads(content[0].get("text") or "{}")
+                if isinstance(payload, dict):
+                    payload["coord_mapping"] = mapping
+                    content[0]["text"] = _one_line(payload)
+        except Exception:
+            pass
+        return response
 
     def _execute_local(self, name: str, args: dict) -> dict:
         """Post-preflight local routing: `window:` resolution, focus, dispatch, restore."""
+        coord_space = str(args.get("coord_space") or "capture")
         if not args.get("window"):
-            return self._dispatch_tool(name, args)
+            mapped, mapping = self._coord_args(name, args, coord_space, "full")
+            if mapped is None:
+                return self._coord_missing_response(name, args)
+            return self._attach_coord_mapping(self._dispatch_tool(name, mapped), mapping)
         window = str(args["window"])
         rest = {k: v for k, v in args.items() if k != "window"}
         if name == "screenshot":
             target = _resolve_window(window, exclude_hwnds=self._own_overlay_hwnds())
             rest["region"] = target["rect"]
             rest.pop("display", None)
-            return self._dispatch_tool(name, rest)
+            self._dispatch_target = {"hwnd": int(target["hwnd"]), "rect": target.get("rect")}
+            try:
+                return self._dispatch_tool(name, rest)
+            finally:
+                self._dispatch_target = None
         if name == "focus_window":
             rest.setdefault("title", window)
             return self._dispatch_tool(name, rest)
         if name in NO_FOCUS:
-            return self._dispatch_tool(name, args)
+            # move ignores window: for focusing — but a coord_space='image' call may
+            # still borrow that window's image basis (its pixels are virtual-screen
+            # coordinates too), so it must resolve the window for the basis key.
+            # A failed resolution is coord-basis-missing, NOT a silent fallback to
+            # the full-screen basis.
+            target_key = "full"
+            if coord_space == "image" and name in COORD_TOOLS:
+                try:
+                    target = _resolve_window(window, exclude_hwnds=self._own_overlay_hwnds())
+                except Exception:
+                    return self._coord_missing_response(name, args)
+                target_key = f"hwnd:{int(target['hwnd'])}"
+            mapped, mapping = self._coord_args(name, args, coord_space, target_key)
+            if mapped is None:
+                return self._coord_missing_response(name, args)
+            return self._attach_coord_mapping(self._dispatch_tool(name, mapped), mapping)
         target = _resolve_window(window, exclude_hwnds=self._own_overlay_hwnds())
+        mapped, mapping = self._coord_args(name, rest, coord_space, f"hwnd:{int(target['hwnd'])}")
+        if mapped is None:
+            # Refuse BEFORE focusing: a missing basis must not steal the foreground.
+            return self._coord_missing_response(name, args)
         previous = input_mod.foreground_window()
         input_mod.focus_window(int(target["hwnd"]))
+        self._dispatch_target = {"hwnd": int(target["hwnd"]), "rect": target.get("rect")}
         try:
-            return self._dispatch_tool(name, rest)
+            return self._attach_coord_mapping(self._dispatch_tool(name, mapped), mapping)
         finally:
+            self._dispatch_target = None
             # Restore only while the focus is still where we put it: if the human
             # switched windows mid-call, their choice is the one we keep.
             current = input_mod.foreground_window()
@@ -2350,6 +2828,10 @@ class ComputerUseServer:
             self.images.reset_for_new_session(sess.session_seq)
             try:
                 self._uia_refs.clear()
+            except Exception:
+                pass
+            try:
+                self._coord_bases.clear()
             except Exception:
                 pass
             sess.exec_mode_effective = "coexist"
@@ -2768,6 +3250,8 @@ class ComputerUseServer:
         """Run one tool body after preflight and routing.  No gates live here."""
         assert name in MUTATING or name in READ_ONLY, f"{name} is missing from the tool contract sets"
         self._ensure_runtime()
+        target = getattr(self, "_dispatch_target", None)
+        target_window = dict(target) if target else None
         if name == "screenshot":
             return self._screenshot(args)
         if name == "control_status":
@@ -2793,12 +3277,18 @@ class ComputerUseServer:
                 key = str(raw).strip().lower()
                 if key not in modifiers:
                     modifiers.append(key)
+            echo = {"x": x, "y": y, "button": button, "clicks": clicks, "modifiers": modifiers}
+            if args.get("coord_space") == "image":
+                echo["coord_space"] = "image"
+                if args.get("coord_mapping"):
+                    echo["coord_mapping"] = args["coord_mapping"]
             envelope = self._mutate(
                 action="click",
-                args_echo={"x": x, "y": y, "button": button, "clicks": clicks, "modifiers": modifiers},
+                args_echo=echo,
                 inject=lambda: input_mod.click(x, y, button, clicks, modifiers),
                 settle_ms=settle_ms,
                 elevation_xy=(x, y),
+                target_window=target_window,
                 redact_from=args,
             )
         elif name == "type_text":
@@ -2815,6 +3305,7 @@ class ComputerUseServer:
                 settle_ms=settle_ms,
                 expect_title=expect,
                 pulse_xy=self._focus_pulse_point(),
+                target_window=target_window,
                 redact_from=args,
             )
             # Which delivery path actually ran, and into what. "typed" without
@@ -2833,18 +3324,25 @@ class ComputerUseServer:
                 settle_ms=settle_ms,
                 expect_title=expect,
                 pulse_xy=self._focus_pulse_point(),
+                target_window=target_window,
                 redact_from=args,
             )
         elif name == "scroll":
             x, y = int(args["x"]), int(args["y"])
             delta = int(args["delta"])
             horizontal = bool(args.get("horizontal", False))
+            echo = {"x": x, "y": y, "delta": delta, "horizontal": horizontal}
+            if args.get("coord_space") == "image":
+                echo["coord_space"] = "image"
+                if args.get("coord_mapping"):
+                    echo["coord_mapping"] = args["coord_mapping"]
             envelope = self._mutate(
                 action="scroll",
-                args_echo={"x": x, "y": y, "delta": delta, "horizontal": horizontal},
+                args_echo=echo,
                 inject=lambda: input_mod.scroll(x, y, delta, horizontal),
                 settle_ms=settle_ms,
                 elevation_xy=(x, y),
+                target_window=target_window,
                 redact_from=args,
             )
         elif name == "drag":
@@ -2852,12 +3350,32 @@ class ComputerUseServer:
             to = [int(v) for v in args["to"]]
             duration = int(args.get("duration_ms", 300))
             button = args.get("button", "left")
+            path = args.get("path") or []
+            if len(path) > input_mod.MAX_DRAG_PATH_POINTS:
+                raise ToolFailure(
+                    f"drag: path supports at most {input_mod.MAX_DRAG_PATH_POINTS} waypoints"
+                )
+            path_pts = [(int(p[0]), int(p[1])) for p in path]
+            echo = {"from": frm, "to": to, "duration_ms": duration, "button": button}
+            if path_pts:
+                echo["path"] = [[p[0], p[1]] for p in path_pts]
+            if args.get("coord_space") == "image":
+                echo["coord_space"] = "image"
+                if args.get("coord_mapping"):
+                    echo["coord_mapping"] = args["coord_mapping"]
+            if path_pts:
+                inject_drag = lambda: input_mod.drag(
+                    (frm[0], frm[1]), (to[0], to[1]), duration, button, path=path_pts
+                )
+            else:
+                inject_drag = lambda: input_mod.drag((frm[0], frm[1]), (to[0], to[1]), duration, button)
             envelope = self._mutate(
                 action="drag",
-                args_echo={"from": frm, "to": to, "duration_ms": duration, "button": button},
-                inject=lambda: input_mod.drag((frm[0], frm[1]), (to[0], to[1]), duration, button),
+                args_echo=echo,
+                inject=inject_drag,
                 settle_ms=settle_ms,
                 elevation_xy=(frm[0], frm[1]),
+                target_window=target_window,
                 redact_from=args,
             )
         else:  # pragma: no cover - the shared _mutate block and TOOL_SPECS are kept in sync

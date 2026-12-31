@@ -14,7 +14,7 @@ import atexit
 import hashlib
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import dpi
 
@@ -104,7 +104,12 @@ def monitors() -> list[dict]:
 
 @dataclass(frozen=True)
 class Frame:
-    """One captured frame. `sha1` is over the raw BGRA bytes, not the PNG."""
+    """One captured frame. `sha1` is over the raw bytes, not the PNG.
+
+    `image` is set when a backend produced a PIL image directly (PrintWindow);
+    `raw` then carries RGB bytes and `to_image` hands the image back instead of
+    decoding `raw` as BGRX.
+    """
 
     raw: bytes
     width: int
@@ -112,8 +117,13 @@ class Frame:
     left: int
     top: int
     sha1: str
+    # A PIL image is unhashable; keep it out of equality/hash so Frame stays
+    # usable as a dict key.
+    image: object | None = field(default=None, compare=False, hash=False)
 
     def to_image(self):
+        if self.image is not None:
+            return self.image.copy() if hasattr(self.image, "copy") else self.image
         from PIL import Image
 
         # mss hands back BGRA; "BGRX" drops the alpha byte in C rather than in
@@ -278,3 +288,62 @@ def image_ledger() -> ImageLedger:
         if _image_ledger is None:
             _image_ledger = ImageLedger()
         return _image_ledger
+
+
+class CoordBasisStore:
+    """The most recent ATTACHED image basis per capture target (`coord_space='image'`).
+
+    Session-scoped like the image ledger: it only ever remembers an image the
+    model was actually sent, keyed by the target it came from (`full`,
+    `hwnd:1234`, `display:0`).  A no-image screenshot never overwrites it,
+    because the model still holds the earlier attached picture.
+    """
+
+    def __init__(self, max_entries: int = 16):
+        self._lock = threading.Lock()
+        self._by_target: dict = {}
+        self.max_entries = max(1, int(max_entries))
+
+    def record(self, target: str, *, origin, capture_size, image_size, sha1: str):
+        try:
+            ox, oy = int(origin[0]), int(origin[1])
+            cw, ch = int(capture_size[0]), int(capture_size[1])
+            iw, ih = int(image_size[0]), int(image_size[1])
+        except Exception:
+            return None
+        if cw <= 0 or ch <= 0 or iw <= 0 or ih <= 0:
+            return None
+        entry = {
+            "origin": [ox, oy],
+            "capture_size": [cw, ch],
+            "image_size": [iw, ih],
+            "sha1": str(sha1 or ""),
+        }
+        with self._lock:
+            self._by_target[str(target)] = entry
+            while len(self._by_target) > self.max_entries:
+                self._by_target.pop(next(iter(self._by_target)))
+        return dict(entry)
+
+    def get(self, target: str):
+        with self._lock:
+            entry = self._by_target.get(str(target))
+            return dict(entry) if entry else None
+
+    def unique_display(self):
+        """The only `display:N` basis, or None when there are zero or several."""
+        with self._lock:
+            matches = [
+                entry for key, entry in self._by_target.items() if str(key).startswith("display:")
+            ]
+            if len(matches) == 1:
+                return dict(matches[0])
+            return None
+
+    def clear(self) -> None:
+        with self._lock:
+            self._by_target.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._by_target)

@@ -1548,6 +1548,26 @@ def build_coord_map(origin, capture_size, attached_image_size=None) -> dict:
     }
 
 
+def map_image_coords(origin, capture_size, image_size, x, y) -> list[int]:
+    """One attached-image pixel -> rounded capture pixel (screen coordinates).
+
+    The companion to `build_coord_map`: `screen_x = origin_x + image_x * (W / iw)`
+    and likewise for y.  A degenerate basis returns the input unchanged rather
+    than guessing a scale.
+    """
+    try:
+        ox, oy = int(origin[0]), int(origin[1])
+        cw, ch = int(capture_size[0]), int(capture_size[1])
+        iw, ih = int(image_size[0]), int(image_size[1])
+    except Exception:
+        return [int(x), int(y)]
+    if iw <= 0 or ih <= 0:
+        return [int(x), int(y)]
+    sx = cw / float(iw)
+    sy = ch / float(ih)
+    return [int(round(ox + float(x) * sx)), int(round(oy + float(y) * sy))]
+
+
 def build_node(raw: dict, ref: str, *, password_process: bool = False) -> dict:
     """Format one raw node into the public shape; the password iron law lives here."""
     raw = raw or {}
