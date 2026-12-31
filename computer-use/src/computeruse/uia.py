@@ -2619,6 +2619,7 @@ def _live_state(element) -> dict:
     return {
         "runtime_id": _element_runtime_id(element),
         "control_type": int(_safe_attr(element, "CurrentControlType", 0) or 0),
+        "name": str(_safe_attr(element, "CurrentName", "") or ""),
         "automation_id": str(_safe_attr(element, "CurrentAutomationId", "") or ""),
         "class": str(_safe_attr(element, "CurrentClassName", "") or ""),
         "rect": _rect_of(_safe_attr(element, "CurrentBoundingRectangle", None)),
@@ -3236,6 +3237,75 @@ def read_element_value(
         "is_password": res.get("is_password"),
         "value": res.get("value"),
         "reason": res.get("reason"),
+    }
+
+
+def probe_focused_element(
+    *,
+    timeout_ms: int | None = None,
+    budget_ms: int = 1500,
+    cancel_event=None,
+    worker: UiaWorker | None = None,
+) -> dict:
+    """P3-B read-only probe: focused UIA element metadata for `type_text` risk.
+
+    Uses `IUIAutomation.GetFocusedElement` and returns `{uia_available,
+    found: bool|None, element: {name, automation_id, class, role,
+    is_password}|None, reason}`.  UIA unavailable / timeout -> `found: None`
+    (the caller falls back to consequential, never reversible).  Never raises.
+    """
+    def run(uia, deadline, abandon):
+        _check_deadline(deadline, cancel_event, abandon, "uia-focused-probe")
+        try:
+            element = uia.GetFocusedElement()
+        except Exception as exc:
+            raise UiaUnavailable(
+                f"GetFocusedElement failed: {type(exc).__name__}"
+            ) from exc
+        if element is None:
+            return {"found": False}
+        state = _live_state(element)
+        return {
+            "found": True,
+            "element": {
+                "name": state.get("name", ""),
+                "automation_id": state.get("automation_id", ""),
+                "class": state.get("class", ""),
+                "role": control_type_name(state.get("control_type")),
+                "is_password": bool(state.get("is_password", True)),
+            },
+        }
+
+    try:
+        res = _run_action_on_worker(
+            run, timeout_ms=timeout_ms, cancel_event=cancel_event, worker=worker,
+            budget_ms=budget_ms,
+        )
+    except UiaTimeout:
+        return {
+            "uia_available": False, "found": None, "element": None,
+            "reason": "uia-timeout",
+        }
+    except UiaUnavailable as exc:
+        return {
+            "uia_available": False, "found": None, "element": None, "reason": str(exc),
+        }
+    except Exception as exc:
+        return {
+            "uia_available": False, "found": None, "element": None,
+            "reason": f"{type(exc).__name__}: {exc}",
+        }
+    res = res or {}
+    if not res.get("found"):
+        return {
+            "uia_available": True, "found": False, "element": None,
+            "reason": "no-focused-element",
+        }
+    return {
+        "uia_available": True,
+        "found": True,
+        "element": res.get("element") or {},
+        "reason": None,
     }
 
 

@@ -28,7 +28,7 @@ import time
 import traceback
 from datetime import datetime
 
-from . import SERVER_NAME, __version__, audit as audit_mod, capture, capture_backend as capture_backend_mod, diff, dpi, indicator as indicator_mod, input as input_mod, native_input, postcondition as postcondition_mod, safety, session as session_mod, uia as uia_mod
+from . import SERVER_NAME, __version__, audit as audit_mod, capture, capture_backend as capture_backend_mod, diff, dpi, indicator as indicator_mod, input as input_mod, native_input, postcondition as postcondition_mod, risk as risk_mod, safety, session as session_mod, uia as uia_mod
 
 DEFAULT_BUDGET = 0
 DEFAULT_TTL_DAYS = 7
@@ -133,6 +133,26 @@ HINT_APP_NOT_ALLOWED = (
 )
 HUMAN_YIELD_HOOK_WARNING = "human-yield hook unavailable"
 YIELD_POLL_S = 0.03
+
+# P3-B server-side risk grading: every `sensitive` refusal points at the human.
+SENSITIVE_HANDOFF_NOTE = (
+    " 请人类接管该步骤，或调用 stop(reason=\"need_human\") 交还控制权；"
+    "sensitive 动作不会被确认热键放行。"
+)
+HINT_SENSITIVE_RISK = (
+    "Server-side risk grading classified this action as sensitive ({reason}); it is always refused "
+    "and human confirmation cannot unlock it."
+)
+HINT_PASSWORD_MANAGER = (
+    "目标窗口是密码管理器进程/窗口，服务端拒绝驱动它。请人类自行输入凭据/2FA 并接管。"
+)
+HINT_CAPTCHA_RISK = (
+    "目标是原生 CAPTCHA / 人机验证控件，服务端拒绝代做验证。请人类完成后接管。"
+)
+HINT_CONFIRMATION_UNAVAILABLE = (
+    "Human confirmation hook is not armed; call stop() or ask the human to check "
+    "keyboard hook / set CU_CONFIRM_RISK=0."
+)
 
 # An attachment was withheld: what the reply says, and what it must never be read
 # as.  Frame 0 is missing from these lines on purpose — the frame WAS captured and
@@ -1023,7 +1043,14 @@ class ComputerUseServer:
         )
         self._monitor_attempted = False
         self._yield_stats = {"waits": 0, "total_waited_ms": 0, "busy_refusals": 0}
+        # P3-B risk/confirmation policy: env knobs are read ONCE at startup.
+        self._risk_policy = risk_mod.read_policy()
         self.audit = audit_mod.AuditTrail(root=audit_root, ttl_days=ttl_days)
+        if self._risk_policy.get("pattern_errors"):
+            log(
+                "WARNING CU_RISK_PATTERNS invalid — failing closed to consequential: "
+                + "; ".join(self._risk_policy["pattern_errors"])
+            )
         settings = session_mod.session_env_settings()
         mode_setting = session_mod.execution_mode_setting()
         # The indicator is the "who is driving" courtesy. `indicator` is injectable
@@ -1359,8 +1386,13 @@ class ComputerUseServer:
             "budget": self._budget_block(),
             "hint": hint,
         }
-        if extra:
-            envelope.update(extra)
+        merged_extra = dict(extra or {})
+        pending_risk = getattr(self, "_risk_refuse_ctx", None)
+        if isinstance(pending_risk, dict):
+            for key, value in pending_risk.items():
+                merged_extra.setdefault(key, value)
+        if merged_extra:
+            envelope.update(merged_extra)
         self.audit.append(
             {
                 "ts": datetime.now().isoformat(timespec="milliseconds"),
@@ -1374,13 +1406,35 @@ class ComputerUseServer:
                 # A refusal answers the model with the live title (it needs it
                 # to retry); the ROW keeps only the fingerprint, because that
                 # title is the window's content as often as it is its name.
-                "focus": audit_mod.redact_focus((extra or {}).get("focus")),
+                "focus": audit_mod.redact_focus(merged_extra.get("focus")),
                 "duration_ms": 0,
                 "budget_used": self.budget.snapshot()["used"],
+                **self._risk_extra_fields(merged_extra),
                 **self._batch_audit_fields(),
             }
         )
         return envelope
+
+    @staticmethod
+    def _risk_extra_fields(extra: dict | None) -> dict:
+        if not isinstance(extra, dict):
+            return {}
+        out = {}
+        for key in (
+            "risk", "risk_reason", "confirmation_required", "confirmation", "confirm_armed",
+        ):
+            if key in extra:
+                out[key] = extra[key]
+        return out
+
+    def _risk_refuse_with(self, risk_fields: dict, fn, *args, **kwargs):
+        """Run a refusal-producing call with the current risk fields attached."""
+        prev = getattr(self, "_risk_refuse_ctx", None)
+        self._risk_refuse_ctx = dict(risk_fields or {})
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self._risk_refuse_ctx = prev
 
     def _batch_audit_fields(self) -> dict:
         """batch_id/step_index for a sub-step audit row (empty outside `act`)."""
@@ -1723,11 +1777,288 @@ class ComputerUseServer:
                             "reason": "app-not-allowed",
                             "process": native_input.normalise_process(proc) or "unknown",
                             "policy": rule,
-                        }
+                        },
+                        **self._sensitive_fields("app-denylist"),
                     },
                     redact_from=args,
                 ))
         return None
+
+    def _app_policy_denied(self, name: str, args: dict) -> bool:
+        """Read-only CU_APP_ALLOWLIST/DENYLIST verdict (used by risk + dry_run)."""
+        if not self._app_policy_active():
+            return False
+        policy = self._human_policy
+        targets = self._app_policy_targets(name, args)
+        if not targets and not policy.get("app_allowlist"):
+            return False
+        for proc in (targets or [""]):
+            allowed, _rule = native_input.app_allowed(
+                proc, policy.get("app_allowlist") or (), policy.get("app_denylist") or ()
+            )
+            if not allowed:
+                return True
+        return False
+
+    # -- P3-B server-side risk grading + confirmation matrix ----------------
+    def _window_risk_info(self, win: dict | None) -> dict | None:
+        if not isinstance(win, dict) or not win:
+            return None
+        hwnd = int(win.get("hwnd") or 0)
+        info = dict(win)
+        if hwnd and (not info.get("title") or not info.get("process")):
+            # A read failure must stay VISIBLE to the failure-closed grader,
+            # never silently degrade a password-manager/terminal target to
+            # "reversible".
+            extra = input_mod.describe_window(hwnd) or {}
+            if isinstance(extra, dict):
+                for key in ("title", "process", "pid"):
+                    if not info.get(key) and extra.get(key):
+                        info[key] = extra.get(key)
+        cls = info.get("class")
+        if hwnd and not cls:
+            cls = safety.window_class_of(hwnd)
+        title = str(info.get("title") or "")
+        process = str(info.get("process") or "")
+        if hwnd and not title and not process:
+            raise RuntimeError("target window metadata unreadable")
+        if not (hwnd or title or process):
+            return None
+        return {
+            "hwnd": hwnd,
+            "title": title,
+            "process": process,
+            "class": str(cls or ""),
+        }
+
+    def _point_risk_window(self, x: int, y: int) -> dict | None:
+        win = input_mod.window_at_skip_own(int(x), int(y), self._own_overlay_hwnds())
+        if not win:
+            # "no window under the point" must not silently read as reversible:
+            # raise so the caller takes the consequential fallback.
+            raise RuntimeError("no window under point")
+        return self._window_risk_info(win)
+
+    def _risk_context(
+        self,
+        action: str,
+        args: dict,
+        *,
+        target_window: dict | None = None,
+        risk_window: dict | None = None,
+        risk_element: dict | None = None,
+        denied_app: bool | None = None,
+    ) -> dict:
+        args = args if isinstance(args, dict) else {}
+        window = None
+        if isinstance(risk_window, dict) and risk_window:
+            window = self._window_risk_info(risk_window)
+        elif isinstance(target_window, dict) and target_window.get("hwnd"):
+            window = self._window_risk_info(target_window)
+        elif action in ("type_text", "key"):
+            window = self._window_risk_info(input_mod.foreground_window())
+        elif action in ("click", "scroll", "move"):
+            x, y = args.get("x"), args.get("y")
+            if (
+                isinstance(x, int) and not isinstance(x, bool)
+                and isinstance(y, int) and not isinstance(y, bool)
+            ):
+                window = self._point_risk_window(x, y)
+        elif action == "focus_window":
+            title = str(args.get("title") or args.get("window") or "")
+            if title:
+                win = _resolve_window(title, exclude_hwnds=self._own_overlay_hwnds())
+                if win:
+                    window = self._window_risk_info(win)
+            if window is None:
+                window = self._window_risk_info(input_mod.foreground_window())
+        drag_from = drag_to = None
+        if action == "drag":
+            frm = args.get("from")
+            to = args.get("to")
+            if isinstance(frm, (list, tuple)) and len(frm) >= 2:
+                drag_from = self._point_risk_window(int(frm[0]), int(frm[1]))
+            if isinstance(to, (list, tuple)) and len(to) >= 2:
+                drag_to = self._point_risk_window(int(to[0]), int(to[1]))
+            if window is None:
+                window = drag_to or drag_from
+        element_unreadable = False
+        if action == "type_text" and not (isinstance(risk_element, dict) and risk_element):
+            # P3-B: type_text's target element is the focused UIA control.  A
+            # read-only GetFocusedElement probe feeds the sensitive-input-field
+            # rule.  When it cannot answer (or would read ANOTHER window's
+            # focused element, e.g. dry_run with window: not focused), keep the
+            # window-level context and mark the element unreadable instead of
+            # throwing the window verdict away.
+            probe = None
+            target_hwnd = int((window or {}).get("hwnd") or 0)
+            try:
+                fg_hwnd = int((input_mod.foreground_window() or {}).get("hwnd") or 0)
+            except Exception:
+                fg_hwnd = 0
+            same_window = not (
+                target_hwnd and fg_hwnd and target_hwnd != fg_hwnd
+            )
+            if same_window:
+                probe = uia_mod.probe_focused_element(
+                    cancel_event=getattr(self.session, "stop_event", None)
+                )
+            if (
+                probe is None
+                or not probe.get("uia_available", False)
+                or not probe.get("found")
+                or not isinstance(probe.get("element"), dict)
+            ):
+                element_unreadable = True
+            else:
+                risk_element = probe["element"]
+        element = None
+        if isinstance(risk_element, dict) and risk_element:
+            el_hwnd = int(risk_element.get("hwnd") or 0)
+            if el_hwnd and window is None:
+                window = self._window_risk_info({"hwnd": el_hwnd})
+            element = {
+                "name": str(risk_element.get("name") or ""),
+                "automation_id": str(risk_element.get("automation_id") or ""),
+                "class": str(risk_element.get("class") or ""),
+                "role": str(risk_element.get("role") or ""),
+                "is_password": bool(risk_element.get("is_password", False)),
+                "is_password_process": bool(risk_element.get("is_password_process", False)),
+            }
+        # P3-B elevation / secure-desktop context for point targets (read-only),
+        # so `move`/click on an elevated window is sensitive too.
+        elevated = False
+        elevation_detail = None
+        elevation_target = None
+        elev_xy = None
+        if action in ("click", "scroll", "move"):
+            x, y = args.get("x"), args.get("y")
+            if (
+                isinstance(x, int) and not isinstance(x, bool)
+                and isinstance(y, int) and not isinstance(y, bool)
+            ):
+                elev_xy = (x, y)
+        elif action == "drag":
+            frm = args.get("from")
+            if isinstance(frm, (list, tuple)) and len(frm) >= 2:
+                elev_xy = (int(frm[0]), int(frm[1]))
+        if elev_xy is not None:
+            own = self._own_overlay_hwnds()
+            if own:
+                elev = safety.target_elevation(
+                    int(elev_xy[0]), int(elev_xy[1]), skip_hwnds=own
+                )
+            else:
+                elev = safety.target_elevation(int(elev_xy[0]), int(elev_xy[1]))
+            elevated = elev.get("verdict") == "elevated"
+            if elevated:
+                elevation_detail = elev.get("detail")
+                elevation_target = elev.get("target")
+        secure_active = bool((safety.secure_desktop_probe() or {}).get("active"))
+        if denied_app is None and action in MUTATING and self._app_policy_active():
+            denied_app = self._app_policy_denied(action, args)
+        return {
+            "window": window or {},
+            "element": element,
+            "drag_from": drag_from,
+            "drag_to": drag_to,
+            "denylisted_app": bool(denied_app),
+            "terminal_typing_allowed": self._allow_terminal_typing(),
+            "elevated": bool(elevated),
+            "secure_desktop": secure_active,
+            "element_unreadable": bool(element_unreadable),
+            "elevation_detail": elevation_detail,
+            "elevation_target": elevation_target,
+        }
+
+    def _assess_context(self, action: str, context: dict) -> dict:
+        try:
+            info = risk_mod.assess(action, context, self._risk_policy)
+        except Exception as exc:
+            self._log(f"WARNING risk classification failed: {type(exc).__name__}: {exc}")
+            return risk_mod.fallback(
+                risk_mod.FALLBACK_CLASSIFICATION_ERROR, self._risk_policy
+            )
+        if info.get("risk_reason") == risk_mod.FALLBACK_CLASSIFICATION_ERROR:
+            self._log("WARNING risk classification failed — falling back to consequential")
+        return info
+
+    def _assess_action_risk(
+        self,
+        action: str,
+        args: dict,
+        *,
+        target_window: dict | None = None,
+        risk_window: dict | None = None,
+        risk_element: dict | None = None,
+        denied_app: bool | None = None,
+    ) -> dict:
+        try:
+            context = self._risk_context(
+                action, args, target_window=target_window, risk_window=risk_window,
+                risk_element=risk_element, denied_app=denied_app,
+            )
+        except Exception as exc:
+            self._log(f"WARNING risk context failed: {type(exc).__name__}: {exc}")
+            return risk_mod.fallback(
+                risk_mod.FALLBACK_CLASSIFICATION_ERROR, self._risk_policy
+            )
+        info = self._assess_context(action, context)
+        if info.get("risk_reason") == "elevation" and isinstance(info, dict):
+            info["_elevation_detail"] = context.get("elevation_detail")
+            info["_elevation_target"] = context.get("elevation_target")
+        return info
+
+    @staticmethod
+    def _risk_fields(info: dict) -> dict:
+        out = {"risk": info.get("risk") or risk_mod.RISK_REVERSIBLE}
+        if info.get("risk_reason"):
+            out["risk_reason"] = info["risk_reason"]
+        out["confirmation_required"] = bool(info.get("confirmation_required"))
+        if info.get("confirmation") is not None:
+            out["confirmation"] = info["confirmation"]
+        return out
+
+    @staticmethod
+    def _sensitive_fields(reason: str) -> dict:
+        return {
+            "risk": risk_mod.RISK_SENSITIVE,
+            "risk_reason": reason,
+            "confirmation_required": False,
+        }
+
+    @staticmethod
+    def _sensitive_risk_hint(reason: str | None, code: str) -> str:
+        if reason == "terminal-input":
+            return HINT_SENSITIVE_TARGET
+        if reason == "password-field":
+            return HINT_PASSWORD_TARGET
+        if reason == "password-manager":
+            return HINT_PASSWORD_MANAGER + SENSITIVE_HANDOFF_NOTE
+        if reason == "captcha":
+            return HINT_CAPTCHA_RISK + SENSITIVE_HANDOFF_NOTE
+        if code == "secure-desktop":
+            return HINT_SECURE + SENSITIVE_HANDOFF_NOTE
+        if code == "needs-elevation":
+            return HINT_ELEVATION + SENSITIVE_HANDOFF_NOTE
+        if reason == "app-denylist":
+            return HINT_APP_NOT_ALLOWED
+        return HINT_SENSITIVE_RISK.format(reason=reason or "sensitive") + SENSITIVE_HANDOFF_NOTE
+
+    def _sensitive_risk_refusal(
+        self, action: str, args_echo: dict, info: dict, redact_from: dict | None = None
+    ) -> dict:
+        reason = info.get("risk_reason")
+        code = risk_mod.refusal_code_for(reason)
+        hint = self._sensitive_risk_hint(reason, code)
+        extra = self._risk_fields(info)
+        if reason == "elevation":
+            # Keep the evidence the old elevation gate carried (detail/target).
+            if info.get("_elevation_detail") is not None:
+                extra["detail"] = info.get("_elevation_detail")
+            if info.get("_elevation_target") is not None:
+                extra["target"] = info.get("_elevation_target")
+        return self._refuse(action, code, args_echo, hint, extra, redact_from=redact_from)
 
     def _postcondition_root_window(self, target_window: dict | None) -> dict:
         hwnd = int((target_window or {}).get("hwnd") or 0)
@@ -1837,8 +2168,10 @@ class ComputerUseServer:
         probe = safety.secure_desktop_probe()
         if probe["active"]:
             return self._refuse(
-                action, "secure-desktop", args_echo, HINT_SECURE,
-                {"detail": probe["reason"]}, redact_from=redact_from,
+                action, "secure-desktop", args_echo,
+                HINT_SECURE + SENSITIVE_HANDOFF_NOTE,
+                {"detail": probe["reason"], **self._sensitive_fields("secure-desktop")},
+                redact_from=redact_from,
             )
         return None
 
@@ -1860,6 +2193,8 @@ class ComputerUseServer:
         inject_meta: dict | None = None,
         cursor_final_xy: tuple[int, int] | None = None,
         expect_after: dict | None = None,
+        risk_window: dict | None = None,
+        risk_element: dict | None = None,
     ) -> dict:
         started = time.perf_counter()
         track_cursor = action in ("click", "drag")
@@ -1877,13 +2212,42 @@ class ComputerUseServer:
         # 2) the input desktop is not ours (UAC / lock screen)
         probe = safety.secure_desktop_probe()
         if probe["active"]:
-            return self._refuse(action, "secure-desktop", args_echo, HINT_SECURE, {"detail": probe["reason"]})
+            return self._refuse(
+                action, "secure-desktop", args_echo,
+                HINT_SECURE + SENSITIVE_HANDOFF_NOTE,
+                {"detail": probe["reason"], **self._sensitive_fields("secure-desktop")},
+                redact_from=redact_from,
+            )
+
+        # 2c) P3-B server-side risk grading (the model cannot self-report it).
+        risk_info = self._assess_action_risk(
+            action,
+            redact_from if isinstance(redact_from, dict) else args_echo,
+            target_window=target_window,
+            risk_window=risk_window,
+            risk_element=risk_element,
+        )
+        risk_fields = self._risk_fields(risk_info)
+        if risk_info["risk"] == risk_mod.RISK_SENSITIVE:
+            return self._sensitive_risk_refusal(
+                action, args_echo, risk_info, redact_from=redact_from
+            )
+        if risk_info.get("confirmation_required"):
+            # P3-2 adds the physical-confirmation wait; until then a required
+            # confirmation must FAIL CLOSED (never execute unconfirmed).
+            return self._refuse(
+                action, "confirmation-unavailable", args_echo,
+                HINT_CONFIRMATION_UNAVAILABLE,
+                {**risk_fields, "confirm_armed": False},
+                redact_from=redact_from,
+            )
 
         # 2b) P1.5 human-yield gate (physical-input monitor only; never
         # GetLastInputInfo). Patterns/UIA set_value pass yield_gate=False.
         degraded_warnings = self._human_yield_warnings()
         if yield_gate:
-            refusal = self._yield_precheck(
+            refusal = self._risk_refuse_with(
+                risk_fields, self._yield_precheck,
                 action, args_echo,
                 pulse_xy if pulse_xy is not None else elevation_xy,
                 redact_from=redact_from,
@@ -1904,7 +2268,14 @@ class ComputerUseServer:
             # finite action budget.
             black_probe = safety.secure_desktop_probe(frame_image=first_img)
             if black_probe["active"]:
-                return self._refuse(action, "secure-desktop", args_echo, HINT_SECURE, {"detail": black_probe["reason"]})
+                return self._risk_refuse_with(
+                    risk_fields, self._refuse,
+                    action, "secure-desktop", args_echo,
+                    HINT_SECURE + SENSITIVE_HANDOFF_NOTE,
+                    {"detail": black_probe["reason"],
+                     **self._sensitive_fields("secure-desktop")},
+                    redact_from=redact_from,
+                )
 
         # 4) elevated target window (skip our own overlay under the point)
         if elevation_xy is not None:
@@ -1916,12 +2287,18 @@ class ComputerUseServer:
             else:
                 elevation = safety.target_elevation(*elevation_xy)
             if elevation["verdict"] == "elevated":
-                return self._refuse(
+                return self._risk_refuse_with(
+                    risk_fields, self._refuse,
                     action,
                     "needs-elevation",
                     args_echo,
-                    HINT_ELEVATION,
-                    {"detail": elevation["detail"], "target": elevation["target"]},
+                    HINT_ELEVATION + SENSITIVE_HANDOFF_NOTE,
+                    {
+                        "detail": elevation["detail"],
+                        "target": elevation["target"],
+                        **self._sensitive_fields("elevation"),
+                    },
+                    redact_from=redact_from,
                 )
 
         # 5) focus gate — the cheapest way to stop "typed into the wrong window"
@@ -1929,12 +2306,14 @@ class ComputerUseServer:
         if expect_title is not None:
             title = (focus or {}).get("title") or ""
             if expect_title.casefold() not in title.casefold():
-                return self._refuse(
+                return self._risk_refuse_with(
+                    risk_fields, self._refuse,
                     action,
                     "focus-mismatch",
                     args_echo,
                     HINT_FOCUS,
-                    {"focus": {"title": title, "process": (focus or {}).get("process")}, "expect_title": expect_title},
+                    {"focus": {"title": title, "process": (focus or {}).get("process")},
+                     "expect_title": expect_title},
                     redact_from=redact_from,
                 )
 
@@ -1953,7 +2332,8 @@ class ComputerUseServer:
         # lock, with a last-moment recheck (panic / stop_event+state / secure
         # desktop) right before SendInput — closing the stop() TOCTOU window.
         with self.session._inject_lock:
-            refusal = self._pre_inject_refusal(
+            refusal = self._risk_refuse_with(
+                risk_fields, self._pre_inject_refusal,
                 action, args_echo,
                 pulse_xy if pulse_xy is not None else elevation_xy,
                 redact_from=redact_from,
@@ -1964,7 +2344,8 @@ class ComputerUseServer:
                 # Final re-read inside the inject lock (a human key press may have
                 # landed between the wait and the lock; ms-level races remain and
                 # are covered by mid-action interruption).
-                refusal = self._yield_precheck(
+                refusal = self._risk_refuse_with(
+                    risk_fields, self._yield_precheck,
                     action, args_echo,
                     pulse_xy if pulse_xy is not None else elevation_xy,
                     redact_from=redact_from,
@@ -1974,7 +2355,12 @@ class ComputerUseServer:
             # budget — consumed before the injection, never after
             if not self.budget.try_consume():
                 snapshot = self.budget.snapshot()
-                return self._refuse(action, "budget-exhausted", args_echo, HINT_BUDGET.format(**snapshot), {"budget": snapshot})
+                return self._risk_refuse_with(
+                    risk_fields, self._refuse,
+                    action, "budget-exhausted", args_echo,
+                    HINT_BUDGET.format(**snapshot), {"budget": snapshot},
+                    redact_from=redact_from,
+                )
             # inject — with the indicator showing WHERE, on the monitor the action
             # actually targets (the elevation point when the tool has one, else
             # the live cursor).
@@ -1999,6 +2385,7 @@ class ComputerUseServer:
                     exc.code,
                     redact_from if redact_from is not None else args_echo,
                     detail=exc.detail,
+                    extra=dict(risk_fields),
                 )
             except uia_mod.UiaTimeout as exc:
                 injection_error = f"{type(exc).__name__}: {exc}"
@@ -2113,6 +2500,7 @@ class ComputerUseServer:
             "budget_used": self.budget.snapshot()["used"],
             "frames": frames,
             "injection_error": injection_error,
+            **risk_fields,
             **self._batch_audit_fields(),
         }
         if target_window is not None:
@@ -2158,6 +2546,7 @@ class ComputerUseServer:
                 "display": int(display or 0),
             },
             "focus": {"title": (focus or {}).get("title"), "process": (focus or {}).get("process")},
+            **risk_fields,
             "budget": self._budget_block(),
             "settle_ms": settle_ms,
             "duration_ms": duration_ms,
@@ -2578,6 +2967,19 @@ class ComputerUseServer:
             "panic_error": panic["error"],
             "budget": budget,
             "human_yield": self._human_yield_block(),
+            "confirmation": {
+                "confirm_risk": bool(self._risk_policy.get("confirm_risk")),
+                "confirm_timeout_s": int(self._risk_policy.get("confirm_timeout_s") or 15),
+                "confirm_armed": False,
+                "risk_patterns_error_count": len(
+                    self._risk_policy.get("pattern_errors") or []
+                ),
+                "note": (
+                    "policy read at startup; physical confirmation is P3-2. "
+                    "While confirm_armed is false, CU_CONFIRM_RISK=1 hard-refuses "
+                    "consequential actions with confirmation-unavailable."
+                ),
+            },
             # 附图治理的权威读数：发过几张 / 多少字节 / 上限 / 被去重几次 / 被预算挡下几次。
             "image_attachments": self.images.snapshot(),
             "indicator": self.indicator.snapshot() if self.indicator is not None else None,
@@ -2990,7 +3392,11 @@ class ComputerUseServer:
                 cancel_event=cancel_event,
             )  # planning only: never ScrollIntoView here
         except uia_mod.UiaActionRefused as exc:
-            return self._uia_refuse(name, exc.code, args, detail=exc.detail)
+            extra = (
+                self._sensitive_fields("password-field")
+                if exc.code == "sensitive-target" else None
+            )
+            return self._uia_refuse(name, exc.code, args, detail=exc.detail, extra=extra)
         except uia_mod.UiaActionError as exc:
             raise ToolFailure(str(exc)) from exc
         except uia_mod.UiaTimeout as exc:
@@ -3001,11 +3407,22 @@ class ComputerUseServer:
         state = plan["state"]
         if not state.get("enabled", True):
             return self._uia_refuse(name, "element-disabled", args)
+        risk_element = {
+            "hwnd": hwnd,
+            "role": uia_mod.control_type_name(state.get("control_type")),
+            "name": state.get("name", ""),
+            "automation_id": state.get("automation_id", ""),
+            "class": state.get("class", ""),
+            "is_password": bool(state.get("is_password", True)),
+            "is_password_process": bool(pw_proc),
+        }
         elevation = self._uia_elevation(hwnd)
         if elevation["verdict"] == "elevated":
             return self._uia_refuse(
                 name, "needs-elevation", args,
-                extra={"detail": elevation["detail"], "target": elevation["target"]},
+                hint=HINT_ELEVATION + SENSITIVE_HANDOFF_NOTE,
+                extra={"detail": elevation["detail"], "target": elevation["target"],
+                       **self._sensitive_fields("elevation")},
             )
 
         mode = plan.get("mode")
@@ -3045,6 +3462,7 @@ class ComputerUseServer:
                 redact_from=args,
                 yield_gate=False,  # background UIA pattern never needs the yield gate
                 expect_after=args.get("expect_after"),
+                risk_element=risk_element,
             )
             delivery = execution.get("delivery")
             element_after = execution.get("element_after")
@@ -3079,6 +3497,7 @@ class ComputerUseServer:
                     target_window=target_window,
                     redact_from=args,
                     expect_after=args.get("expect_after"),
+                    risk_element=risk_element,
                 )
             else:
                 if not center:
@@ -3102,6 +3521,7 @@ class ComputerUseServer:
                     target_window=target_window,
                     redact_from=args,
                     expect_after=args.get("expect_after"),
+                    risk_element=risk_element,
                 )
             delivery = {"method": "mouse", "pattern_used": None}
             element_after = None
@@ -3173,7 +3593,11 @@ class ComputerUseServer:
                 cancel_event=cancel_event,
             )
         except uia_mod.UiaActionRefused as exc:
-            return self._uia_refuse(name, exc.code, args, detail=exc.detail)
+            extra = (
+                self._sensitive_fields("password-field")
+                if exc.code == "sensitive-target" else None
+            )
+            return self._uia_refuse(name, exc.code, args, detail=exc.detail, extra=extra)
         except uia_mod.UiaActionError as exc:
             raise ToolFailure(str(exc)) from exc
         except uia_mod.UiaTimeout as exc:
@@ -3184,8 +3608,20 @@ class ComputerUseServer:
         state = prep["state"]
         if not state.get("enabled", True):
             return self._uia_refuse(name, "element-disabled", args)
+        risk_element = {
+            "hwnd": hwnd,
+            "role": uia_mod.control_type_name(state.get("control_type")),
+            "name": state.get("name", ""),
+            "automation_id": state.get("automation_id", ""),
+            "class": state.get("class", ""),
+            "is_password": bool(state.get("is_password", True)),
+            "is_password_process": bool(pw_proc),
+        }
         if state.get("is_password", True) or pw_proc:
-            return self._uia_refuse(name, "sensitive-target", args, hint=HINT_PASSWORD_TARGET)
+            return self._uia_refuse(
+                name, "sensitive-target", args, hint=HINT_PASSWORD_TARGET,
+                extra=self._sensitive_fields("password-field"),
+            )
         if not prep.get("has_value_pattern"):
             raise ToolFailure("element has no ValuePattern for set_value")
         readonly = prep.get("readonly")
@@ -3203,7 +3639,9 @@ class ComputerUseServer:
         if elevation["verdict"] == "elevated":
             return self._uia_refuse(
                 name, "needs-elevation", args,
-                extra={"detail": elevation["detail"], "target": elevation["target"]},
+                hint=HINT_ELEVATION + SENSITIVE_HANDOFF_NOTE,
+                extra={"detail": elevation["detail"], "target": elevation["target"],
+                       **self._sensitive_fields("elevation")},
             )
 
         execution: dict = {}
@@ -3232,6 +3670,7 @@ class ComputerUseServer:
             redact_from=args,
             yield_gate=False,  # ValuePattern.SetValue is a background UIA call
             expect_after=args.get("expect_after"),
+            risk_element=risk_element,
         )
         if envelope.get("refused"):
             return _content(envelope)
@@ -3297,7 +3736,13 @@ class ComputerUseServer:
                     cancel_event=cancel_event,
                 )
         except uia_mod.UiaActionRefused as exc:
-            return {"__refusal__": self._uia_refuse(name, exc.code, args, detail=exc.detail)}
+            extra = (
+                self._sensitive_fields("password-field")
+                if exc.code == "sensitive-target" else None
+            )
+            return {"__refusal__": self._uia_refuse(
+                name, exc.code, args, detail=exc.detail, extra=extra
+            )}
         except uia_mod.UiaActionError as exc:
             raise ToolFailure(str(exc)) from exc
         except uia_mod.UiaTimeout as exc:
@@ -3312,6 +3757,15 @@ class ComputerUseServer:
         state = plan["state"]
         elevation = self._uia_elevation(hwnd)
         summary = {"ref": ref, **self._element_summary(state)}
+        risk_element = {
+            "hwnd": hwnd,
+            "role": uia_mod.control_type_name(state.get("control_type")),
+            "name": state.get("name", ""),
+            "automation_id": state.get("automation_id", ""),
+            "class": state.get("class", ""),
+            "is_password": bool(state.get("is_password", True)),
+            "is_password_process": bool(pw_proc),
+        }
         would_refuse = None
         would_tool_failure = None
         if not state.get("enabled", True):
@@ -3367,6 +3821,7 @@ class ComputerUseServer:
                 "needs_elevation": elevation["verdict"],
                 "would_refuse": would_refuse,
             },
+            "risk_element": risk_element,
         }
 
     def _indicator_banner_hwnd(self) -> int:
@@ -3505,6 +3960,7 @@ class ComputerUseServer:
             elevation_xy=center,
             redact_from=args,
             expect_after=args.get("expect_after"),
+            risk_window=target,
         )
         foreground_after = input_mod.foreground_window()
         envelope["window"] = _focus_row(target)
@@ -3537,24 +3993,51 @@ class ComputerUseServer:
         probe = safety.secure_desktop_probe()
         if probe["active"]:
             return _content(
-                self._refuse("move", "secure-desktop", args_echo, HINT_SECURE, {"detail": probe["reason"]})
+                self._refuse(
+                    "move", "secure-desktop", args_echo,
+                    HINT_SECURE + SENSITIVE_HANDOFF_NOTE,
+                    {"detail": probe["reason"], **self._sensitive_fields("secure-desktop")},
+                    redact_from=args,
+                )
             )
+        risk_info = self._assess_action_risk("move", args)
+        risk_fields = self._risk_fields(risk_info)
+        if risk_info["risk"] == risk_mod.RISK_SENSITIVE:
+            return _content(
+                self._sensitive_risk_refusal("move", args_echo, risk_info, redact_from=args)
+            )
+        if risk_info.get("confirmation_required"):
+            return _content(self._refuse(
+                "move", "confirmation-unavailable", args_echo,
+                HINT_CONFIRMATION_UNAVAILABLE,
+                {**risk_fields, "confirm_armed": False},
+                redact_from=args,
+            ))
         degraded_warnings = self._human_yield_warnings()
-        refusal = self._yield_precheck("move", args_echo, (x, y))
+        refusal = self._risk_refuse_with(
+            risk_fields, self._yield_precheck, "move", args_echo, (x, y)
+        )
         if refusal is not None:
             return _content(refusal)
         with self.session._inject_lock:
-            refusal = self._pre_inject_refusal("move", args_echo, (x, y))
+            refusal = self._risk_refuse_with(
+                risk_fields, self._pre_inject_refusal, "move", args_echo, (x, y)
+            )
             if refusal is not None:
                 return _content(refusal)
-            refusal = self._yield_precheck("move", args_echo, (x, y))
+            refusal = self._risk_refuse_with(
+                risk_fields, self._yield_precheck, "move", args_echo, (x, y)
+            )
             if refusal is not None:
                 return _content(refusal)
             if not self.budget.try_consume():
                 snapshot = self.budget.snapshot()
-                return _content(
-                    self._refuse("move", "budget-exhausted", args_echo, HINT_BUDGET.format(**snapshot), {"budget": snapshot})
-                )
+                return _content(self._risk_refuse_with(
+                    risk_fields, self._refuse,
+                    "move", "budget-exhausted", args_echo,
+                    HINT_BUDGET.format(**snapshot), {"budget": snapshot},
+                    redact_from=args,
+                ))
             started = time.perf_counter()
             action_id = self.audit.next_action_id()
             self._indicate((x, y))
@@ -3585,6 +4068,7 @@ class ComputerUseServer:
                 "duration_ms": duration_ms,
                 "budget_used": self.budget.snapshot()["used"],
                 "injection_error": injection_error,
+                **risk_fields,
                 **self._batch_audit_fields(),
             }
         )
@@ -3598,6 +4082,7 @@ class ComputerUseServer:
             "moved": moved,
             "postcondition": postcondition,
             "checks": checks,
+            **risk_fields,
             "budget": self._budget_block(),
             "duration_ms": duration_ms,
             "audit": audit_info,
@@ -3750,7 +4235,8 @@ class ComputerUseServer:
             if terminal_detail is not None and not dry_run:
                 return _content(self._refuse(
                     name, "sensitive-target", args, HINT_SENSITIVE_TARGET,
-                    {"target": terminal_detail}, redact_from=args,
+                    {"target": terminal_detail, **self._sensitive_fields("terminal-input")},
+                    redact_from=args,
                 ))
         # c. human hand-off
         if sess.session_mode == "human-handoff" and not (name in READ_ONLY or dry_run):
@@ -3780,8 +4266,9 @@ class ComputerUseServer:
             probe = safety.secure_desktop_probe()
             if probe["active"]:
                 return _content(self._refuse(
-                    name, "secure-desktop", args, HINT_SECURE,
-                    {"detail": probe["reason"]}, redact_from=args,
+                    name, "secure-desktop", args, HINT_SECURE + SENSITIVE_HANDOFF_NOTE,
+                    {"detail": probe["reason"], **self._sensitive_fields("secure-desktop")},
+                    redact_from=args,
                 ))
             if not self.budget.unlimited and self.budget.exhausted:
                 snapshot = self.budget.snapshot()
@@ -3898,7 +4385,172 @@ class ComputerUseServer:
             }
         if uia_extra:
             would_do.update(uia_extra.get("would") or {})
+
+        # P3-D: resolved target + capture_xy + delivery path + server-side risk.
+        window_target = None
+        if args.get("window"):
+            try:
+                window_target = _resolve_window(
+                    str(args["window"]), exclude_hwnds=self._own_overlay_hwnds()
+                )
+            except Exception:
+                window_target = None
+        risk_element = uia_extra.get("risk_element") if uia_extra else None
+        try:
+            context = self._risk_context(
+                name, args, target_window=window_target, risk_window=window_target,
+                risk_element=risk_element,
+            )
+            risk_info = self._assess_context(name, context)
+        except Exception as exc:
+            self._log(f"WARNING risk context failed: {type(exc).__name__}: {exc}")
+            context = {}
+            risk_info = risk_mod.fallback(
+                risk_mod.FALLBACK_CLASSIFICATION_ERROR, self._risk_policy
+            )
+        risk_fields = self._risk_fields(risk_info)
+        would_do.update(risk_fields)
+
+        target_ctx = context.get("window") if isinstance(context, dict) else None
+        target_info = None
+        if isinstance(target_ctx, dict) and (
+            target_ctx.get("hwnd") or target_ctx.get("title") or target_ctx.get("process")
+        ):
+            target_info = {
+                "hwnd": int(target_ctx.get("hwnd") or 0),
+                "title": target_ctx.get("title") or "",
+                "process": target_ctx.get("process") or "",
+            }
+        elif isinstance(window_target, dict) and window_target:
+            try:
+                win_info = self._window_risk_info(window_target) or {}
+            except Exception:
+                win_info = {}
+            target_info = {
+                "hwnd": int(window_target.get("hwnd") or 0),
+                "title": win_info.get("title") or window_target.get("title") or "",
+                "process": win_info.get("process") or window_target.get("process") or "",
+            }
+        would_do["target"] = target_info
+
+        capture_xy = None
+        if name in ("click", "scroll", "move"):
+            x, y = args.get("x"), args.get("y")
+            if (
+                isinstance(x, int) and not isinstance(x, bool)
+                and isinstance(y, int) and not isinstance(y, bool)
+            ):
+                capture_xy = [x, y]
+        elif name == "drag":
+            frm, to = args.get("from"), args.get("to")
+            if (
+                isinstance(frm, list) and len(frm) >= 2
+                and isinstance(to, list) and len(to) >= 2
+            ):
+                capture_xy = {
+                    "from": [int(frm[0]), int(frm[1])],
+                    "to": [int(to[0]), int(to[1])],
+                }
+        elif name == "click_element":
+            uia_plan = (uia_extra.get("would") or {}).get("uia") or {}
+            if uia_plan.get("mode") == "point" and uia_plan.get("center"):
+                capture_xy = list(uia_plan["center"])
+        would_do["capture_xy"] = capture_xy
+
+        if name == "click_element":
+            uia_plan = (uia_extra.get("would") or {}).get("uia") or {}
+            mode = uia_plan.get("mode")
+            if mode == "pattern":
+                plan = uia_plan.get("delivery_plan") or {}
+                delivery = {
+                    "method": plan.get("delivery_method") or "uia-pattern",
+                    "pattern_used": plan.get("pattern_used"),
+                    "pattern_action": plan.get("action"),
+                    "path": "pattern",
+                }
+            elif mode == "point":
+                delivery = {"method": "mouse", "pattern_used": None, "path": "mouse"}
+            else:
+                delivery = {"method": str(mode or "unknown"), "path": str(mode or "unknown")}
+        elif name == "set_value":
+            delivery = {"method": "uia-value", "pattern_used": "value", "path": "pattern"}
+        elif name in ("click", "scroll", "drag", "move"):
+            delivery = {"method": "mouse", "path": "mouse"}
+        elif name == "type_text":
+            delivery = {
+                "method": "focused-control",
+                "note": "WM_CHAR for a text control, else SendInput unicode; resolved at execution",
+            }
+        elif name == "key":
+            delivery = {"method": "keyboard", "path": "keyboard"}
+        elif name == "focus_window":
+            delivery = {"method": "focus", "path": "focus"}
+        else:
+            delivery = None
+        would_do["delivery"] = delivery
+
         probe = safety.secure_desktop_probe()
+        sensitive_target = bool(
+            name in ("type_text", "key")
+            and not self._allow_terminal_typing()
+            and self._foreground_terminal_detail() is not None
+        )
+        would_refuse = None
+        if sensitive_target:
+            would_refuse = "sensitive-target"
+        if would_refuse is None:
+            if sess.session_mode == "human-handoff":
+                would_refuse = "user-took-control"
+            elif sess.role == "observer":
+                would_refuse = "controller-busy"
+            elif self.panic.state != "ai":
+                would_refuse = "user-took-control"
+        if would_refuse is None and probe.get("active"):
+            would_refuse = "secure-desktop"
+        if would_refuse is None and not self.budget.unlimited and self.budget.exhausted:
+            would_refuse = "budget-exhausted"
+        if would_refuse is None and self._app_policy_active():
+            if self._app_policy_denied(name, args):
+                would_refuse = "sensitive-target"
+        if would_refuse is None and uia_extra:
+            would_refuse = (uia_extra.get("preflight") or {}).get("would_refuse")
+        if would_refuse is None and risk_info.get("risk") == risk_mod.RISK_SENSITIVE:
+            would_refuse = risk_mod.refusal_code_for(risk_info.get("risk_reason"))
+        if would_refuse is None and risk_info.get("confirmation_required"):
+            would_refuse = "confirmation-unavailable"
+        if would_refuse is None and name in ("type_text", "key"):
+            expect = str(args.get("expect_title") or "")
+            if expect:
+                if isinstance(window_target, dict) and window_target.get("title"):
+                    focus_title = str(window_target.get("title") or "")
+                else:
+                    try:
+                        focus_title = str((input_mod.foreground_window() or {}).get("title") or "")
+                    except Exception:
+                        focus_title = ""
+                if expect.casefold() not in focus_title.casefold():
+                    would_refuse = "focus-mismatch"
+        if would_refuse is None and name in ("click", "scroll", "drag", "move"):
+            xy = None
+            if isinstance(capture_xy, list):
+                xy = capture_xy
+            elif isinstance(capture_xy, dict) and isinstance(capture_xy.get("from"), list):
+                xy = capture_xy["from"]
+            if xy:
+                own = self._own_overlay_hwnds()
+                try:
+                    if own:
+                        elev = safety.target_elevation(
+                            int(xy[0]), int(xy[1]), skip_hwnds=own
+                        )
+                    else:
+                        elev = safety.target_elevation(int(xy[0]), int(xy[1]))
+                except Exception:
+                    elev = {"verdict": "unknown"}
+                if elev.get("verdict") == "elevated":
+                    would_refuse = "needs-elevation"
+        would_do["would_refuse"] = would_refuse
+
         preflight_block = {
             "session": {
                 "state": sess.state,
@@ -3908,12 +4560,15 @@ class ComputerUseServer:
             },
             "panic": self.panic.state,
             "secure_desktop": bool(probe["active"]),
-            "sensitive_target": None,
+            "sensitive_target": sensitive_target,
             "execution_mode": sess.exec_mode_effective,
             "budget": self.budget.snapshot(),
+            "risk": risk_info.get("risk"),
+            "would_refuse": would_refuse,
         }
         if uia_extra:
             preflight_block.update(uia_extra.get("preflight") or {})
+            preflight_block["would_refuse"] = would_refuse
         audit_info = self.audit.append(
             {
                 "ts": datetime.now().isoformat(timespec="milliseconds"),
@@ -3929,14 +4584,9 @@ class ComputerUseServer:
                 "focus": None,
                 "duration_ms": 0,
                 "budget_used": self.budget.snapshot()["used"],
+                **risk_fields,
             }
         )
-        sensitive_target = bool(
-            name in ("type_text", "key")
-            and not self._allow_terminal_typing()
-            and self._foreground_terminal_detail() is not None
-        )
-        preflight_block["sensitive_target"] = sensitive_target
         envelope = {
             "ok": True,
             "dry_run": True,

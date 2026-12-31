@@ -655,7 +655,10 @@ def test_dry_run_runs_preflight_without_inject_focus_budget_or_frames(
     assert body["would_do"]["requires_focus"] is True
     assert body["would_do"]["inject"] is True
     assert body["preflight"]["session"]["state"] == "ACTIVE"
-    assert rec["focus"] == [] and rec["inject"] == [] and rec["find"] == []
+    # P3-D: dry_run resolves the target window (a read-only find_windows call)
+    # so would_do can name the target hwnd/title; it still never focuses/injects.
+    assert rec["focus"] == [] and rec["inject"] == []
+    assert rec["find"] == [(TITLE_MARKER, 64)], "find_windows only for target resolution"
     assert srv.budget.used == 0
     assert frame_files(srv) == frames_before
     rows = [row for row in audit_rows(srv) if row.get("dry_run") is True]
@@ -666,6 +669,7 @@ def test_dry_run_runs_preflight_without_inject_focus_budget_or_frames(
 
     move = body_of(srv.call_tool("move", {"x": 1, "y": 2, "dry_run": True}))
     assert move["would_do"]["requires_focus"] is False
+    assert rec["find"] == [(TITLE_MARKER, 64)], "point/no-window dry_run adds no find call"
     assert srv.budget.used == 0
     srv.call_tool("stop", {})
 
