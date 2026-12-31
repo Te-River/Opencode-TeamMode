@@ -971,23 +971,64 @@ def test_on_pulse_hides_before_rerender_and_shows_after(monkeypatch):
 
 def test_esc_toggle_is_visible_only_single_shot_and_never_swallowed():
     assert indicator_mod.esc_toggle_requested(
-        0, indicator_mod.WM_KEYDOWN, indicator_mod.VK_ESCAPE, True, False
+        0, indicator_mod.WM_KEYDOWN, indicator_mod.VK_ESCAPE, True, False, False
     ) is True
     assert indicator_mod.esc_toggle_requested(
-        0, indicator_mod.WM_KEYDOWN, indicator_mod.VK_ESCAPE, True, True
+        0, indicator_mod.WM_KEYDOWN, indicator_mod.VK_ESCAPE, True, True, False
     ) is False, "auto-repeat must not re-toggle a held key"
     assert indicator_mod.esc_toggle_requested(
-        0, indicator_mod.WM_KEYDOWN, indicator_mod.VK_ESCAPE, False, False
+        0, indicator_mod.WM_KEYDOWN, indicator_mod.VK_ESCAPE, False, False, False
     ) is False
     assert indicator_mod.esc_toggle_requested(
-        0, indicator_mod.WM_KEYDOWN, 0x41, True, False
+        0, indicator_mod.WM_KEYDOWN, 0x41, True, False, False
     ) is False
     assert indicator_mod.esc_toggle_requested(
-        0, 0x0101, indicator_mod.VK_ESCAPE, True, False
+        0, 0x0101, indicator_mod.VK_ESCAPE, True, False, False
     ) is False
     assert indicator_mod.esc_toggle_requested(
-        1, indicator_mod.WM_KEYDOWN, indicator_mod.VK_ESCAPE, True, False
+        1, indicator_mod.WM_KEYDOWN, indicator_mod.VK_ESCAPE, True, False, False
     ) is False
+
+
+def test_esc_toggle_rejects_injected_keys():
+    assert indicator_mod.esc_toggle_requested(
+        0, indicator_mod.WM_KEYDOWN, indicator_mod.VK_ESCAPE, True, False, True
+    ) is False, "a synthesized Esc is never a human press"
+    counter = indicator_mod.KBDLLHOOKSTRUCT(
+        vkCode=indicator_mod.VK_ESCAPE,
+        scanCode=0,
+        flags=indicator_mod.LLKHF_INJECTED,
+        time=0,
+        dwExtraInfo=0,
+    )
+    counter_il = indicator_mod.KBDLLHOOKSTRUCT(
+        vkCode=indicator_mod.VK_ESCAPE,
+        scanCode=0,
+        flags=indicator_mod.LLKHF_LOWER_IL_INJECTED,
+        time=0,
+        dwExtraInfo=0,
+    )
+    toggles = []
+
+    class FakeUser32:
+        def CallNextHookEx(self, *args):
+            return 0
+
+    ind = indicator_mod.Indicator(
+        mode="off", sound="off", panic_state=lambda: "ai", panic_toggle=lambda: toggles.append(1)
+    )
+    ind._user32 = FakeUser32()
+    ind._visible_evt.set()
+    import ctypes as _ctypes
+
+    ind._esc_callback(0, indicator_mod.WM_KEYDOWN, _ctypes.addressof(counter))
+    assert toggles == [] and ind._esc_down is False
+    ind._esc_callback(0, indicator_mod.WM_KEYDOWN, _ctypes.addressof(counter_il))
+    assert toggles == [] and ind._esc_down is False
+    # an injected Esc must not clear a physical press's already_down latch either
+    ind._esc_down = True
+    ind._esc_callback(0, 0x0101, _ctypes.addressof(counter))
+    assert ind._esc_down is True
 
 
 def test_esc_callback_toggles_each_press_and_always_passes_through():

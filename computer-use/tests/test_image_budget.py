@@ -114,7 +114,7 @@ def patch_desktop(monkeypatch, server, screen):
     )
     monkeypatch.setattr(
         cu_server.safety, "target_elevation",
-        lambda x, y: {"verdict": "ok", "detail": None, "target": None},
+        lambda x, y, **kw: {"verdict": "ok", "detail": None, "target": None},
     )
     monkeypatch.setattr(cu_server.input_mod, "click", lambda *a, **k: None)
     monkeypatch.setattr(cu_server.input_mod, "type_text_focused", lambda *a, **k: {})
@@ -308,7 +308,7 @@ def test_budget_zero_means_no_cap(tmp_path, monkeypatch):
 
 
 def test_budget_default_and_env_are_read_from_the_module(tmp_path, monkeypatch):
-    assert DEFAULT_IMAGE_BUDGET_BYTES == 4 * 1024 * 1024, "the shipped default, spelled out"
+    assert DEFAULT_IMAGE_BUDGET_BYTES == 16 * 1024 * 1024, "the shipped per-session default, spelled out"
     assert image_budget_bytes({}) == DEFAULT_IMAGE_BUDGET_BYTES
     assert image_budget_bytes({IMAGE_BUDGET_ENV: "0"}) == 0
     assert image_budget_bytes({IMAGE_BUDGET_ENV: "-3"}) == 0
@@ -321,6 +321,33 @@ def test_budget_default_and_env_are_read_from_the_module(tmp_path, monkeypatch):
     assert ImageLedger().limit == 8192
     monkeypatch.delenv(IMAGE_BUDGET_ENV, raising=False)
     assert ImageLedger().limit == DEFAULT_IMAGE_BUDGET_BYTES
+
+
+def test_budget_note_is_per_session_not_per_process():
+    from computeruse.server import note_image_budget
+
+    ledger = ImageLedger(budget_bytes=10)
+    ledger.note_attached("k", "s", 10)
+    note = note_image_budget(ledger, 50)
+    assert "本会话" in note and "start()" in note
+    assert "本进程" not in note, "the ledger resets on every start() now"
+    assert "CU_IMAGE_BUDGET_BYTES" in note
+
+
+def test_reset_for_new_session_clears_counters_and_dedupe_but_keeps_the_limit():
+    ledger = ImageLedger(budget_bytes=64 * 1024)
+    ledger.note_attached("k", "sha1", 1000)
+    ledger.note_deduped()
+    ledger.note_budget_skip()
+    assert ledger.last_sha1("k") == "sha1"
+    ledger.reset_for_new_session(3)
+    snap = ledger.snapshot()
+    assert snap["attached"] == 0 and snap["bytes_sent"] == 0
+    assert snap["deduped"] == 0 and snap["skipped_budget"] == 0
+    assert snap["tracked_targets"] == 0 and snap["session_seq"] == 3
+    assert ledger.limit == 64 * 1024
+    assert ledger.last_sha1("k") is None
+    assert ledger.is_repeat("k", "sha1") is False
 
 
 def test_the_ledger_is_one_per_process(tmp_path, monkeypatch):

@@ -57,9 +57,39 @@ ENV_MODE = "CU_INDICATOR"
 ENV_SOUND = "CU_INDICATOR_SOUND"
 ENV_IDLE = "CU_INDICATOR_IDLE_S"
 ENV_FPS = "CU_INDICATOR_FPS"
+ENV_FILTER = "CU_SCREEN_FILTER"
+ENV_FILTER_STYLE = "CU_SCREEN_FILTER_STYLE"
 
 MODE_CHOICES = ("auto", "on", "off")
+FILTER_MODES = ("auto", "on", "off")
+FILTER_STYLES = ("aurora-tint", "minimal-edge", "high-visibility")
+DEFAULT_FILTER_STYLE = "aurora-tint"
 SOUND_CHOICES = ("both", "start", "off")
+
+# --- session filter layer (the start()/stop() bracket's visible face) -------
+FILTER_KEY_PREFIX = "filter_monitor_"
+FILTER_BORDER_PX = 2
+FILTER_WATCH_MS = 200
+FILTER_BANNER_W = 380
+FILTER_BANNER_H = 40
+FILTER_BANNER_TOP = 16
+FILTER_BANNER_RADIUS = 12
+# Cold blue full-screen tint per style: alpha 0 = no full-screen tint.
+FILTER_TINT_RGBA = {
+    "aurora-tint": (60, 132, 255, 26),
+    "minimal-edge": (60, 132, 255, 0),
+    "high-visibility": (40, 110, 255, 58),
+}
+# Active = warm gold edge; paused (human holds panic) = amber edge, no tint.
+FILTER_EDGE_ACTIVE_RGBA = (230, 180, 80, 217)  # same warm gold as GOLD_RGBA
+FILTER_EDGE_PAUSED_RGBA = (255, 176, 32, 255)
+FILTER_BANNER_FILL = (20, 21, 24, 230)
+FILTER_BANNER_BORDER = (255, 255, 255, 30)
+FILTER_BANNER_TEXT = (245, 245, 245, 255)
+FILTER_DOT_ACTIVE = (79, 195, 255, 255)
+FILTER_DOT_PAUSED = (245, 158, 11, 255)
+FILTER_BANNER_ACTIVE_TEXT = "AI CONTROL"
+FILTER_BANNER_PAUSED_TEXT = "PAUSED - HUMAN"
 
 DEFAULT_IDLE_S = 8.0
 DEFAULT_FPS = 60
@@ -166,6 +196,9 @@ WM_APP_STOP = WM_APP + 2
 WM_APP_SUSPEND = WM_APP + 3
 WM_APP_RESUME = WM_APP + 4
 WM_APP_FRAME = WM_APP + 5
+WM_APP_FILTER_TICK = WM_APP + 6
+WM_APP_FILTER_ON = WM_APP + 7
+WM_APP_FILTER_OFF = WM_APP + 8
 
 HALFTONE = 4
 COLORONCOLOR = 3
@@ -178,6 +211,8 @@ WM_KEYDOWN = 0x0100
 WM_SYSKEYDOWN = 0x0104
 VK_ESCAPE = 0x1B
 LLKHF_UP = 0x80
+LLKHF_INJECTED = 0x10
+LLKHF_LOWER_IL_INJECTED = 0x02
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 MONITOR_DEFAULTTOPRIMARY = 1
 MONITOR_DEFAULTTONEAREST = 2
@@ -200,10 +235,46 @@ def _env(source):
 
 def resolve_mode(mode=None, env=None) -> str:
     """The requested mode. An unparseable value falls back to ``auto``, never to off:
-    a typo in an env var must not silently disable a safety-facing indicator."""
+    a typo in an env var must not silently disable a safety-facing indicator.
+
+    ``"filter-only"`` is an INTERNAL constructor mode for the dedicated session
+    filter pump (no pulse/banner windows); it is not in MODE_CHOICES, so
+    CU_INDICATOR can never select it.
+    """
+    if mode is not None and str(mode).strip().lower() == "filter-only":
+        return "filter-only"
     raw = mode if mode is not None else _env(env).get(ENV_MODE)
     text = str(raw).strip().lower() if raw is not None else "auto"
     return text if text in MODE_CHOICES else "auto"
+
+
+def resolve_filter_mode(value=None, env=None) -> str:
+    """CU_SCREEN_FILTER: auto (interactive desktop -> on), on, off.
+
+    A typo falls back to ``auto`` (the same rule as the indicator mode: a bad env
+    value never silently switches a safety-facing layer off).
+    """
+    raw = value if value is not None else _env(env).get(ENV_FILTER)
+    text = str(raw).strip().lower() if raw is not None else "auto"
+    return text if text in FILTER_MODES else "auto"
+
+
+def resolve_filter_style(value=None, env=None) -> str:
+    """CU_SCREEN_FILTER_STYLE: the human's fixed style; a typo -> aurora-tint."""
+    raw = value if value is not None else _env(env).get(ENV_FILTER_STYLE)
+    text = str(raw).strip().lower() if raw is not None else DEFAULT_FILTER_STYLE
+    return text if text in FILTER_STYLES else DEFAULT_FILTER_STYLE
+
+
+def filter_mode_enabled(mode: str, interactive=None) -> bool:
+    """Does CU_SCREEN_FILTER actually turn the layer on in this session?"""
+    if mode == "off":
+        return False
+    if mode == "on":
+        return True
+    if interactive is None:
+        interactive = interactive_desktop() if IS_WINDOWS else False
+    return bool(interactive)
 
 
 def resolve_sound(sound=None, env=None) -> str:
@@ -298,6 +369,7 @@ def esc_toggle_requested(
     vkCode: int,
     visible: bool,
     already_down: bool,
+    injected: bool = False,
 ) -> bool:
     """Esc toggles control while visible: stop the AI, or hand it back.
 
@@ -305,7 +377,11 @@ def esc_toggle_requested(
     state is not consulted -- ``PanicHotkey.toggle`` flips ai<->user itself.
     Auto-repeat never re-toggles (a held key would flip once per repeat) and
     every key, Esc included, is still passed through: the hook never swallows.
+    A synthesized (SendInput) Esc is never a human press: an injected key must
+    not be able to flip the panic state.
     """
+    if injected:
+        return False
     if int(nCode) != 0 or not visible or already_down:
         return False
     if int(wParam) not in (WM_KEYDOWN, WM_SYSKEYDOWN):
@@ -1194,6 +1270,134 @@ def probe_decision(seen_diff: dict, excluded_diff: dict, suspend_ok: bool | None
 
 
 # =========================================================================
+# Session filter: pure rendering, topology, probe decision
+# =========================================================================
+
+def filter_monitor_rects(monitors=None) -> list[tuple[int, int, int, int]]:
+    """One full-monitor rect per display (rcMonitor), handling negative origins.
+
+    `monitors` is the [{"x","y","w","h"}] shape `capture.monitors()` returns.
+    """
+    if monitors is None:
+        try:
+            from . import capture
+
+            monitors = capture.monitors()
+        except Exception:
+            monitors = []
+    rects: list[tuple[int, int, int, int]] = []
+    for mon in monitors or []:
+        try:
+            x, y = int(mon.get("x", 0)), int(mon.get("y", 0))
+            w, h = int(mon.get("w", 0)), int(mon.get("h", 0))
+        except Exception:
+            continue
+        if w > 0 and h > 0:
+            rects.append((x, y, x + w, y + h))
+    if rects:
+        return rects
+    geometry = monitor_geometry_at()
+    if geometry:
+        m = geometry["monitor"]
+        return [(int(m[0]), int(m[1]), int(m[2]), int(m[3]))]
+    return [(0, 0, 1280, 720)]
+
+
+def render_filter_image(width: int, height: int, style: str = DEFAULT_FILTER_STYLE, paused: bool = False):
+    """RGBA image for one monitor's session filter layer (pure, no Win32).
+
+    aurora-tint: low-alpha cold-blue full-screen tint + 2 px warm-gold edge + banner
+    minimal-edge: 2 px edge + banner only (no full-screen tint)
+    high-visibility: stronger tint + edge + banner
+    paused: amber edge + banner, no full-screen tint (the human needs clarity)
+    """
+    from PIL import Image, ImageDraw
+
+    width, height = max(1, int(width)), max(1, int(height))
+    style = style if style in FILTER_STYLES else DEFAULT_FILTER_STYLE
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    tint = FILTER_TINT_RGBA.get(style, FILTER_TINT_RGBA[DEFAULT_FILTER_STYLE])
+    if not paused and tint[3] > 0:
+        draw.rectangle([0, 0, width - 1, height - 1], fill=tint)
+    edge = FILTER_EDGE_PAUSED_RGBA if paused else FILTER_EDGE_ACTIVE_RGBA
+    for offset in range(FILTER_BORDER_PX):
+        if width - 1 - offset <= offset or height - 1 - offset <= offset:
+            break
+        draw.rectangle(
+            [offset, offset, width - 1 - offset, height - 1 - offset],
+            outline=edge,
+        )
+    banner_w = max(120, min(FILTER_BANNER_W, width - 80))
+    banner_h = min(FILTER_BANNER_H, max(16, height - 8))
+    left = (width - banner_w) // 2
+    top = min(FILTER_BANNER_TOP, max(0, height - banner_h - 4))
+    if banner_w > 8 and banner_h > 4:
+        draw.rounded_rectangle(
+            [left, top, left + banner_w, top + banner_h],
+            radius=min(FILTER_BANNER_RADIUS, banner_h // 2),
+            fill=FILTER_BANNER_FILL,
+            outline=FILTER_BANNER_BORDER,
+        )
+        dot = FILTER_DOT_PAUSED if paused else FILTER_DOT_ACTIVE
+        cy = top + banner_h // 2
+        draw.ellipse([left + 12, cy - 4, left + 19, cy + 3], fill=dot)
+        text = FILTER_BANNER_PAUSED_TEXT if paused else FILTER_BANNER_ACTIVE_TEXT
+        draw.text((left + 28, cy - 5), text, fill=FILTER_BANNER_TEXT)
+    return image
+
+
+def filter_frame_bytes(width: int, height: int, style: str = DEFAULT_FILTER_STYLE, paused: bool = False) -> bytes:
+    """Premultiplied BGRA bytes ready for UpdateLayeredWindow."""
+    return _premultiplied_bgra(render_filter_image(width, height, style, paused))
+
+
+def _frame_filter_diff(before, after) -> dict:
+    """Whole-frame BGRA diff of two capture.Frame values (all pixels, not a band)."""
+    if before is None or after is None:
+        return {"band_pixels": 0, "changed": 0, "ratio": 0.0, "blue_before": 0, "blue_after": 0, "blue_delta": 0}
+    width, height = int(before.width), int(before.height)
+    if int(after.width) != width or int(after.height) != height:
+        return {"band_pixels": 0, "changed": 0, "ratio": 0.0, "blue_before": 0, "blue_after": 0, "blue_delta": 0}
+    return rect_band_diff(
+        before.raw, after.raw, width, height,
+        (0, 0, width, height), max(width, height),
+    )
+
+
+def _filter_presence_threshold(baseline_changed: int = 0) -> int:
+    return max(64, 3 * int(baseline_changed or 0) + 64)
+
+
+def filter_signature_pixels(diff: dict, baseline_changed: int = 0) -> bool:
+    """Did the filter's signature appear in this diff (above the desktop noise)?"""
+    changed = int((diff or {}).get("changed") or 0)
+    return changed >= _filter_presence_threshold(baseline_changed)
+
+
+def filter_leaks_in_frame(frame_diff: dict, control_diff: dict, baseline_changed: int = 0) -> bool:
+    """A capture counts as leaked only when it moved a comparable share of the
+    pixels the positive control moved (a ticking clock is not a filter)."""
+    control_changed = int((control_diff or {}).get("changed") or 0)
+    floor = max(_filter_presence_threshold(baseline_changed), control_changed // 2)
+    return int((frame_diff or {}).get("changed") or 0) >= floor
+
+
+def filter_probe_decision(control_diff: dict, excluded_diff: dict, baseline_changed: int = 0) -> str:
+    """One pure verdict for the session-filter probe.
+
+    * ``not-painted`` — the positive control (affinity off) does not show the filter;
+    * ``leaked``      — the excluded (AI) frame still shows it;
+    * ``excluded``    — visible to the human, absent from the AI capture.
+    """
+    if not filter_signature_pixels(control_diff, baseline_changed):
+        return "not-painted"
+    if filter_leaks_in_frame(excluded_diff, control_diff, baseline_changed):
+        return "leaked"
+    return "excluded"
+
+
+# =========================================================================
 # Preview export (pure rendering; writes PNGs outside the repo)
 # =========================================================================
 
@@ -1514,6 +1718,11 @@ class Indicator:
         sound=None,
         idle_s=None,
         env=None,
+        filter_mode=None,
+        filter_style=None,
+        session_active=None,
+        filter_paused=None,
+        below_hwnd=None,
     ):
         source = _env(env)
         self._mode = resolve_mode(mode, source)
@@ -1521,6 +1730,19 @@ class Indicator:
         self._idle_s = resolve_idle_s(idle_s, source)
         self._fps_target = resolve_fps(env=source)
         self._tick_ms = max(1, int(1000.0 / self._fps_target))
+        # The session filter is opt-in for a bare Indicator (default off) so the
+        # pulse-indicator unit surface is unchanged; the server/backend passes
+        # the CU_SCREEN_FILTER-resolved value (default auto) explicitly.
+        if filter_mode is None:
+            self._filter_mode = resolve_filter_mode(None, source) if ENV_FILTER in source else "off"
+        else:
+            self._filter_mode = resolve_filter_mode(filter_mode, source)
+        self._filter_style = resolve_filter_style(filter_style, source)
+        self._session_active = session_active if callable(session_active) else (lambda: False)
+        self._filter_paused = filter_paused if callable(filter_paused) else (lambda: False)
+        # HWND the filter must stay BELOW (the pulse indicator's banner/bloom). The
+        # server wires this across the two Indicator instances.
+        self._below_hwnd = below_hwnd if callable(below_hwnd) else (lambda: None)
         self._panic_state = panic_state if callable(panic_state) else (lambda: "ai")
         self._panic_armed = panic_armed if callable(panic_armed) else (lambda: True)
         self._panic_toggle = panic_toggle if callable(panic_toggle) else None
@@ -1531,6 +1753,9 @@ class Indicator:
 
         self._lock = threading.Lock()
         self._gate_lock = threading.Lock()
+        # Serialises "decide + show/hide" for the session filter across the
+        # window thread (200 ms tick) and caller threads (filter_hide_now).
+        self._filter_op_lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._user32 = None
         self._thread_id: int | None = None
@@ -1592,16 +1817,21 @@ class Indicator:
         self._flow_phase = 0.0
 
         self._enabled = False
+        self._filter_enabled = False
         if not IS_WINDOWS:
             self._error = "not-windows"
-        elif self._mode == "off":
-            self._enabled = False
-        elif self._mode == "on":
-            self._enabled = True
         else:
-            self._enabled = interactive_desktop()
-            if not self._enabled:
-                self._error = "not-interactive-desktop"
+            if self._mode == "off":
+                self._enabled = False
+            elif self._mode == "on":
+                self._enabled = True
+            elif self._mode == "filter-only":
+                self._enabled = False
+            else:
+                self._enabled = interactive_desktop()
+                if not self._enabled:
+                    self._error = "not-interactive-desktop"
+            self._filter_enabled = filter_mode_enabled(self._filter_mode)
 
         # --- thread-owned (never touched from another thread) --------------
         self._hwnd = None  # top window, kept for the old single-window contract
@@ -1627,6 +1857,21 @@ class Indicator:
         self._forced_hide_at: float | None = None
         self._hide_failures = 0
 
+        # --- session filter layer (thread-owned windows/surfaces) ----------
+        self._filter_windows: dict = {}
+        self._filter_surfaces: dict = {}
+        self._filter_rects: dict = {}
+        self._filter_frames: dict = {}
+        self._filter_visible = False
+        self._filter_session_off = True
+        self._filter_probe_force = False
+        self._filter_painted_paused: bool | None = None
+        self._filter_capture_mode = "unknown" if self._filter_enabled else "off"
+        self._filter_capture_excluded = "unknown"
+        self._filter_affinity = None
+        self._filter_affinity_readbacks: list = []
+        self._filter_timer_id = 0
+
         if self._enabled:
             self._capture_mode = "unknown"
 
@@ -1640,7 +1885,7 @@ class Indicator:
         """
         owned = False
         try:
-            if not self._enabled:
+            if not self._enabled and not self._filter_enabled:
                 return self.snapshot()
             if IS_WINDOWS and not self._timer_period:
                 try:
@@ -1703,10 +1948,21 @@ class Indicator:
 
     @property
     def window_handles(self) -> list[int]:
-        """Every layered window (snapshot under the lock), for affinity/probe."""
+        """Every pulse/indicator layered window (snapshot under the lock)."""
         with self._lock:
             handles = list(self._windows.values())
             return handles or ([self._hwnd] if self._hwnd else [])
+
+    @property
+    def filter_window_handles(self) -> list[int]:
+        """Every HWND of the session filter layer."""
+        with self._lock:
+            return [int(hwnd) for hwnd in self._filter_windows.values() if hwnd]
+
+    def filter_topology(self) -> tuple:
+        """The monitor rects the filter layer was built for (probe cache key)."""
+        with self._lock:
+            return tuple(sorted((int(k), tuple(v)) for k, v in self._filter_rects.items()))
 
     def snapshot(self) -> dict:
         armed = self._armed_now()
@@ -1724,13 +1980,28 @@ class Indicator:
             fps_actual = 0.0
             if len(blit_stamps) >= 2 and blit_stamps[-1] > blit_stamps[0]:
                 fps_actual = (len(blit_stamps) - 1) / (blit_stamps[-1] - blit_stamps[0])
+            if self._enabled and self._capture_mode == "hide":
+                effective_capture = "hide"
+            elif self._filter_enabled and self._filter_capture_mode == "hide":
+                effective_capture = "hide"
+            elif self._enabled and self._capture_mode != "off":
+                effective_capture = self._capture_mode
+            elif self._filter_enabled:
+                effective_capture = self._filter_capture_mode
+            else:
+                effective_capture = self._capture_mode
             return {
                 "enabled": self._enabled,
                 "mode": self._mode,
                 "running": self._running,
                 "visible": self._visible_evt.is_set(),
                 "state": self._display_state,
-                "capture_mode": self._capture_mode,
+                "capture_mode": effective_capture,
+                "filter_enabled": self._filter_enabled,
+                "filter_style": self._filter_style,
+                "filter_visible": self._filter_visible,
+                "filter_capture_mode": self._filter_capture_mode,
+                "filter_affinity": self._filter_affinity,
                 "capture_excluded": self._capture_excluded,
                 "affinity": self._affinity,
                 "affinity_readbacks": list(self._affinity_readbacks),
@@ -1799,6 +2070,9 @@ class Indicator:
                 self._display_state = "hidden"
                 self._forced_hide_at = None
                 self._last_panic = "ai"
+                self._filter_visible = False
+                self._filter_probe_force = False
+                self._filter_session_off = True
             self._visible_evt.clear()
             self._showing_evt.clear()
             self._stop_ambient_thread()
@@ -1811,21 +2085,40 @@ class Indicator:
             self._cleanup_wavs()
 
     # -- capture gate (used by server._shot in "hide" mode) ----------------
+    def _capture_gate_mode(self) -> str:
+        """Which capture mode governs the hide gate (pulse windows OR session filter)."""
+        if not self._running:
+            return "off"
+        if self._enabled and self._capture_mode == "hide":
+            return "hide"
+        if self._filter_enabled and self._filter_capture_mode == "hide":
+            return "hide"
+        if self._enabled:
+            return self._capture_mode
+        if self._filter_enabled:
+            return self._filter_capture_mode
+        return "off"
+
     def suspend_capture(self) -> bool:
-        """Hide every window before a screen grab. Returns True when they are known
-        hidden; the wait is bounded at ``SUSPEND_WAIT_S`` so a broken window thread
-        can never stall an action.
+        """Hide every overlay window before a screen grab. Returns True when they
+        are known hidden; the wait is bounded at ``SUSPEND_WAIT_S`` so a broken
+        window thread can never stall an action.
 
         The suspend INTENT is set under the lock before the message is posted: a
         WM_APP_PULSE already queued behind this call must not be able to ShowWindow
-        while the caller is taking its frame.
+        while the caller is taking its frame.  When the session filter fell back to
+        ``hide`` mode its windows are in the SAME suspend set.
         """
-        if not self._enabled or not self._running or self._capture_mode != "hide":
+        if not self._running or self._capture_gate_mode() != "hide":
             return False
         try:
             with self._lock:
                 self._suspended = True
-            if not self._visible_evt.is_set() and not self._showing_evt.is_set():
+            if (
+                not self._visible_evt.is_set()
+                and not self._showing_evt.is_set()
+                and not self._filter_visible
+            ):
                 return True
             with self._gate_lock:
                 self._hide_ack.clear()
@@ -1842,7 +2135,7 @@ class Indicator:
 
     def resume_capture(self) -> bool:
         """Show the windows again after a screen grab; same 50 ms ceiling."""
-        if not self._enabled or not self._running or self._capture_mode != "hide":
+        if not self._running or self._capture_gate_mode() != "hide":
             return False
         try:
             with self._lock:
@@ -1931,17 +2224,26 @@ class Indicator:
                     return
 
             self._create_windows(user32)
-            try:
-                # The expensive half (Pillow raster + premultiply + phase frames)
-                # belongs to start() and monitor changes (windows hidden first),
-                # never to a capture in flight.
-                self._prepare_surface()
-            except Exception as exc:
-                self._set_error(exc)
+            if self._enabled:
+                try:
+                    # The expensive half (Pillow raster + premultiply + phase frames)
+                    # belongs to start() and monitor changes (windows hidden first),
+                    # never to a capture in flight.
+                    self._prepare_surface()
+                except Exception as exc:
+                    self._set_error(exc)
+            if self._filter_enabled:
+                try:
+                    self._prepare_filter_surfaces()
+                except Exception as exc:
+                    self._set_error(exc)
             with self._lock:
                 self._running = True
             self._ready.set()
-            self._ensure_watch_timer()
+            if self._enabled:
+                self._ensure_watch_timer()
+            if self._filter_enabled:
+                self._ensure_filter_timer()
 
             while True:
                 ret = int(user32.GetMessageW(ctypes.byref(msg), None, 0, 0))
@@ -1981,6 +2283,9 @@ class Indicator:
             hidden = False
             try:
                 hidden = self._hide_windows(play_stop=False)
+                if self._filter_enabled and self._filter_windows:
+                    with self._filter_op_lock:
+                        hidden = self._hide_filter_windows() and hidden
                 self._kill_timer()
             finally:
                 # An ack means "verified hidden", not "ShowWindow was called".
@@ -1994,16 +2299,30 @@ class Indicator:
             self._resume_silent = True
             try:
                 self._tick()
+                if self._filter_enabled:
+                    self._filter_tick()
             finally:
                 self._resume_silent = False
                 self._show_ack.set()
         elif message == WM_APP_FRAME:
             self._tick()
+        elif message == WM_APP_FILTER_TICK:
+            self._filter_tick()
+        elif message == WM_APP_FILTER_ON:
+            self._ensure_filter_timer()
+            self._filter_tick()
+        elif message == WM_APP_FILTER_OFF:
+            with self._filter_op_lock:
+                self._kill_filter_timer()
+                if self._filter_enabled and self._filter_windows:
+                    self._hide_filter_windows()
         elif message == WM_TIMER:
             if wparam == self._timer_id:
                 self._tick()
             elif wparam == self._watch_timer_id:
                 self._watch()
+            elif self._filter_timer_id and wparam == self._filter_timer_id:
+                self._filter_tick()
 
     # -- window creation / destruction ------------------------------------
     def _prepare_font(self) -> None:
@@ -2147,6 +2466,366 @@ class Indicator:
             # of a capture, so the hide path takes over (unknown included — safer).
             self._capture_mode = "affinity" if excluded is True else "hide"
 
+    # -- session filter layer (mode="filter-only" or alongside the pulse) ---
+    def _prepare_filter_surfaces(self) -> None:
+        rects = filter_monitor_rects()
+        old = set(self._filter_rects)
+        self._filter_rects = {index: tuple(int(v) for v in rect) for index, rect in enumerate(rects)}
+        for index in old - set(self._filter_rects):
+            hwnd = self._filter_windows.pop(index, None)
+            if hwnd and self._user32 is not None:
+                try:
+                    self._user32.DestroyWindow(int(hwnd))
+                except Exception:
+                    pass
+            self._destroy_filter_surface(index)
+        for index, rect in self._filter_rects.items():
+            self._ensure_filter_window(index, rect)
+            self._ensure_filter_surface(index, rect)
+        self._apply_filter_affinity()
+        self._filter_visible = False
+        self._filter_painted_paused = None
+
+    def _ensure_filter_window(self, index: int, rect) -> None:
+        user32 = self._user32
+        if not user32:
+            return
+        key = f"{FILTER_KEY_PREFIX}{index}"
+        hwnd = self._filter_windows.get(index)
+        width = max(1, int(rect[2]) - int(rect[0]))
+        height = max(1, int(rect[3]) - int(rect[1]))
+        if hwnd is None:
+            hwnd = user32.CreateWindowExW(
+                self._ex_style, _WINDOW_CLASS, key, WS_POPUP,
+                int(rect[0]), int(rect[1]), width, height,
+                None, None, self._hinst, None,
+            )
+            if not hwnd:
+                raise OSError(f"CreateWindowExW({key}) failed err={ctypes.get_last_error()}")
+            self._filter_windows[index] = int(hwnd)
+        else:
+            user32.SetWindowPos(
+                int(hwnd), ctypes.c_void_p(HWND_TOPMOST),
+                int(rect[0]), int(rect[1]), width, height, SWP_NOACTIVATE,
+            )
+
+    def _ensure_filter_surface(self, index: int, rect) -> None:
+        surface = self._filter_surfaces.get(index)
+        width = max(1, int(rect[2]) - int(rect[0]))
+        height = max(1, int(rect[3]) - int(rect[1]))
+        if surface and surface["width"] == width and surface["height"] == height:
+            surface["rect"] = tuple(int(v) for v in rect)
+            return
+        self._destroy_filter_surface(index)
+        gdi32 = self._gdi32
+        if not gdi32 or not self._screen_dc:
+            raise OSError("no screen DC for the session filter windows")
+        info = _BITMAPINFO()
+        info.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        info.bmiHeader.biWidth = width
+        info.bmiHeader.biHeight = -height
+        info.bmiHeader.biPlanes = 1
+        info.bmiHeader.biBitCount = 32
+        info.bmiHeader.biCompression = 0
+        bits = ctypes.c_void_p()
+        dib = gdi32.CreateDIBSection(int(self._screen_dc), ctypes.byref(info), 0, ctypes.byref(bits), None, 0)
+        if not dib or not bits.value:
+            raise OSError("CreateDIBSection failed")
+        mem_dc = gdi32.CreateCompatibleDC(int(self._screen_dc))
+        if not mem_dc:
+            gdi32.DeleteObject(int(dib))
+            raise OSError("CreateCompatibleDC failed")
+        if not gdi32.SelectObject(int(mem_dc), int(dib)):
+            gdi32.DeleteDC(int(mem_dc))
+            gdi32.DeleteObject(int(dib))
+            raise OSError("SelectObject(DIB) failed")
+        self._filter_surfaces[index] = {
+            "rect": tuple(int(v) for v in rect),
+            "width": width,
+            "height": height,
+            "dib": int(dib),
+            "mem_dc": int(mem_dc),
+            "bits": bits,
+        }
+
+    def _destroy_filter_surface(self, index: int) -> None:
+        surface = self._filter_surfaces.pop(index, None)
+        gdi32 = self._gdi32
+        if not surface or gdi32 is None:
+            return
+        try:
+            gdi32.DeleteDC(int(surface["mem_dc"]))
+        except Exception:
+            pass
+        try:
+            gdi32.DeleteObject(int(surface["dib"]))
+        except Exception:
+            pass
+
+    def _apply_filter_affinity(self) -> None:
+        user32 = self._user32
+        hwnds = list(self._filter_windows.values())
+        if not user32 or not hwnds:
+            return
+        try:
+            user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+            user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+            user32.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            user32.GetWindowDisplayAffinity.restype = wintypes.BOOL
+        except Exception:
+            pass
+        readbacks: list = []
+        for hwnd in hwnds:
+            try:
+                user32.SetWindowDisplayAffinity(int(hwnd), WDA_EXCLUDEFROMCAPTURE)
+                value = wintypes.DWORD(0)
+                got = bool(user32.GetWindowDisplayAffinity(int(hwnd), ctypes.byref(value)))
+                readbacks.append(int(value.value) if got else None)
+            except Exception:
+                readbacks.append(None)
+        known = [v for v in readbacks if v is not None]
+        if any(v != WDA_EXCLUDEFROMCAPTURE for v in known):
+            excluded: bool | str = False
+        elif readbacks and len(known) == len(readbacks) and all(v == WDA_EXCLUDEFROMCAPTURE for v in known):
+            excluded = True
+        else:
+            excluded = "unknown"
+        common = known[0] if known and all(v == known[0] for v in known) else None
+        with self._lock:
+            self._filter_affinity_readbacks = list(readbacks)
+            self._filter_affinity = common
+            self._filter_capture_excluded = excluded
+            self._filter_capture_mode = "affinity" if excluded is True else "hide"
+
+    def filter_set_affinity_enabled(self, enabled: bool) -> list:
+        """Probe helper: turn WDA off (positive control) or back on."""
+        user32 = self._user32
+        if user32 is None:
+            return []
+        target = WDA_EXCLUDEFROMCAPTURE if enabled else 0
+        readbacks: list = []
+        for hwnd in list(self._filter_windows.values()):
+            try:
+                user32.SetWindowDisplayAffinity(int(hwnd), target)
+                value = wintypes.DWORD(0)
+                got = bool(user32.GetWindowDisplayAffinity(int(hwnd), ctypes.byref(value)))
+                readbacks.append(int(value.value) if got else None)
+            except Exception:
+                readbacks.append(None)
+        if enabled:
+            self._apply_filter_affinity()
+        return readbacks
+
+    def _filter_frame_for(self, index: int, paused: bool) -> bytes | None:
+        surface = self._filter_surfaces.get(index)
+        if not surface:
+            return None
+        key = (surface["width"], surface["height"], self._filter_style, bool(paused))
+        data = self._filter_frames.get(key)
+        if data is None:
+            data = filter_frame_bytes(surface["width"], surface["height"], self._filter_style, bool(paused))
+            self._filter_frames[key] = data
+        return data
+
+    def _paint_filter(self, paused: bool) -> None:
+        user32 = self._user32
+        if not user32 or not self._filter_visible:
+            return
+        if self._filter_painted_paused == paused:
+            return
+        for index in list(self._filter_windows):
+            hwnd = self._filter_windows.get(index)
+            surface = self._filter_surfaces.get(index)
+            if not hwnd or not surface:
+                continue
+            data = self._filter_frame_for(index, paused)
+            if not data:
+                continue
+            ctypes.memmove(surface["bits"].value, data, len(data))
+            rect = surface["rect"]
+            blend = _BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+            pt_dst = _POINT(int(rect[0]), int(rect[1]))
+            size = _SIZE(surface["width"], surface["height"])
+            pt_src = _POINT(0, 0)
+            ok = user32.UpdateLayeredWindow(
+                int(hwnd), int(self._screen_dc),
+                ctypes.byref(pt_dst), ctypes.byref(size),
+                int(surface["mem_dc"]), ctypes.byref(pt_src), 0,
+                ctypes.byref(blend), ULW_ALPHA,
+            )
+            if not ok and not self._paint_failed:
+                self._paint_failed = True
+                self._paint_error = f"UpdateLayeredWindow(filter{index}) failed err={ctypes.get_last_error()}"
+                self._set_error(OSError(self._paint_error))
+        self._filter_painted_paused = paused
+
+    def _show_filter_windows(self) -> bool:
+        user32 = self._user32
+        if not user32 or not self._filter_windows:
+            return False
+        for hwnd in list(self._filter_windows.values()):
+            try:
+                user32.ShowWindow(int(hwnd), SW_SHOWNOACTIVATE)
+                user32.SetWindowPos(
+                    int(hwnd), ctypes.c_void_p(HWND_TOPMOST), 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            except Exception as exc:
+                self._set_error(exc)
+        # The tint sits BELOW the indicator banner/bloom so banner text stays crisp.
+        # The banner may belong to ANOTHER Indicator instance (the server runs a
+        # pulse indicator + this filter-only pump), hence the `_below_hwnd` hook.
+        below = 0
+        try:
+            below = int(self._below_hwnd() or 0)
+        except Exception:
+            below = 0
+        if not below:
+            below = int(self._windows.get(BANNER_KEY) or 0)
+        if below:
+            for hwnd in list(self._filter_windows.values()):
+                try:
+                    user32.SetWindowPos(
+                        int(hwnd), ctypes.c_void_p(int(below)), 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                except Exception:
+                    pass
+        verified = True
+        for hwnd in list(self._filter_windows.values()):
+            try:
+                if not user32.IsWindowVisible(int(hwnd)):
+                    verified = False
+            except Exception:
+                verified = False
+        if verified:
+            self._filter_visible = True
+        return verified
+
+    def _hide_filter_windows(self) -> bool:
+        user32 = self._user32
+        hwnds = list(self._filter_windows.values())
+        if not user32 or not hwnds:
+            self._filter_visible = False
+            return True
+        verified = True
+        for hwnd in hwnds:
+            try:
+                user32.ShowWindow(int(hwnd), SW_HIDE)
+            except Exception:
+                verified = False
+        for hwnd in hwnds:
+            try:
+                if user32.IsWindowVisible(int(hwnd)):
+                    verified = False
+            except Exception:
+                verified = False
+        if verified:
+            self._filter_visible = False
+        return verified
+
+    def _session_filter_active_now(self) -> bool:
+        try:
+            return bool(self._session_active())
+        except Exception:
+            return False
+
+    def _filter_paused_now(self) -> bool:
+        try:
+            return bool(self._filter_paused()) or self._panic_now() == "user"
+        except Exception:
+            return self._panic_now() == "user"
+
+    def _filter_tick(self) -> None:
+        """200 ms visibility loop: the filter shows only while the session is ACTIVE.
+
+        The decide + show/hide step runs under `_filter_op_lock` so a concurrent
+        filter_hide_now() cannot be undone by a tick that read the old flags.
+        """
+        if not self._filter_enabled or not self._filter_windows or not self._user32:
+            return
+        with self._filter_op_lock:
+            with self._lock:
+                suspended = self._suspended
+                session_off = self._filter_session_off
+                probe = self._filter_probe_force
+            want = probe or ((not session_off) and (not suspended) and self._session_filter_active_now())
+            if want:
+                if not self._filter_visible:
+                    self._show_filter_windows()
+                paused = False if probe else self._filter_paused_now()
+                self._paint_filter(paused)
+            else:
+                if self._filter_visible:
+                    self._hide_filter_windows()
+
+    def overlay_banner_hwnd(self) -> int:
+        """The pulse banner window's HWND (0 before start); used for filter Z-order."""
+        try:
+            return int(self._windows.get(BANNER_KEY) or 0)
+        except Exception:
+            return 0
+
+    def _ensure_filter_timer(self) -> None:
+        user32 = self._user32
+        if user32 is None or self._filter_timer_id:
+            return
+        try:
+            user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, wintypes.LPVOID]
+            user32.SetTimer.restype = ctypes.c_size_t
+            self._filter_timer_id = int(user32.SetTimer(None, 0, FILTER_WATCH_MS, None))
+            if not self._filter_timer_id:
+                self._set_error(OSError("SetTimer(filter) failed"))
+        except Exception as exc:
+            self._set_error(exc)
+
+    def _kill_filter_timer(self) -> None:
+        user32 = self._user32
+        if user32 is not None and self._filter_timer_id:
+            try:
+                user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+                user32.KillTimer.restype = wintypes.BOOL
+                user32.KillTimer(None, int(self._filter_timer_id))
+            except Exception:
+                pass
+        self._filter_timer_id = 0
+
+    # public filter controls (called from the server/backend thread) --------
+    def filter_session_on(self) -> None:
+        with self._lock:
+            self._filter_session_off = False
+        # The window thread re-arms the 200 ms timer it killed on hide, then ticks.
+        self._post(WM_APP_FILTER_ON)
+
+    def filter_hide_now(self) -> bool:
+        """Hide the filter windows immediately from ANY caller thread."""
+        with self._filter_op_lock:
+            with self._lock:
+                self._filter_session_off = True
+                self._filter_probe_force = False
+            if self._user32 is None:
+                self._filter_visible = False
+                ok = True
+            else:
+                ok = self._hide_filter_windows()
+            self._kill_filter_timer()
+        self._post(WM_APP_FILTER_OFF)
+        return ok
+
+    def filter_probe_begin(self) -> None:
+        with self._lock:
+            self._filter_probe_force = True
+        self._post(WM_APP_FILTER_TICK)
+
+    def filter_probe_end(self) -> None:
+        with self._lock:
+            self._filter_probe_force = False
+        self._post(WM_APP_FILTER_TICK)
+
+    def filter_set_capture_mode(self, mode: str) -> None:
+        with self._lock:
+            self._filter_capture_mode = mode if mode in ("affinity", "hide", "off") else "off"
+
     def _destroy_windows(self) -> None:
         user32 = self._user32
         self._uninstall_esc_hook()
@@ -2154,10 +2833,13 @@ class Indicator:
         self._destroy_ambient_source()
         self._kill_timer()
         self._kill_watch_timer()
+        self._kill_filter_timer()
         for key in list(self._windows):
             self._destroy_surface(key)
+        for index in list(self._filter_surfaces):
+            self._destroy_filter_surface(index)
         if user32 is not None:
-            for hwnd in self._windows.values():
+            for hwnd in list(self._windows.values()) + list(self._filter_windows.values()):
                 try:
                     user32.DestroyWindow(int(hwnd))
                 except Exception:
@@ -2168,8 +2850,10 @@ class Indicator:
             except Exception:
                 pass
         self._windows = {}
+        self._filter_windows = {}
         self._hwnd = None
         self._screen_dc = None
+        self._filter_visible = False
 
     # -- surfaces ----------------------------------------------------------
     def _move_window(self, key: str, rect) -> None:
@@ -2644,8 +3328,10 @@ class Indicator:
                     ctypes.c_void_p(lParam), ctypes.POINTER(KBDLLHOOKSTRUCT)
                 ).contents
                 vk = int(keyboard.vkCode)
-                if vk == VK_ESCAPE and (
-                    int(keyboard.flags) & LLKHF_UP or int(wParam) == 0x0101
+                flags = int(keyboard.flags)
+                injected = bool(flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED))
+                if vk == VK_ESCAPE and not injected and (
+                    flags & LLKHF_UP or int(wParam) == 0x0101
                 ):
                     self._esc_down = False
                 elif esc_toggle_requested(
@@ -2654,9 +3340,11 @@ class Indicator:
                     vk,
                     self._visible_evt.is_set(),
                     self._esc_down,
+                    injected,
                 ):
-                    # One physical press = one toggle; keydown repeats keep the
-                    # flag set so holding Esc cannot flip control back and forth.
+                    # One physical (non-injected) press = one toggle; keydown
+                    # repeats keep the flag set so holding Esc cannot flip
+                    # control back and forth, and an injected Esc does nothing.
                     self._esc_down = True
                     if self._panic_toggle is not None:
                         self._panic_toggle()
@@ -3069,3 +3757,331 @@ def _configure_gdi32(gdi32) -> None:
     gdi32.DeleteObject.restype = wintypes.BOOL
     gdi32.DeleteDC.argtypes = [wintypes.HDC]
     gdi32.DeleteDC.restype = wintypes.BOOL
+
+# =========================================================================
+# Session filter backend (the FilterBackend the server wires)
+# =========================================================================
+
+class SessionFilterBackend:
+    """The server's FilterBackend: an Indicator filter pump + positive-control probe.
+
+    Contract (session.FilterBackend):
+      start_session_filter() -> {ok, enabled, backend, capture_mode, style, affinity}
+                                or {ok: False, error, leak?}
+      hide_session_filter()  -> {ok, hidden}
+      status()               -> five keys + active/probe/error
+    """
+
+    name = "indicator-overlay"
+
+    def __init__(
+        self,
+        *,
+        mode=None,
+        style=None,
+        env=None,
+        session_active=None,
+        paused=None,
+        pump_factory=None,
+        grab=None,
+        sleep=time.sleep,
+        interactive=None,
+        below_hwnd=None,
+    ):
+        source = _env(env)
+        self._mode = resolve_filter_mode(mode, source)
+        self._style = resolve_filter_style(style, source)
+        self._session_active = session_active if callable(session_active) else (lambda: False)
+        self._paused = paused if callable(paused) else (lambda: False)
+        self._below_hwnd = below_hwnd if callable(below_hwnd) else (lambda: 0)
+        self._pump_factory = pump_factory or self._build_pump
+        self._pump = None
+        self._grab = grab
+        self._sleep = sleep
+        self._interactive = interactive
+        self._active = False
+        self._probe = None
+        self._probe_key = None
+        self._error = None
+        self._capture_mode = "off"
+
+    def _is_interactive(self) -> bool:
+        if self._interactive is not None:
+            return bool(self._interactive)
+        return bool(IS_WINDOWS and interactive_desktop())
+
+    def _build_pump(self):
+        return Indicator(
+            mode="filter-only",
+            filter_mode=self._mode,
+            filter_style=self._style,
+            session_active=self._session_active,
+            filter_paused=self._paused,
+            below_hwnd=self._below_hwnd,
+        )
+
+    def _default_grab(self, region=None, display=None):
+        from . import capture
+
+        return capture.grab(region=region, display=display)
+
+    def _do_grab(self, region=None):
+        fn = self._grab or self._default_grab
+        try:
+            return fn(region=region)
+        except TypeError:
+            return fn()
+
+    def _enabled_by_config(self) -> bool:
+        if self._mode == "off":
+            return False
+        if self._mode == "on":
+            return True
+        return self._is_interactive()
+
+    def window_handles(self) -> list[int]:
+        pump = self._pump
+        if pump is None:
+            return []
+        try:
+            return [int(h) for h in (getattr(pump, "filter_window_handles", None) or []) if h]
+        except Exception:
+            return []
+
+    def capture_guard(self):
+        """The pump when the filter fell back to hide mode (server._shot guard)."""
+        pump = self._pump
+        if pump is None or not self._active:
+            return None
+        try:
+            snap = pump.snapshot()
+        except Exception:
+            return None
+        return pump if snap.get("filter_capture_mode") == "hide" else None
+
+    def _current_topology(self, pump) -> tuple:
+        """Fresh monitor topology for a real pump (fake pumps answer their own)."""
+        try:
+            if isinstance(pump, Indicator):
+                return tuple((i, tuple(r)) for i, r in enumerate(filter_monitor_rects()))
+            return tuple(pump.filter_topology())
+        except Exception:
+            return ()
+
+    def _pump_visible(self, pump) -> bool:
+        try:
+            snap = pump.snapshot()
+        except Exception:
+            return False
+        return bool(isinstance(snap, dict) and snap.get("filter_visible"))
+
+    def _ensure_probe_visible(self, pump) -> None:
+        """Ask the pump to show the filter and poll its own visible flag."""
+        pump.filter_probe_begin()
+        for _ in range(6):
+            if self._pump_visible(pump):
+                return
+            self._sleep(0.05)
+        self._sleep(0.05)
+
+    def _noise_pair(self) -> tuple[object, int]:
+        """Two adjacent frames right before a comparison: (reference, changed).
+        A desktop animation shows up in this pair and raises the noise threshold."""
+        first = self._do_grab()
+        second = self._do_grab()
+        return second, int(_frame_filter_diff(first, second).get("changed") or 0)
+
+    def _take_excluded(self, pump, base_noise: int) -> tuple[object, int]:
+        pump.filter_set_affinity_enabled(True)
+        self._sleep(0.05)
+        excluded = self._do_grab()
+        excluded_next = self._do_grab()
+        pair = int(_frame_filter_diff(excluded, excluded_next).get("changed") or 0)
+        return excluded, max(int(base_noise or 0), pair)
+
+    def _run_probe(self, pump) -> dict:
+        topology = self._current_topology(pump)
+        key = (topology, self._style)
+        if self._probe is not None and self._probe_key == key and self._probe.get("verdict") == "true":
+            return dict(self._probe, cached=True)
+        reference, base_noise = self._noise_pair()
+        self._ensure_probe_visible(pump)
+        at = time.strftime("%Y-%m-%dT%H:%M:%S")
+        decision = "not-painted"
+        control_diff: dict = {"changed": 0}
+        for attempt in (1, 2):
+            pump.filter_set_affinity_enabled(False)
+            self._sleep(0.05)
+            control = self._do_grab()
+            control_diff = _frame_filter_diff(reference, control)
+            excluded, noise = self._take_excluded(pump, base_noise)
+            excluded_diff = _frame_filter_diff(reference, excluded)
+            decision = filter_probe_decision(control_diff, excluded_diff, noise)
+            if decision != "leaked":
+                break
+            if attempt == 1:
+                # Retry once before believing a leak: a full-screen animation can
+                # look like one for a single sample.
+                pump.filter_probe_end()
+                self._sleep(0.03)
+                self._ensure_probe_visible(pump)
+        if decision == "not-painted":
+            pump.filter_probe_end()
+            result = {
+                "verdict": "false", "reason": "filter-unavailable", "decision": decision,
+                "capture_mode": "affinity", "at": at, "cached": False,
+            }
+            self._probe, self._probe_key = result, key
+            return result
+        try:
+            snap = pump.snapshot()
+            pump_mode = snap.get("filter_capture_mode") if isinstance(snap, dict) else None
+        except Exception:
+            pump_mode = None
+        capture_mode = "hide" if pump_mode == "hide" else "affinity"
+        if decision == "leaked":
+            pump.filter_set_capture_mode("hide")
+            pump.filter_probe_end()
+            pump.filter_hide_now()
+            leaked_hidden = False
+            for _attempt in (1, 2):
+                self._sleep(0.05)
+                hidden = self._do_grab()
+                hidden_next = self._do_grab()
+                pair = int(_frame_filter_diff(hidden, hidden_next).get("changed") or 0)
+                noise = max(int(base_noise or 0), pair)
+                if filter_leaks_in_frame(_frame_filter_diff(reference, hidden), control_diff, noise):
+                    leaked_hidden = True
+                    continue
+                leaked_hidden = False
+                break
+            if leaked_hidden:
+                result = {
+                    "verdict": "false", "reason": "filter-capture-leak", "decision": "leaked",
+                    "capture_mode": "hide", "at": at, "cached": False,
+                }
+                self._probe, self._probe_key = result, key
+                return result
+            capture_mode = "hide"
+        pump.filter_probe_end()
+        result = {
+            "verdict": "true", "reason": None, "decision": "excluded",
+            "capture_mode": capture_mode, "at": at, "cached": False,
+        }
+        self._probe, self._probe_key = result, key
+        return result
+
+    def start_session_filter(self) -> dict:
+        if not self._enabled_by_config():
+            reason = "filter-off" if self._mode == "off" else "not-interactive-desktop"
+            self._capture_mode = "off"
+            return {
+                "ok": True, "enabled": False, "backend": self.name, "capture_mode": "off",
+                "style": self._style, "affinity": None, "reason": reason, "probe": self._probe,
+            }
+        try:
+            if self._pump is not None and isinstance(self._pump, Indicator):
+                # Display topology change: rebuild the windows and re-run the probe.
+                fresh = tuple((i, tuple(r)) for i, r in enumerate(filter_monitor_rects()))
+                try:
+                    built = tuple(self._pump.filter_topology())
+                except Exception:
+                    built = ()
+                if fresh != built:
+                    try:
+                        self._pump.stop()
+                    except Exception:
+                        pass
+                    self._pump = None
+                    self._probe_key = None
+            if self._pump is None:
+                self._pump = self._pump_factory()
+            snap = self._pump.start()
+            if not snap.get("running"):
+                self._active = False
+                return {
+                    "ok": False, "enabled": False, "backend": self.name,
+                    "error": snap.get("error") or "session filter pump did not start",
+                }
+            probe = self._run_probe(self._pump)
+            if probe.get("verdict") != "true":
+                self._active = False
+                self._capture_mode = probe.get("capture_mode") or "off"
+                self._error = probe.get("reason")
+                try:
+                    self._pump.filter_hide_now()
+                except Exception:
+                    pass
+                return {
+                    "ok": False, "enabled": False, "backend": self.name, "style": self._style,
+                    "capture_mode": self._capture_mode,
+                    "error": probe.get("reason") or "session filter probe failed",
+                    "leak": probe.get("reason") == "filter-capture-leak",
+                    "probe": probe,
+                }
+            capture_mode = probe.get("capture_mode") or "affinity"
+            try:
+                self._pump.filter_set_capture_mode(capture_mode)
+                self._pump.filter_session_on()
+            except Exception:
+                pass
+            self._active = True
+            self._capture_mode = capture_mode
+            self._error = None
+            pump_snap = self._pump.snapshot() if hasattr(self._pump, "snapshot") else {}
+            affinity = pump_snap.get("filter_affinity") if isinstance(pump_snap, dict) else None
+            return {
+                "ok": True, "enabled": True, "backend": self.name, "capture_mode": capture_mode,
+                "style": self._style, "affinity": affinity, "probe": probe,
+            }
+        except Exception as exc:
+            self._active = False
+            self._error = f"{type(exc).__name__}: {exc}"
+            return {"ok": False, "enabled": False, "backend": self.name, "error": self._error}
+
+    def hide_session_filter(self) -> dict:
+        self._active = False
+        self._capture_mode = "off"
+        pump = self._pump
+        if pump is None:
+            return {"ok": True, "hidden": True}
+        try:
+            ok = bool(pump.filter_hide_now())
+        except Exception as exc:
+            self._error = f"{type(exc).__name__}: {exc}"
+            return {"ok": False, "hidden": False, "error": self._error}
+        return {"ok": ok, "hidden": ok}
+
+    def status(self) -> dict:
+        pump = self._pump
+        snap = {}
+        if pump is not None:
+            try:
+                snap = pump.snapshot()
+            except Exception:
+                snap = {}
+        if not isinstance(snap, dict):
+            snap = {}
+        out = {
+            "enabled": bool(self._active),
+            "backend": self.name,
+            "capture_mode": self._capture_mode if self._active else "off",
+            "style": self._style,
+            "affinity": snap.get("filter_affinity"),
+            "active": bool(self._active),
+            "probe": dict(self._probe) if self._probe else None,
+        }
+        if self._error:
+            out["error"] = self._error
+        return out
+
+    def close(self) -> None:
+        pump = self._pump
+        self._pump = None
+        self._active = False
+        self._capture_mode = "off"
+        if pump is not None:
+            try:
+                pump.stop()
+            except Exception:
+                pass

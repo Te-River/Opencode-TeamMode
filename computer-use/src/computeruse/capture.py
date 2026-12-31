@@ -29,11 +29,12 @@ _sct = None
 # for exactly that. So attachments get their own per-process byte budget, and a
 # frame identical to the one just attached is not attached a second time.
 #
-# `CU_IMAGE_BUDGET_BYTES`: total bytes of JPEG allowed to ride replies in this
-# process. `0` or negative = no cap. 4 MiB ≈ 10 full-screen frames at the
-# 400 KB/attachment ceiling, or ~35 typical small ones.
+# `CU_IMAGE_BUDGET_BYTES`: total bytes of JPEG allowed to ride replies in one
+# start() session (the ledger resets on each start; `0` or negative = no cap).
+# 16 MiB ≈ 40 full-screen frames at the 400 KB/attachment ceiling, or ~140
+# typical small ones; repeat-frame dedupe stays on inside the session.
 IMAGE_BUDGET_ENV = "CU_IMAGE_BUDGET_BYTES"
-DEFAULT_IMAGE_BUDGET_BYTES = 4 * 1024 * 1024
+DEFAULT_IMAGE_BUDGET_BYTES = 16 * 1024 * 1024
 # How many capture targets remember their last attached frame. Small on purpose:
 # this is a dedupe memo, not a history of the user's screen.
 DEDUPE_TARGET_CAP = 64
@@ -188,7 +189,21 @@ class ImageLedger:
         self.bytes_sent = 0
         self.deduped = 0
         self.skipped_budget = 0
+        self.session_seq = 0
         self._last_sha1: dict = {}
+
+    def reset_for_new_session(self, session_seq: int = 0) -> None:
+        """Start a new start()/stop() bracket with a fresh per-session budget.
+
+        Counters and the dedupe memo reset (a new session's first frame must be
+        attachable again); the per-byte `limit` from CU_IMAGE_BUDGET_BYTES stays.
+        """
+        self.attached = 0
+        self.bytes_sent = 0
+        self.deduped = 0
+        self.skipped_budget = 0
+        self.session_seq = int(session_seq)
+        self._last_sha1 = {}
 
     # -- budget ------------------------------------------------------------
     @property
@@ -247,6 +262,7 @@ class ImageLedger:
             "deduped": self.deduped,
             "skipped_budget": self.skipped_budget,
             "tracked_targets": len(self._last_sha1),
+            "session_seq": self.session_seq,
         }
 
 

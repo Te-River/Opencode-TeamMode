@@ -485,13 +485,18 @@ def is_terminal_target(process: str | None = None, window_class: str | None = No
     return str(cls or "").strip().casefold() in _TERMINAL_CLASSES_CF
 
 
-def target_elevation(x: int, y: int) -> dict:
+def target_elevation(x: int, y: int, skip_hwnds=None) -> dict:
     """Compare the integrity level of the window under (x, y) with ours.
 
     verdict: "ok" (we may inject) | "elevated" (higher IL than us — refuse) |
     "unknown" (could not read it; we proceed and let the change verdict speak).
+    `skip_hwnds` walks below our own overlay windows (the full-screen session
+    filter must not change which window the target gate sees).
     """
-    target = input_mod.window_at(int(x), int(y))
+    if skip_hwnds:
+        target = input_mod.window_at_skip_own(int(x), int(y), skip_hwnds)
+    else:
+        target = input_mod.window_at(int(x), int(y))
     out = {"verdict": "unknown", "target": target, "own": None, "target_il": None, "detail": None}
     if not target or not target.get("pid"):
         out["detail"] = "no window under the point"

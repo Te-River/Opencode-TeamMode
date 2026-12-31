@@ -129,7 +129,9 @@ def run_indicator_probe(mode=None, sound=None) -> dict:
     )
 
     dpi.ensure_dpi_aware()
-    indicator = Indicator(mode=mode, sound=sound, panic_state=lambda: "ai")
+    # filter_mode="off": the indicator probe isolates the pulse indicator; the
+    # session filter has its own --filter-probe.
+    indicator = Indicator(mode=mode, sound=sound, panic_state=lambda: "ai", filter_mode="off")
     started = indicator.start()
     if not started.get("enabled") or not started.get("running"):
         reason = started.get("error") or (
@@ -258,11 +260,75 @@ def run_indicator_probe(mode=None, sound=None) -> dict:
         indicator.stop()
 
 
+def run_filter_probe(style=None, env=None) -> dict:
+    """Show the session filter and MEASURE that AI captures stay clean.
+
+    Exit-code contract matches --indicator-probe: 0 = true (excluded),
+    1 = false (failed/leaked), 2 = n/a (not a Windows interactive desktop or
+    CU_SCREEN_FILTER=off).
+    """
+    from . import dpi
+    from .indicator import (
+        IS_WINDOWS,
+        SessionFilterBackend,
+        interactive_desktop,
+        resolve_filter_mode,
+        resolve_filter_style,
+    )
+
+    resolved_style = resolve_filter_style(style, env)
+    mode = resolve_filter_mode(None, env)
+    base = {"style": resolved_style, "capture_mode": None, "probe": None, "reason": None}
+    if not IS_WINDOWS:
+        return dict(base, verdict="n/a", reason="not-windows")
+    if mode == "off":
+        return dict(base, verdict="n/a", reason="filter-off", capture_mode="off")
+    # Any non-off mode on a non-interactive desktop is n/a (not a failure).
+    if not interactive_desktop():
+        return dict(base, verdict="n/a", reason="not-interactive-desktop", capture_mode="off")
+    dpi.ensure_dpi_aware()
+    backend = SessionFilterBackend(style=resolved_style, mode=mode, env=env, interactive=True)
+    started = time.monotonic()
+    try:
+        result = backend.start_session_filter()
+        probe = result.get("probe") or backend.status().get("probe") or {}
+        ok = bool(result.get("ok")) and bool(result.get("enabled"))
+        out = dict(base)
+        out.update(
+            verdict="true" if ok else "false",
+            capture_mode=result.get("capture_mode") or probe.get("capture_mode"),
+            probe=probe,
+            reason=result.get("error") or probe.get("reason"),
+            enabled=bool(result.get("enabled")),
+            elapsed_s=round(time.monotonic() - started, 3),
+        )
+        return out
+    except Exception as exc:
+        # A crash on an interactive desktop is a FAILURE (exit 1), not n/a.
+        return dict(base, verdict="false", reason=f"probe-threw: {type(exc).__name__}: {exc}")
+    finally:
+        try:
+            backend.close()
+        except Exception:
+            pass
+
+
+def _combine_exit(current: int, verdict) -> int:
+    """Priority: a hard failure (1) always wins over n/a (2), which wins over ok (0)."""
+    if verdict == "true":
+        return current
+    if verdict == "n/a":
+        return current if current == 1 else 2
+    return 1
+
+
 def run_selftest(
     capture_probe: bool = False,
     indicator_probe: bool = False,
     indicator_mode: str | None = None,
     indicator_sound: str | None = None,
+    filter_probe: bool = False,
+    filter_style: str | None = None,
 ) -> tuple[dict, int]:
     from . import capture, dpi
 
@@ -281,6 +347,7 @@ def run_selftest(
         "monitors": None,
         "capture": None,
         "indicator": None,
+        "filter": None,
     }
     exit_code = 0 if report["dpi_aware"] else 1
     try:
@@ -306,11 +373,19 @@ def run_selftest(
                 "enabled": False,
                 "error": f"{type(exc).__name__}: {exc}",
             }
-        verdict = payload["indicator"].get("verdict")
-        if verdict == "n/a":
-            exit_code = 2
-        elif verdict != "true":
-            exit_code = 1
+        exit_code = _combine_exit(exit_code, payload["indicator"].get("verdict"))
+    if filter_probe:
+        try:
+            payload["filter"] = run_filter_probe(style=filter_style)
+        except Exception as exc:
+            payload["filter"] = {
+                "verdict": "false",
+                "reason": f"probe-threw: {type(exc).__name__}: {exc}",
+                "capture_mode": None,
+                "style": filter_style,
+                "probe": None,
+            }
+        exit_code = _combine_exit(exit_code, payload["filter"].get("verdict"))
     return payload, exit_code
 
 
@@ -361,6 +436,12 @@ def _print_selftest_text(payload: dict) -> None:
             print(f"indicator_probe_reason: {ind['reason']}")
         if ind.get("error"):
             print(f"indicator_error: {ind['error']}")
+    if payload.get("filter") is not None:
+        flt = payload["filter"]
+        print(
+            f"filter_capture_excluded: {flt.get('verdict')} capture_mode={flt.get('capture_mode')} "
+            f"style={flt.get('style')} reason={flt.get('reason')}"
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -385,6 +466,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--capture-probe", action="store_true", help="with --selftest: also grab one frame and print its sha1")
     parser.add_argument("--indicator-probe", action="store_true",
                         help="with --selftest: show the indicator edge for ~1.5s and print whether mss captures it")
+    parser.add_argument("--filter-probe", action="store_true",
+                        help="with --selftest: show the session screen filter and print whether mss captures it")
     parser.add_argument("--indicator-preview", action="store_true",
                         help="export cu-indicator-preview-aurora-user.png / -user-12.png (two bloom phases) and -aurora-ai.png (zero-blue AI view) to %%TEMP%% and exit")
     parser.add_argument("--indicator", choices=["auto", "on", "off"], default=None,
@@ -405,6 +488,8 @@ def main(argv: list[str] | None = None) -> int:
     # explanation.  argparse exits 2 and prints the reason.
     if args.indicator_probe and not args.selftest:
         parser.error("--indicator-probe requires --selftest")
+    if args.filter_probe and not args.selftest:
+        parser.error("--filter-probe requires --selftest")
 
     if args.version:
         print(f"{SERVER_NAME} {__version__}")
@@ -461,6 +546,7 @@ def main(argv: list[str] | None = None) -> int:
             indicator_probe=args.indicator_probe,
             indicator_mode=args.indicator,
             indicator_sound=args.indicator_sound,
+            filter_probe=args.filter_probe,
         )
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))

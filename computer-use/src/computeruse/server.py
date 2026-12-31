@@ -60,8 +60,9 @@ HINT_OBSERVER = (
     "Read-only tools and dry_run previews are allowed; a mutating call needs the controller."
 )
 HINT_FILTER = (
-    "The session screen filter could not be enabled or could not prove it stays out of AI captures "
-    "(CU_SCREEN_FILTER_FAIL_CLOSED=1). The session was rolled back to IDLE; nothing is armed."
+    "The session screen filter could not be enabled or could not prove it stays out of AI captures, "
+    "and the fail-closed setting is on. The session was rolled back to IDLE; nothing is armed. "
+    "The human can set CU_SCREEN_FILTER_FAIL_CLOSED=0 to allow a filter-less session, or CU_SCREEN_FILTER=off."
 )
 HINT_SENSITIVE_TARGET = (
     "The foreground window is a terminal; typing into a terminal is refused unless the human sets "
@@ -81,7 +82,8 @@ HINT_SECURE = "UAC/锁屏安全桌面正开着：只有 Windows 进程能访问�
 _BUDGET_TAIL = (
     "屏幕内容照常抓取并落盘：用 read 打开 path，或直接比较 sha1 确认画面。"
     "未附图既不表示画面空白，也不表示屏幕没有变化。"
-    "要恢复附图：让人把 CU_IMAGE_BUDGET_BYTES 调大（0 = 不设上限）后重启本 MCP 服务器，本进程内不会重置。"
+    "这个字节额度属于当前 start() 会话：每次 start() 开启新会话都会重置本会话的附图计数（repeat-frame 去重始终保留）。"
+    "要改上限：让人调整 CU_IMAGE_BUDGET_BYTES（0 = 不设上限）后重启本 MCP 服务器。"
 )
 
 
@@ -98,12 +100,12 @@ def note_image_budget(ledger, wanted_bytes: int) -> str:
     """The budget line, with its own numbers: attached count, bytes sent, the cap."""
     if ledger.exhausted:
         head = (
-            f"未附图：本进程附图预算已用完（已发 {ledger.attached} 张 / {ledger.bytes_sent} 字节，"
+            f"未附图：本会话附图预算已用完（已发 {ledger.attached} 张 / {ledger.bytes_sent} 字节，"
             f"上限 {ledger.limit} 字节；这一帧的 JPEG 需要 {wanted_bytes} 字节）。"
         )
     else:
         head = (
-            f"未附图：本进程附图预算放不下这一帧（已发 {ledger.attached} 张 / {ledger.bytes_sent} 字节，"
+            f"未附图：本会话附图预算放不下这一帧（已发 {ledger.attached} 张 / {ledger.bytes_sent} 字节，"
             f"剩余 {ledger.remaining_bytes()} 字节 < 需要的 {wanted_bytes} 字节，上限 {ledger.limit} 字节）。"
         )
     return head + _BUDGET_TAIL
@@ -670,19 +672,6 @@ class ComputerUseServer:
         self.audit = audit_mod.AuditTrail(root=audit_root, ttl_days=ttl_days)
         settings = session_mod.session_env_settings()
         mode_setting = session_mod.execution_mode_setting()
-        self.session = session_mod.SessionController(
-            idle_timeout_s=settings["idle_timeout_s"],
-            max_lifetime_s=settings["max_lifetime_s"],
-            filter_backend=filter_backend,
-            shared=bool(shared) or settings["shared"],
-            requested_exec_mode=mode_setting["requested"],
-            exec_mode_warning=mode_setting["warning"],
-        )
-        self.session.executor = session_mod.LocalExecutor(self._execute_local)
-        # Attached images are the only output that costs the CALLER's context again
-        # on every later turn, so they carry their own per-process budget. Defaults
-        # to the process singleton; a caller (or a test) may hand in a fresh one.
-        self.images = image_ledger if image_ledger is not None else capture.image_ledger()
         # The indicator is the "who is driving" courtesy. `indicator` is injectable
         # (a fake in tests, or None to disable it entirely); the default builds the
         # real one, whose panic STATE is read through the callback so it can never
@@ -695,8 +684,35 @@ class ComputerUseServer:
                 hotkey=lambda: self.panic.snapshot()["hotkey"],
                 mode=indicator_mode,
                 sound=indicator_sound,
+                # The session filter is owned by the SessionFilterBackend below;
+                # the pulse indicator must not grow a second filter layer.
+                filter_mode="off",
             )
         self.indicator = indicator
+        if filter_backend is None and isinstance(indicator, indicator_mod.Indicator):
+            # The real session filter layer (CU_SCREEN_FILTER, default auto). The
+            # filter pump keeps itself BELOW the pulse indicator's banner/bloom.
+            filter_backend = indicator_mod.SessionFilterBackend(
+                session_active=lambda: (
+                    self.session.state == session_mod.ACTIVE
+                    and self.session.role != "observer"
+                ),
+                paused=lambda: self.panic.snapshot()["state"] == "user",
+                below_hwnd=self._indicator_banner_hwnd,
+            )
+        self.session = session_mod.SessionController(
+            idle_timeout_s=settings["idle_timeout_s"],
+            max_lifetime_s=settings["max_lifetime_s"],
+            filter_backend=filter_backend,
+            shared=bool(shared) or settings["shared"],
+            requested_exec_mode=mode_setting["requested"],
+            exec_mode_warning=mode_setting["warning"],
+        )
+        self.session.executor = session_mod.LocalExecutor(self._execute_local)
+        # Attached images are the only output that costs the CALLER's context again
+        # on every later turn, so they carry their own per-session budget. Defaults
+        # to the process singleton; a caller (or a test) may hand in a fresh one.
+        self.images = image_ledger if image_ledger is not None else capture.image_ledger()
         self._log = log
         self._runtime_ready = False
         self._lifecycle_lock = threading.Lock()
@@ -741,6 +757,12 @@ class ComputerUseServer:
                 self.indicator.stop()
             except Exception:
                 pass
+        close_filter = getattr(self.session.filter_backend, "close", None)
+        if callable(close_filter):
+            try:
+                close_filter()
+            except Exception:
+                pass
         self.panic.stop()
         sweep = self.audit.sweep()
         snap = self.images.snapshot()
@@ -770,39 +792,70 @@ class ComputerUseServer:
         except Exception:
             return 0
 
+    def _capture_guards(self) -> list:
+        """Every overlay that can leak into a capture: the pulse indicator plus
+        the session filter pump (when the filter fell back to hide mode)."""
+        guards: list = []
+        if self.indicator is not None:
+            guards.append(self.indicator)
+        guard_fn = getattr(self.session.filter_backend, "capture_guard", None)
+        if callable(guard_fn):
+            try:
+                extra = guard_fn()
+            except Exception:
+                extra = None
+            if extra is not None and extra not in guards:
+                guards.append(extra)
+        return guards
+
+    @staticmethod
+    def _guard_capture_mode(guard) -> str:
+        try:
+            return str(guard.snapshot().get("capture_mode") or "unknown")
+        except Exception:
+            return "unknown"
+
     def _shot(self, region=None, display=None):
-        """Grab a frame and say whether the indicator could have leaked into it.
+        """Grab a frame and say whether any overlay could have leaked into it.
 
         Returns ``(frame, image, clean, reason)``.  ``clean`` is False only in the
-        hide fallback when every window could not be verified hidden after one
+        hide fallback when every overlay could not be verified hidden after one
         retry; ``reason`` is one of ``timeout`` / ``not-running`` / ``error`` so the
         envelope can name the actual cause instead of guessing "timeout".
         """
-        indicator = self.indicator
+        guards = self._capture_guards()
         clean = True
         reason = None
-        if indicator is not None and self._indicator_capture_mode() == "hide":
+        hide_guards = [g for g in guards if self._guard_capture_mode(g) == "hide"]
+        if hide_guards:
             clean = False
             for _ in range(2):  # first attempt + one retry
-                try:
-                    if indicator.suspend_capture():
-                        clean = True
-                        reason = None
-                        break
-                except Exception:
-                    reason = "error"
+                ok = True
+                for guard in hide_guards:
+                    try:
+                        if not guard.suspend_capture():
+                            ok = False
+                    except Exception:
+                        ok = False
+                        reason = "error"
+                if ok:
+                    clean = True
+                    reason = None
+                    break
             if not clean and reason is None:
-                try:
-                    running = bool(indicator.snapshot().get("running"))
-                except Exception:
-                    running = False
+                running = False
+                for guard in hide_guards:
+                    try:
+                        running = running or bool(guard.snapshot().get("running"))
+                    except Exception:
+                        pass
                 reason = "timeout" if running else "not-running"
         try:
             frame = capture.grab(region=region, display=display)
         finally:
-            if indicator is not None:
+            for guard in guards:
                 try:
-                    indicator.resume_capture()
+                    guard.resume_capture()
                 except Exception:
                     pass
         return frame, frame.to_image(), clean, reason
@@ -960,9 +1013,15 @@ class ComputerUseServer:
             if black_probe["active"]:
                 return self._refuse(action, "secure-desktop", args_echo, HINT_SECURE, {"detail": black_probe["reason"]})
 
-        # 4) elevated target window
+        # 4) elevated target window (skip our own overlay under the point)
         if elevation_xy is not None:
-            elevation = safety.target_elevation(*elevation_xy)
+            own = self._own_overlay_hwnds()
+            if own:
+                elevation = safety.target_elevation(
+                    int(elevation_xy[0]), int(elevation_xy[1]), skip_hwnds=own
+                )
+            else:
+                elevation = safety.target_elevation(*elevation_xy)
             if elevation["verdict"] == "elevated":
                 return self._refuse(
                     action,
@@ -1318,6 +1377,7 @@ class ComputerUseServer:
             # 附图治理的权威读数：发过几张 / 多少字节 / 上限 / 被去重几次 / 被预算挡下几次。
             "image_attachments": self.images.snapshot(),
             "indicator": self.indicator.snapshot() if self.indicator is not None else None,
+            "filter": self._filter_control_block(),
             # The live desktop, read-only: where the pointer is, what owns the
             # foreground, and the monitor geometry presentation uses.
             "cursor": cursor,
@@ -1345,28 +1405,76 @@ class ComputerUseServer:
             text["probe_errors"] = probe_errors
         return {"content": [{"type": "text", "text": _one_line(text)}], "isError": False}
 
-    # -- the extended tool surface -----------------------------------------
-    def _own_indicator_hwnds(self) -> set[int]:
-        """Every HWND of our own overlay — all five, not just the top band."""
-        indicator = self.indicator
-        if indicator is None:
-            return set()
-        handles = None
-        try:
-            value = getattr(indicator, "window_handles", None)
-            handles = value() if callable(value) else value
-        except Exception:
-            handles = None
-        if handles:
+    def _indicator_banner_hwnd(self) -> int:
+        """The pulse indicator's banner (or first overlay) HWND, for filter Z-order."""
+        ind = self.indicator
+        if ind is None:
+            return 0
+        fn = getattr(ind, "overlay_banner_hwnd", None)
+        if callable(fn):
             try:
-                return {int(hwnd) for hwnd in handles if hwnd}
+                return int(fn() or 0)
             except Exception:
                 pass
         try:
-            hwnd = int(getattr(indicator, "window_handle", 0) or 0)
-            return {hwnd} if hwnd else set()
+            handles = ind.window_handles
+            return int(handles[0]) if handles else 0
         except Exception:
-            return set()
+            return 0
+
+    def _filter_control_block(self) -> dict:
+        """The authoritative session-filter reading, including the probe result."""
+        backend = self.session.filter_backend
+        try:
+            status = backend.status()
+        except Exception as exc:
+            status = {"error": f"{type(exc).__name__}: {exc}"}
+        if not isinstance(status, dict):
+            status = {}
+        out = {
+            "enabled": bool(status.get("enabled")),
+            "backend": status.get("backend"),
+            "capture_mode": status.get("capture_mode"),
+            "style": status.get("style"),
+            "affinity": status.get("affinity"),
+            "active": bool(getattr(self.session, "filter_active", False)),
+            "probe": status.get("probe"),
+        }
+        if status.get("error"):
+            out["error"] = status["error"]
+        return out
+
+    # -- the extended tool surface -----------------------------------------
+    def _own_overlay_hwnds(self) -> set[int]:
+        """Every HWND of our own overlay: indicator windows + session filter windows."""
+        own: set[int] = set()
+        indicator = self.indicator
+        if indicator is not None:
+            handles = None
+            try:
+                value = getattr(indicator, "window_handles", None)
+                handles = value() if callable(value) else value
+            except Exception:
+                handles = None
+            if handles:
+                try:
+                    own |= {int(hwnd) for hwnd in handles if hwnd}
+                except Exception:
+                    pass
+            else:
+                try:
+                    hwnd = int(getattr(indicator, "window_handle", 0) or 0)
+                    if hwnd:
+                        own.add(hwnd)
+                except Exception:
+                    pass
+        handles_fn = getattr(self.session.filter_backend, "window_handles", None)
+        if callable(handles_fn):
+            try:
+                own |= {int(hwnd) for hwnd in (handles_fn() or []) if hwnd}
+            except Exception:
+                pass
+        return own
 
     def _list_windows(self, args: dict) -> dict:
         limit = int(args.get("limit", 8))
@@ -1382,7 +1490,7 @@ class ComputerUseServer:
         else:
             rows = input_mod.visible_windows(limit=64)
         rows = [win for win in rows if all(needle in (win.get("title") or "").lower() for needle in filters)]
-        own = self._own_indicator_hwnds()
+        own = self._own_overlay_hwnds()
         if own:
             rows = [win for win in rows if int(win.get("hwnd") or 0) not in own]
         foreground = input_mod.foreground_window()
@@ -1400,7 +1508,7 @@ class ComputerUseServer:
     def _focus_window(self, args: dict) -> dict:
         title = str(args["title"])
         settle_ms = int(args.get("settle_ms", 250))
-        own = self._own_indicator_hwnds()
+        own = self._own_overlay_hwnds()
         foreground_before = input_mod.foreground_window()
         fg_hwnd = int((foreground_before or {}).get("hwnd") or 0)
         # Foreground FIRST — even a small foreground window that the top-8 match
@@ -1540,7 +1648,7 @@ class ComputerUseServer:
         pattern = str(window)
         timeout_ms = int(args.get("timeout_ms", 10000))
         require_foreground = bool(args.get("foreground", False))
-        own = self._own_indicator_hwnds()
+        own = self._own_overlay_hwnds()
         started = time.monotonic()
         deadline = started + timeout_ms / 1000.0
         polls = 0
@@ -1817,7 +1925,7 @@ class ComputerUseServer:
         window = str(args["window"])
         rest = {k: v for k, v in args.items() if k != "window"}
         if name == "screenshot":
-            target = _resolve_window(window, exclude_hwnds=self._own_indicator_hwnds())
+            target = _resolve_window(window, exclude_hwnds=self._own_overlay_hwnds())
             rest["region"] = target["rect"]
             rest.pop("display", None)
             return self._dispatch_tool(name, rest)
@@ -1826,7 +1934,7 @@ class ComputerUseServer:
             return self._dispatch_tool(name, rest)
         if name in NO_FOCUS:
             return self._dispatch_tool(name, args)
-        target = _resolve_window(window, exclude_hwnds=self._own_indicator_hwnds())
+        target = _resolve_window(window, exclude_hwnds=self._own_overlay_hwnds())
         previous = input_mod.foreground_window()
         input_mod.focus_window(int(target["hwnd"]))
         try:
@@ -1969,6 +2077,7 @@ class ComputerUseServer:
             if role == "observer":
                 lease.release()
             self.audit.rotate_session(sess.session_seq)
+            self.images.reset_for_new_session(sess.session_seq)
             sess.exec_mode_effective = "coexist"
             sess.execution_backend = "local"
             sess.fallback_applied = None
@@ -2159,6 +2268,19 @@ class ComputerUseServer:
         )
 
     # -- teardown (stop / idle lease / shutdown all land here) ------------
+    def _release_held_inputs(self, warnings: list[str]) -> None:
+        """Stop cleanup step a: release keys/buttons still held (no move/click)."""
+        fn = getattr(input_mod, "release_held_inputs", None)
+        if not callable(fn):
+            return
+        try:
+            result = fn()
+        except Exception as exc:
+            warnings.append(f"held input release failed: {type(exc).__name__}: {exc}")
+            return
+        if isinstance(result, dict) and result.get("error"):
+            warnings.append(f"held input release failed: {result['error']}")
+
     def _hide_session_filter(self, warnings: list[str]) -> bool:
         sess = self.session
         if not sess.filter_active:
@@ -2227,6 +2349,7 @@ class ComputerUseServer:
                         }
                 if sess.state == session_mod.IDLE:
                     warnings: list[str] = []
+                    self._release_held_inputs(warnings)
                     if sess.filter_active:
                         self._hide_session_filter(warnings)
                     lease_released = sess.release_lease() if sess.lease is not None else False
@@ -2257,6 +2380,8 @@ class ComputerUseServer:
                 pass
             warnings = []
             sess.session_mode = "running"
+            # Cleanup step a: release held keys/buttons, then take the filter down.
+            self._release_held_inputs(warnings)
             filter_off = self._hide_session_filter(warnings)
             workspace_left: bool | str = "n/a"
             if sess.exec_mode_effective == "virtual-desktop" and sess.workspace_entered_by_session:

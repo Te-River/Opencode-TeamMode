@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import threading
 import time
 from ctypes import wintypes
 
@@ -198,7 +199,10 @@ def _send(*events: INPUT) -> None:
     sent = user32.SendInput(n, array, ctypes.sizeof(INPUT))
     if sent != n:
         err = ctypes.get_last_error()
+        if sent > 0:
+            _track_events(events[: int(sent)])
         raise InputError(f"SendInput delivered {sent}/{n} events (GetLastError={err})")
+    _track_events(events)
 
 
 def _mouse_event(flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> INPUT:
@@ -218,6 +222,66 @@ _BUTTONS = {
     "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
     "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
 }
+_BUTTON_UP_FLAGS = {name: up for name, (_down, up) in _BUTTONS.items()}
+
+# Keys/buttons this process pressed and has not yet released.  `stop()` reads
+# this in cleanup (release_held_inputs) so a crash mid-combo can never leave
+# Ctrl/Alt/a mouse button stuck down on the user's keyboard.
+_HELD_LOCK = threading.Lock()
+_HELD_KEYS: set[int] = set()
+_HELD_BUTTONS: set[str] = set()
+
+
+def _track_events(events) -> None:
+    """Update the held-input set from events that were actually delivered."""
+    with _HELD_LOCK:
+        for ev in events:
+            if ev.type == INPUT_KEYBOARD:
+                vk = int(ev.ki.wVk or 0)
+                if not vk:
+                    continue
+                if int(ev.ki.dwFlags) & KEYEVENTF_KEYUP:
+                    _HELD_KEYS.discard(vk)
+                else:
+                    _HELD_KEYS.add(vk)
+            elif ev.type == INPUT_MOUSE:
+                flags = int(ev.mi.dwFlags)
+                for name, (down, up) in _BUTTONS.items():
+                    if flags & down:
+                        _HELD_BUTTONS.add(name)
+                    if flags & up:
+                        _HELD_BUTTONS.discard(name)
+
+
+def release_held_inputs() -> dict:
+    """Release every key/button still held.  Cleanup only: KEYUP / mouse-UP
+    events only — never a move, never a click.
+
+    The held sets are NOT cleared up front: `_send` tracks the events that were
+    actually delivered, so a partially failed send leaves exactly the undelivered
+    keys/buttons in the set (and a successful send clears them).
+    """
+    with _HELD_LOCK:
+        keys = sorted(_HELD_KEYS)
+        buttons = sorted(_HELD_BUTTONS)
+    if not keys and not buttons:
+        return {"keys": [], "buttons": [], "events": 0, "error": None}
+    events = [_key_event(vk, up=True) for vk in keys]
+    events += [_mouse_event(_BUTTON_UP_FLAGS[name]) for name in buttons if name in _BUTTON_UP_FLAGS]
+    try:
+        _send(*events)
+    except Exception as exc:
+        with _HELD_LOCK:
+            remaining_keys = sorted(_HELD_KEYS)
+            remaining_buttons = sorted(_HELD_BUTTONS)
+        return {
+            "keys": keys, "buttons": buttons, "events": len(events),
+            "remaining": {"keys": remaining_keys, "buttons": remaining_buttons},
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    # A test double for `_send` bypasses the tracker; make the clear explicit.
+    _track_events(events)
+    return {"keys": keys, "buttons": buttons, "events": len(events), "error": None}
 
 # Modifier key-down/up use the same KEYEVENTF path as press(); the left-hand
 # VK is enough for ctrl/shift/alt (the OS merges it into the generic key) and
@@ -624,6 +688,77 @@ def window_at(x: int, y: int) -> dict | None:
     user32, _ = _libs()
     hwnd = user32.WindowFromPoint(POINT(int(x), int(y)))
     return describe_window(int(hwnd or 0))
+
+
+GW_HWNDNEXT = 2
+
+
+def skip_own_target(x: int, y: int, candidates, own_hwnds) -> int | None:
+    """Pure selection for window_at_skip_own: first (hwnd, rect) that is not
+    ours and contains (x, y); None when nothing below qualifies."""
+    own = {int(h) for h in (own_hwnds or ()) if h}
+    px, py = int(x), int(y)
+    for entry in candidates or ():
+        try:
+            hwnd, rect = entry
+            hwnd = int(hwnd)
+            left, top, right, bottom = (int(v) for v in rect)
+        except Exception:
+            continue
+        if hwnd in own:
+            continue
+        if left <= px < right and top <= py < bottom:
+            return hwnd
+    return None
+
+
+def window_at_skip_own(x: int, y: int, own_hwnds=None) -> dict | None:
+    """`WindowFromPoint`, walking Z order below our own overlay windows.
+
+    A full-screen transparent filter window can still be what WindowFromPoint
+    returns on some Windows builds, so when it lands on one of ours we follow
+    GW_HWNDNEXT and pick the first visible, non-own window whose rect contains
+    the point (same answer as before the overlay existed).
+    """
+    own = {int(h) for h in (own_hwnds or ()) if h}
+    win = window_at(int(x), int(y))
+    if not win:
+        return None
+    hwnd0 = int(win.get("hwnd") or 0)
+    if not own or hwnd0 not in own:
+        return win
+    user32, _ = _libs()
+    try:
+        user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetWindow.restype = wintypes.HWND
+    except Exception:
+        pass
+    candidates = []
+    hwnd = hwnd0
+    guard = 0
+    while hwnd and guard < 4096:
+        guard += 1
+        try:
+            nxt = int(user32.GetWindow(int(hwnd), GW_HWNDNEXT) or 0)
+        except Exception:
+            break
+        if not nxt:
+            break
+        hwnd = nxt
+        if hwnd in own:
+            continue
+        try:
+            if not user32.IsWindowVisible(int(hwnd)):
+                continue
+        except Exception:
+            continue
+        rect = window_rect(int(hwnd))
+        if rect:
+            candidates.append((hwnd, rect))
+    chosen = skip_own_target(x, y, candidates, own)
+    if not chosen:
+        return None
+    return describe_window(int(chosen))
 
 
 def cursor_pos() -> dict:

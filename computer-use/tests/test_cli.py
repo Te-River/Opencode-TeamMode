@@ -20,6 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 def run_cli(argv, stdin=None, timeout=120, env=None):
     child_env = dict(os.environ)
     child_env["PYTHONPATH"] = str(ROOT / "src")
+    # Never pop the real session-filter overlay in a CLI test; tests that
+    # exercise the filter pass CU_SCREEN_FILTER themselves.
+    child_env.setdefault("CU_SCREEN_FILTER", "off")
     if env:
         child_env.update(env)
     return subprocess.run(
@@ -125,6 +128,19 @@ def test_indicator_flags_are_documented_in_help():
     assert "--indicator-sound" in out
     assert "--indicator-probe" in out
     assert "--indicator-preview" in out
+    assert "--filter-probe" in out
+
+
+def test_filter_probe_requires_selftest_and_reports_json_field():
+    proc = run_cli(["--filter-probe"])
+    assert proc.returncode == 2
+    assert proc.stdout == b""
+    assert "requires --selftest" in proc.stderr.decode("utf-8", "replace")
+    proc = run_cli(["--selftest", "--filter-probe", "--json"], env={"CU_SCREEN_FILTER": "off"})
+    payload = json.loads(proc.stdout.decode("utf-8", "replace"))
+    assert payload["filter"]["verdict"] == "n/a"
+    assert payload["filter"]["reason"] == "filter-off"
+    assert proc.returncode == 2
 
 
 def test_indicator_preview_exports_aurora_pngs(tmp_path):

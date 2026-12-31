@@ -78,7 +78,8 @@ def patch_desktop(monkeypatch, title, process="notepad.exe"):
         cu_server.safety, "secure_desktop_probe", lambda frame_image=None: {"active": False, "reason": None}
     )
     monkeypatch.setattr(
-        cu_server.safety, "target_elevation", lambda x, y: {"verdict": "ok", "detail": None, "target": None}
+        cu_server.safety, "target_elevation",
+        lambda x, y, **kw: {"verdict": "ok", "detail": None, "target": None},
     )
 
 

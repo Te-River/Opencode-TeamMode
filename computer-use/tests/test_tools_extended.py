@@ -51,7 +51,7 @@ def _patch_mutate(monkeypatch, srv):
     )
     monkeypatch.setattr(
         cu_server.safety, "target_elevation",
-        lambda x, y: {"verdict": "ok", "detail": None, "target": None},
+        lambda x, y, **kw: {"verdict": "ok", "detail": None, "target": None},
     )
     monkeypatch.setattr(input_mod, "foreground_window", lambda: dict(WINDOW))
 
@@ -547,7 +547,7 @@ def _install_contaminated(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         cu_server.safety, "target_elevation",
-        lambda x, y: {"verdict": "ok", "detail": None, "target": None},
+        lambda x, y, **kw: {"verdict": "ok", "detail": None, "target": None},
     )
     monkeypatch.setattr(input_mod, "foreground_window", lambda: dict(WINDOW))
     monkeypatch.setattr(input_mod, "click", lambda *a, **k: None)
