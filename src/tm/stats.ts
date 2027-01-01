@@ -711,6 +711,50 @@ export function httpObservationLines(line: Record<string, unknown>): string[] {
   return [`传输层观测（只读，无接管）：${bits.join(" · ")}`]
 }
 
+/** The computeruse MCP auto-update rows (`event: "mcp_auto"`, step `v2-mcp`).
+ *
+ *  One bullet per row — a window can carry one per plugin boot, and each boot's
+ *  verdict is its own fact.  The empty case is a SENTENCE, never a zero: the
+ *  causes the old sentence listed (mcpAuto=off / no ctx.mcp / already-checked)
+ *  each EMIT their own row, so they can never produce an empty window — the real
+ *  reasons are the three this sentence now names. */
+export function mcpAutoLines(rows: readonly Record<string, unknown>[]): string[] {
+  if (!rows.length) {
+    return ["本窗口没有 mcp_auto 行 —— 可能的原因：旧构建没有此功能（从未写行）、轨迹写入失败、或行落在统计窗口边界之外；不是「检测过且无变化」"]
+  }
+  return rows.map((l) => {
+    const reason = String(l.reason ?? "?")
+    const local = String(l.found_local ?? "") || "—"
+    const remote = String(l.found_remote ?? "") || "—"
+    const from = String(l.from_version ?? "") || "—"
+    const to = String(l.to_version ?? "") || "—"
+    // switched means the config was WRITTEN — whether the running process
+    // actually turned over is a separate fact the row carries (reload_failed /
+    // the no-seam error).  Printing "set+reload 各一次" for either would
+    // overstate what happened.
+    const errText = String(l.error ?? "")
+    const switchedNote = !l.switched
+      ? "未切换"
+      : l.reload_failed
+        ? "配置已写入（reload 失败，待重启生效）"
+        : errText.includes("no mcp.reload seam")
+          ? "配置已写入（无 reload 缝，待重启）"
+          : "已切换（set+reload 各一次）"
+    const bits = [
+      `${String(l.server ?? "?")}: ${reason}`,
+      `本地最新 ${local}`,
+      `远端最新 ${remote}`,
+      `${from} → ${to}`,
+      switchedNote,
+    ]
+    if (reason === "updated") bits.push("哈希校验通过")
+    else if (reason === "hash-mismatch") bits.push("⚠ 哈希校验未通过（保留原条目）")
+    if (l.threw) bits.push("⚠ 检测内异常（保留原条目）")
+    if (l.error) bits.push(String(l.error))
+    return bits.join(" · ")
+  })
+}
+
 /** The sub-agent cap's EXCLUDED running rows, appended to its own line.
  *
  *  Why this exists: the running side of the cap used to count forever, so a row the
@@ -1092,6 +1136,11 @@ export function renderStats(
     const httpRow = httpOrdered.find((l) => Number(l.http_hook_fired) > 0) ?? httpOrdered[0]
     const httpLines = httpRow ? httpObservationLines(httpRow) : []
     if (httpLines.length) out.push("", "### 传输层观测（2.4.4 的模型 HTTP 请求钩子 · 只读，不应答）", "", ...httpLines.map((t) => `- ${t}`))
+    // computeruse MCP auto-update gets its own section for the same reason: nobody
+    // else on the page answers "did the check run, what did it find, was anything
+    // switched" — and "no row" must read as "the check never ran", never as a zero.
+    const mcpRows = b.filter((l) => l && (l.event === "mcp_auto" || l.step_id === "v2-mcp"))
+    out.push("", "### computeruse MCP 自动更新（mcpAuto）", "", ...mcpAutoLines(mcpRows).map((t) => `- ${t}`))
   }
 
   const g = stats.governance

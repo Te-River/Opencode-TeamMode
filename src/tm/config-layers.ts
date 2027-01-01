@@ -205,6 +205,10 @@ export const CONFIG_KEYS: readonly ConfigKeySpec[] = [
   { key: "subagentConcurrency", type: "number", default: 8, min: -1, max: 100, doc: "子代理并发上限（running + 在飞派发）；0 = 不限；负值无效，回落默认 8（不夹到 0——0 是“不限”，一个笔误不该把上限关掉）。" },
   { key: "hostNamespaceGate", type: "string", default: "on", enum: ["on", "off"], doc: "宿主内建命名空间工具（automation_* / opencode_*）的角色门禁：on = 按工具名的动词形状判定，六个专家的状态变更调用被拒（读动词与形状未知名七个角色都放行）；off = 完全不注册该门禁钩子。只管这一层角色收窄，不影响也不放宽 R6 环境防护与网络地址红线。" },
   { key: "nestedCliGuard", type: "string", default: "on", enum: ["on", "off"], doc: "会话内 CLI 拦截：on = 在宿主 shell 创建（create.before）处拒绝 Team 会话里嵌套启动 opencode / opencode-cli / claude / codex / gemini（按每个命令分段的首个可执行 token 判定）；管理命令（opencode plugin add|list|check|update|remove）与文档化零 token 沙箱 boot（--standalone 且 --model nope/nope / --model=nope/nope）放行。off = 完全不注册该钩子（用户出口）。非红线，项目文件可设；只管我们自己的会话，build/plan 不碰，也不影响 R6 与网络地址红线。" },
+  // ---- computeruse MCP auto-update ----
+  { key: "mcpAuto", type: "string", default: "on", enum: ["on", "off"], doc: "computeruse MCP 自动更新：on = 每次宿主启动查 GitHub 上最高的 computeruse-v 标签，sha256 与 Release 资产 digest 比对通过后用 uv tool install 装进 releases 目录并切换 mcp 条目（任何失败都保留原条目）；off = 完全不检测。" },
+  { key: "mcpAutoServerName", type: "string", default: "computeruse", doc: "自动更新管理的 MCP server 名（mcp.<name> / mcp.servers.<name> 下的条目）。" },
+  { key: "mcpReleasesDir", type: "string", default: "", doc: "computeruse releases 目录；空 = 自动：先读 env TEAMMODE_CU_RELEASE_DIR（安装器 CU-ReleasesRoot 同名旋钮），再平台默认（win32 %LOCALAPPDATA%\\te-river\\computeruse\\releases；POSIX ~/.local/share/te-river/computeruse/releases）。" },
   // ---- RED-LINE knobs: honored ONLY in the global file (D1) ----
   {
     key: "envProtect",

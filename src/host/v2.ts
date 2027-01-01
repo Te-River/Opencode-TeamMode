@@ -54,6 +54,7 @@ import { applyV2ComputerUseGate, computerUseGateSummary } from "./v2-computeruse
 import { applyV2HostNsGate, hostNsGateSummary, HOST_NS_PREFIXES } from "./v2-hostns-gate.js"
 import { applyV2ShellCliGuard, shellCliGuardSummary } from "./v2-shell-cli-guard.js"
 import { applyV2HttpObserve, httpObserveFields, NO_MESSAGE_THROW } from "./v2-http-observe.js"
+import { applyMcpAutoUpdate } from "./v2-mcp.js"
 import { v2CapabilityRows } from "./v2-capabilities.js"
 import { applyV2SessionLayer, removalPlan, resolveSplitConfig } from "./v2-session.js"
 import { applyV2RetryGovernor, createRetryGovernor, resolveRetryConfig, roleOfSession, sessionIDOf } from "./v2-retry.js"
@@ -1199,6 +1200,28 @@ export const v2Personality: V2Plugin = {
         }
       },
     })
+    // computeruse MCP auto-update (`mcpAuto`) — HOST-level config, not session
+    // governance: it reads the host's own `mcp` domain, so there is NO Team scope
+    // gate here (the config keys are the exit, and the module itself answers
+    // `disabled` / `no-ctx-mcp` without registering anything).  It is deliberately
+    // NOT awaited: the host applies transform callbacks after setup returns, so
+    // awaiting here would park the boot.  The module swallows its own failures
+    // into a `threw` row; the two catches below are the belt for the suspenders.
+    try {
+      void applyMcpAutoUpdate(ctx, cfg, {
+        onEvent: (row) => {
+          try {
+            tmRuntime.pipelines.store.appendTrajectory({ tool: "host", step_id: "v2-mcp", api: 2, ...row })
+          } catch {
+            /* a diagnostic that cannot be written never breaks the boot it describes */
+          }
+        },
+      }).catch(() => {
+        /* the module reports its own failures; this is the never-throw-into-host guard */
+      })
+    } catch {
+      /* a layer that cannot even register must not take the boot down with it */
+    }
     // Everything the matrix reports now exists, so the late-bound closure can be
     // pointed at the real observations.
     v2Matrix = () =>

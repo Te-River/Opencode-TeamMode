@@ -353,6 +353,38 @@ export interface V2Event {
   readonly data?: unknown
 }
 
+// ---------- mcp (measured on the 2.7.0 sandbox, 2027-01-01) ----------
+
+/**
+ * The editor handed to a `ctx.mcp.transform` callback: `{list, get, set, update,
+ * remove}`.  `set` + `get` are the reliable pair; `update(name, fn)` was
+ * measured NOT to take effect, so nothing in this repo calls it — it stays in
+ * the shape because the host hands it to us.  Every member is optional: this
+ * is a measurement, not a contract, and a host that drops one must read as
+ * absent rather than throw.
+ */
+export interface MCPEditor {
+  readonly list?: () => unknown
+  readonly get?: (name: string) => unknown
+  readonly set?: (name: string, config: unknown) => unknown
+  readonly update?: (name: string, fn: (config: unknown) => unknown) => unknown
+  readonly remove?: (name: string) => unknown
+  readonly [key: string]: unknown
+}
+
+/**
+ * `ctx.mcp` measured on the 2.7.0 sandbox: `{list, transform, reload}`.
+ * `list()` → `{location, data:[{name, status:{status}}]}`; `transform(cb)` →
+ * Promise — the callback runs AFTER setup returns and EVERY `reload()` replays
+ * the registered callbacks; `reload()` → Promise.
+ */
+export interface MCPContext {
+  readonly list?: (options?: unknown) => Promise<unknown>
+  readonly transform?: (cb: (editor: MCPEditor) => unknown) => Promise<unknown>
+  readonly reload?: () => Promise<unknown>
+  readonly [key: string]: unknown
+}
+
 // ---------- the context handed to setup() ----------
 
 export interface V2Context {
@@ -368,6 +400,7 @@ export interface V2Context {
   readonly model?: V2ModelDomain
   readonly shell?: V2ShellDomain
   readonly storage?: V2StorageDomain
+  readonly mcp?: MCPContext
   readonly event?: { readonly subscribe: () => AsyncIterable<V2Event> }
   readonly [key: string]: unknown
 }

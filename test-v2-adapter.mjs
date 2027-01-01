@@ -25,6 +25,7 @@
  */
 
 import assert from "node:assert"
+import crypto from "node:crypto"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -7763,6 +7764,583 @@ console.log("47. 会话内嵌套 CLI 拦截 — create.before 判定表、注册
     assert.match(statsSrc, /nestedCliGuardLines\(cliRow\)/, "小节内容来自本行渲染器，而不是另一份手写判断")
   }
   console.log("   OK (roster one list; 11-row decision table + non-string inputs + quote protection; off/missing/register-failed distinct; refusal throws with exits and no command line; foreign/unknown/nameless skipped and counted; analysis throw fail-open; config key drives the boot; tm_stats four-way wording)")
+}
+
+console.log("48. computeruse MCP 自动更新（mcpAuto）— off/无缝/缺条目/网络回落/digest/uv/selftest/重放/异常，每态保留原条目；扫描镜像 CU-FindExe/releases 单 GET/env 旋钮/reload 失败文案/二次注册自愈")
+{
+  const {
+    applyMcpAutoUpdate,
+    resetMcpAutoGuard,
+    compareSemver,
+    resolveReleasesDir,
+    findExeInVersionDir,
+    versionFromCommand,
+  } = await import("./dist/host/v2-mcp.js")
+  const { mcpAutoLines } = await import("./dist/tm/stats.js")
+  const { CONFIG_KEYS } = await import("./dist/tm/config-layers.js")
+  const { resolveConfig } = await import("./dist/tm/config.js")
+
+  // The fake's fidelity choices, both from the 2.7.0 sandbox measurements:
+  //  - `transform(cb)` runs the callback immediately and returns a promise (the
+  //    real host runs it after setup returns — the module must not depend on
+  //    which happened, and nothing here is awaited from setup);
+  //  - `reload()` REPLAYS the registered callbacks (measured), and the fake's
+  //    `update(name, fn)` counts but does NOT apply (measured: it does not take
+  //    effect — the module must never call it).
+  const makeMcp = ({ entry }) => {
+    const calls = { transform: 0, reload: 0, get: 0, set: 0, update: 0 }
+    const cbs = []
+    const state = { entry: entry === undefined ? undefined : { ...entry } }
+    const editor = {
+      list: () => (state.entry ? [{ name: "computeruse", status: { status: "connected" } }] : []),
+      get: (name) => {
+        calls.get++
+        return name === "computeruse" ? state.entry : undefined
+      },
+      set: (name, config) => {
+        calls.set++
+        state.entry = { ...config }
+      },
+      update: (name, fn) => {
+        calls.update++
+      },
+      remove: (name) => {
+        state.entry = undefined
+      },
+    }
+    const mcp = {
+      list: async () => ({ location: {}, data: [] }),
+      transform: async (cb) => {
+        calls.transform++
+        cbs.push(cb)
+        void Promise.resolve(cb(editor)).catch(() => {})
+      },
+      reload: async () => {
+        calls.reload++
+        for (const cb of [...cbs]) void Promise.resolve(cb(editor)).catch(() => {})
+      },
+    }
+    return { mcp, calls, state, editor }
+  }
+  const mkReleases = (versions) => {
+    const root = mktmp("mcp-auto")
+    for (const v of versions) {
+      // The installer's canonical layout: the uv venv is a CHILD of the version dir.
+      const exe = path.join(root, v, "computeruse-mcp", "Scripts", "computeruse.exe")
+      fs.mkdirSync(path.dirname(exe), { recursive: true })
+      fs.writeFileSync(exe, "fake exe")
+    }
+    return root
+  }
+  const cfgFor = (root, over = {}) => ({ ...resolveConfig({}), mcpReleasesDir: root, ...over })
+  // M4: ONE releases GET (newest-first, assets included) — not the old two-step
+  // tags route.  relItem builds one release-list entry.
+  const REL_URL = "https://api.github.com/repos/Te-River/Opencode-TeamMode/releases?per_page=100"
+  const relItem = (ver, digest, url) => ({
+    tag_name: `computeruse-v${ver}`,
+    assets: [{ name: `computeruse_mcp-${ver}-py3-none-any.whl`, digest: `sha256:${digest}`, browser_download_url: url }],
+  })
+  const wheelFor = (bytes) => ({
+    bytes,
+    digest: crypto.createHash("sha256").update(bytes).digest("hex"),
+  })
+
+  // ① the registry: three keys, defaults, enum, NOT red lines, resolveConfig defaults
+  {
+    const auto = CONFIG_KEYS.find((k) => k.key === "mcpAuto")
+    assert.ok(auto, "mcpAuto 在注册表里")
+    assert.equal(auto.default, "on")
+    assert.equal(auto.type, "string")
+    assert.deepEqual(auto.enum, ["on", "off"])
+    assert.ok(!auto.redLine, "非红线 —— 出口是配置决定，项目文件可设")
+    const nameKey = CONFIG_KEYS.find((k) => k.key === "mcpAutoServerName")
+    assert.ok(nameKey && nameKey.default === "computeruse", "mcpAutoServerName 默认 computeruse")
+    const dirKey = CONFIG_KEYS.find((k) => k.key === "mcpReleasesDir")
+    assert.ok(dirKey && dirKey.default === "", "mcpReleasesDir 默认空（= 按平台自动）")
+    assert.equal(resolveConfig({}).mcpAuto, "on")
+    assert.equal(resolveConfig({ mcpAuto: "off" }).mcpAuto, "off")
+    assert.equal(resolveConfig({}).mcpAutoServerName, "computeruse")
+    assert.equal(resolveConfig({ mcpAutoServerName: "cu" }).mcpAutoServerName, "cu")
+    assert.equal(resolveConfig({}).mcpReleasesDir, "")
+  }
+
+  // ② the pure helpers: semver order, platform defaults, env knob, the CU-FindExe
+  //    scan (children first, three spellings), version-from-path
+  {
+    assert.equal(compareSemver("0.0.10", "0.0.9"), 1, "0.0.10 > 0.0.9（逐段数值，不是字符串序）")
+    assert.equal(compareSemver("0.1.0", "0.0.99"), 1)
+    assert.equal(compareSemver("0.0.9", "0.0.10"), -1)
+    assert.equal(compareSemver("0.0.10", "0.0.10"), 0)
+    assert.equal(compareSemver("", "0.0.1"), -1, "缺失版本排在一切真实版本之下")
+    assert.ok(resolveReleasesDir("", "win32").endsWith(path.join("te-river", "computeruse", "releases")), "win32 默认以 te-river/computeruse/releases 收尾")
+    assert.ok(resolveReleasesDir("", "linux").endsWith(path.join("te-river", "computeruse", "releases")), "POSIX 默认以 te-river/computeruse/releases 收尾")
+    const root = mktmp("mcp-auto-helpers")
+    const explicit = path.join(root, "explicit-releases")
+    assert.equal(resolveReleasesDir(explicit), explicit, "显式绝对值原样使用")
+    // M5: the installer's own knob — same variable as CU-ReleasesRoot
+    const envDir = path.join(root, "env-releases")
+    const prevEnv = process.env.TEAMMODE_CU_RELEASE_DIR
+    process.env.TEAMMODE_CU_RELEASE_DIR = envDir
+    try {
+      assert.equal(resolveReleasesDir("", "win32"), envDir, "空配置 → TEAMMODE_CU_RELEASE_DIR 生效")
+      assert.equal(resolveReleasesDir(explicit, "win32"), explicit, "非空配置优先于 env")
+    } finally {
+      if (prevEnv === undefined) delete process.env.TEAMMODE_CU_RELEASE_DIR
+      else process.env.TEAMMODE_CU_RELEASE_DIR = prevEnv
+    }
+    // M1: the scan mirrors CU-FindExe — not one hardcoded spelling
+    const vd = path.join(root, "0.0.10")
+    assert.equal(findExeInVersionDir(vd), null, "空版本目录 = 没有可运行的东西")
+    const posixExe = path.join(vd, "computeruse-mcp", "bin", "computeruse")
+    fs.mkdirSync(path.dirname(posixExe), { recursive: true })
+    fs.writeFileSync(posixExe, "fake")
+    assert.equal(findExeInVersionDir(vd), posixExe, "子目录里的 POSIX 拼写被找到（任何平台）")
+    const vd2 = path.join(root, "0.0.8")
+    const shim = path.join(vd2, "Scripts", "computeruse")
+    fs.mkdirSync(path.dirname(shim), { recursive: true })
+    fs.writeFileSync(shim, "fake")
+    assert.equal(findExeInVersionDir(vd2), shim, "shim-only 布局（Scripts/computeruse，无 .exe）被找到")
+    // children come BEFORE the version dir itself (uv names the venv after the distribution)
+    const vd3 = path.join(root, "0.0.7")
+    const childExe = path.join(vd3, "computeruse-mcp", "Scripts", "computeruse.exe")
+    const topExe = path.join(vd3, "bin", "computeruse")
+    fs.mkdirSync(path.dirname(childExe), { recursive: true })
+    fs.mkdirSync(path.dirname(topExe), { recursive: true })
+    fs.writeFileSync(childExe, "child")
+    fs.writeFileSync(topExe, "top")
+    assert.equal(findExeInVersionDir(vd3), childExe, "子 venv 先于版本目录自身的 shim 被扫描")
+    assert.equal(versionFromCommand(childExe, root), "0.0.7")
+    assert.equal(versionFromCommand("C:/elsewhere/computeruse.exe", root), "", "指向别处 = 空，不猜")
+    assert.equal(versionFromCommand(undefined, root), "")
+  }
+
+  // ③ off = 零调用（用户出口，不是缝故障）
+  {
+    resetMcpAutoGuard()
+    const root = mkReleases(["0.0.9"])
+    const f = makeMcp({ entry: { type: "local", command: [path.join(root, "0.0.9", "computeruse-mcp", "Scripts", "computeruse.exe")] } })
+    const row = await applyMcpAutoUpdate({ mcp: f.mcp }, cfgFor(root, { mcpAuto: "off" }), {})
+    assert.equal(row.reason, "disabled")
+    assert.equal(row.event, "mcp_auto")
+    assert.equal(row.server, "computeruse")
+    assert.equal(f.calls.transform, 0, "off：transform 一次都不注册")
+    assert.equal(f.calls.reload, 0)
+    assert.equal(f.calls.set, 0)
+  }
+
+  // ④ 宿主无 ctx.mcp → no-ctx-mcp（每次真实 setup 的 boot 都走这条路：组 1 的
+  // errors.length===0 同时钉住了「绝不抛进宿主」）
+  {
+    resetMcpAutoGuard()
+    const row = await applyMcpAutoUpdate({}, cfgFor(mkReleases(["0.0.9"])), {})
+    assert.equal(row.reason, "no-ctx-mcp")
+  }
+
+  // ⑤ 条目缺失 → entry-missing，零写入
+  {
+    resetMcpAutoGuard()
+    const f = makeMcp({ entry: undefined })
+    const row = await applyMcpAutoUpdate({ mcp: f.mcp }, cfgFor(mkReleases(["0.0.9"])), {
+      fetchJson: async () => {
+        throw new Error("must not be asked — the entry is missing")
+      },
+    })
+    assert.equal(row.reason, "entry-missing")
+    assert.equal(f.calls.set, 0)
+    assert.equal(f.calls.reload, 0)
+  }
+
+  // ⑥ releases 目录不存在 → no-releases-dir（在网络之前判，零写入）
+  {
+    resetMcpAutoGuard()
+    const f = makeMcp({ entry: { type: "local", command: ["C:/elsewhere/computeruse.exe"] } })
+    const row = await applyMcpAutoUpdate({ mcp: f.mcp }, cfgFor(path.join(mktmp("mcp-auto"), "does-not-exist")), {
+      fetchJson: async () => {
+        throw new Error("must not be asked — there is no releases dir")
+      },
+    })
+    assert.equal(row.reason, "no-releases-dir")
+    assert.equal(f.calls.set, 0)
+  }
+
+  // ⑦ 网络失败 → 目标=本地最新，set+reload 各一次
+  {
+    resetMcpAutoGuard()
+    const root = mkReleases(["0.0.10"])
+    const f = makeMcp({ entry: { type: "local", command: [path.join(root, "0.0.9", "computeruse-mcp", "Scripts", "computeruse.exe"), "--flag"] } })
+    const rows = []
+    const row = await applyMcpAutoUpdate({ mcp: f.mcp }, cfgFor(root), {
+      fetchJson: async () => {
+        throw new Error("network down")
+      },
+      onEvent: (r) => rows.push(r),
+    })
+    assert.equal(row.reason, "network-unavailable")
+    assert.equal(row.switched, true)
+    assert.equal(row.found_local, "0.0.10")
+    assert.equal(row.found_remote, "", "远端没查到就是空，不编一个")
+    assert.equal(f.calls.set, 1, "set 恰好一次")
+    assert.equal(f.calls.reload, 1, "reload 恰好一次")
+    assert.deepEqual(f.state.entry.command, [path.join(root, "0.0.10", "computeruse-mcp", "Scripts", "computeruse.exe"), "--flag"], "只改 exe（第 0 位）—— 条目自带的参数原样保留")
+    assert.equal(rows.length, 1, "轨迹恰好一行")
+    assert.equal(rows[0].event, "mcp_auto")
+  }
+
+  // ⑧ 远端==本地且条目已指向本地最新 → 零写入
+  {
+    resetMcpAutoGuard()
+    const root = mkReleases(["0.0.10"])
+    const f = makeMcp({ entry: { type: "local", command: [path.join(root, "0.0.10", "computeruse-mcp", "Scripts", "computeruse.exe")] } })
+    let fetches = 0
+    const row = await applyMcpAutoUpdate({ mcp: f.mcp }, cfgFor(root), {
+      fetchJson: async (url) => {
+        fetches++
+        assert.equal(url, REL_URL, "M4：releases 端点（newest-first、自带 assets）—— 不是旧的 tags 两步路线")
+        return [relItem("0.0.10", "deadbeef", "https://example.invalid/wheel"), { tag_name: "v1.6.1", assets: [] }, { tag_name: "computeruse-vnotsemver", assets: [] }]
+      },
+    })
+    assert.equal(row.reason, "up-to-date")
+    assert.equal(row.found_local, "0.0.10")
+    assert.equal(row.found_remote, "0.0.10", "非 computeruse-v 前缀与非法 semver 的 release 被滤掉")
+    assert.equal(fetches, 1, "ONE GET —— assets 随 release 列表一起到，没有第二次请求")
+    assert.equal(f.calls.set, 0, "零写入：不 set")
+    assert.equal(f.calls.reload, 0, "零写入：不 reload")
+  }
+
+  // ⑨ 远端>本地 → 下载+digest 校验+install+selftest+set+reload 各一次，command 指向新路径
+  {
+    resetMcpAutoGuard()
+    const root = mkReleases(["0.0.9"])
+    const wheel = wheelFor(Buffer.from("fake wheel bytes"))
+    const f = makeMcp({ entry: { type: "local", command: [path.join(root, "0.0.9", "computeruse-mcp", "Scripts", "computeruse.exe"), "--stdio"], environment: {}, enabled: true, timeout: 60000 } })
+    const order = []
+    const row = await applyMcpAutoUpdate({ mcp: f.mcp }, cfgFor(root), {
+      // 列表顺序故意倒置（0.0.9 在前）：钉住「semver 最大者胜」，不是列表位置
+      fetchJson: async (url) => {
+        assert.equal(url, REL_URL, "M4：releases 端点")
+        return [relItem("0.0.9", "stale", "https://example.invalid/old"), relItem("0.0.10", wheel.digest, "https://example.invalid/wheel"), { tag_name: "v1.6.1", assets: [] }]
+      },
+      downloadWheel: async (url, dest) => {
+        order.push("download")
+        const p = path.join(dest, "computeruse_mcp-0.0.10-py3-none-any.whl")
+        fs.writeFileSync(p, wheel.bytes)
+        return p
+      },
+      installWheel: async (wheelPath, verDir) => {
+        order.push("install")
+        const exe = path.join(verDir, "computeruse-mcp", "Scripts", "computeruse.exe")
+        fs.mkdirSync(path.dirname(exe), { recursive: true })
+        fs.writeFileSync(exe, "fake new exe")
+      },
+      runSelftest: async (exe) => {
+        order.push("selftest")
+        assert.ok(fs.existsSync(exe), "selftest 的目标就是刚装出来的 exe")
+      },
+    })
+    assert.deepEqual(order, ["download", "install", "selftest"], "管线顺序：下载 → 校验 → 安装 → selftest")
+    assert.equal(row.reason, "updated")
+    assert.equal(row.switched, true)
+    assert.equal(row.hash_ok, true)
+    assert.equal(row.from_version, "0.0.9")
+    assert.equal(row.to_version, "0.0.10")
+    assert.equal(f.calls.set, 1)
+    assert.equal(f.calls.reload, 1)
+    assert.equal(f.calls.update, 0, "模块从不用 editor.update（实测它不生效）")
+    assert.deepEqual(f.state.entry.command, [path.join(root, "0.0.10", "computeruse-mcp", "Scripts", "computeruse.exe"), "--stdio"], "command 指向新 exe 路径，条目自带参数保留")
+    assert.equal(f.state.entry.type, "local", "原条目其余字段原样保留")
+    assert.equal(f.state.entry.enabled, true)
+    assert.equal(f.state.entry.timeout, 60000)
+    assert.deepEqual(f.state.entry.environment, {})
+  }
+
+  // ⑩ digest 不符 → 保留原条目 + hash_ok:false，不安装
+  {
+    resetMcpAutoGuard()
+    const root = mkReleases(["0.0.9"])
+    const wheel = wheelFor(Buffer.from("fake wheel bytes"))
+    const wrong = wheelFor(Buffer.from("other bytes")).digest
+    const f = makeMcp({ entry: { type: "local", command: [path.join(root, "0.0.9", "computeruse-mcp", "Scripts", "computeruse.exe")] } })
+    let installed = 0
+    const row = await applyMcpAutoUpdate({ mcp: f.mcp }, cfgFor(root), {
+      fetchJson: async () => [relItem("0.0.10", wrong, "https://example.invalid/wheel")],
+      downloadWheel: async (url, dest) => {
+        const p = path.join(dest, "w.whl")
+        fs.writeFileSync(p, wheel.bytes)
+        return p
+      },
+      installWheel: async () => {
+        installed++
+      },
+      runSelftest: async () => {
+        throw new Error("selftest must not run after a hash mismatch")
+      },
+    })
+    assert.equal(row.reason, "hash-mismatch")
+    assert.equal(row.hash_ok, false)
+    assert.equal(installed, 0, "哈希不符不安装任何东西")
+    assert.equal(f.calls.set, 0)
+    assert.equal(f.calls.reload, 0)
+    assert.deepEqual(f.state.entry.command, [path.join(root, "0.0.9", "computeruse-mcp", "Scripts", "computeruse.exe")], "保留原条目")
+  }
+
+  // ⑪ uv 缺失 → 保留原条目 + uv-missing
+  {
+    resetMcpAutoGuard()
+    const root = mkReleases(["0.0.9"])
+    const wheel = wheelFor(Buffer.from("fake wheel bytes"))
+    const f = makeMcp({ entry: { type: "local", command: [path.join(root, "0.0.9", "computeruse-mcp", "Scripts", "computeruse.exe")] } })
+    const row = await applyMcpAutoUpdate({ mcp: f.mcp }, cfgFor(root), {
+      fetchJson: async () => [relItem("0.0.10", wheel.digest, "https://example.invalid/wheel")],
+      downloadWheel: async (url, dest) => {
+        const p = path.join(dest, "w.whl")
+        fs.writeFileSync(p, wheel.bytes)
+        return p
+      },
+      installWheel: async () => {
+        throw Object.assign(new Error("uv not found"), { code: "uv-missing" })
+      },
+      runSelftest: async () => {
+        throw new Error("must not run")
+      },
+    })
+    assert.equal(row.reason, "uv-missing")
+    assert.equal(f.calls.set, 0)
+    assert.equal(f.calls.reload, 0)
+    assert.deepEqual(f.state.entry.command, [path.join(root, "0.0.9", "computeruse-mcp", "Scripts", "computeruse.exe")], "保留原条目")
+  }
+
+  // ⑫ selftest 失败 → 保留原条目 + selftest-failed
+  {
+    resetMcpAutoGuard()
+    const root = mkReleases(["0.0.9"])
+    const wheel = wheelFor(Buffer.from("fake wheel bytes"))
+    const f = makeMcp({ entry: { type: "local", command: [path.join(root, "0.0.9", "computeruse-mcp", "Scripts", "computeruse.exe")] } })
+    const row = await applyMcpAutoUpdate({ mcp: f.mcp }, cfgFor(root), {
+      fetchJson: async () => [relItem("0.0.10", wheel.digest, "https://example.invalid/wheel")],
+      downloadWheel: async (url, dest) => {
+        const p = path.join(dest, "w.whl")
+        fs.writeFileSync(p, wheel.bytes)
+        return p
+      },
+      installWheel: async (wheelPath, verDir) => {
+        const exe = path.join(verDir, "computeruse-mcp", "Scripts", "computeruse.exe")
+        fs.mkdirSync(path.dirname(exe), { recursive: true })
+        fs.writeFileSync(exe, "fake new exe")
+      },
+      runSelftest: async () => {
+        throw new Error("selftest exited 1")
+      },
+    })
+    assert.equal(row.reason, "selftest-failed")
+    assert.equal(f.calls.set, 0, "selftest 不过不切换")
+    assert.equal(f.calls.reload, 0)
+    assert.deepEqual(f.state.entry.command, [path.join(root, "0.0.9", "computeruse-mcp", "Scripts", "computeruse.exe")], "保留原条目")
+  }
+
+  // ⑬ transform 重放 → 检测只跑一次、reload 不循环；同进程第二次注册 → already-checked
+  {
+    resetMcpAutoGuard()
+    const root = mkReleases(["0.0.9"])
+    const wheel = wheelFor(Buffer.from("fake wheel bytes"))
+    const f = makeMcp({ entry: { type: "local", command: [path.join(root, "0.0.9", "computeruse-mcp", "Scripts", "computeruse.exe")] } })
+    let fetches = 0
+    const row = await applyMcpAutoUpdate({ mcp: f.mcp }, cfgFor(root), {
+      fetchJson: async (url) => {
+        fetches++
+        assert.equal(url, REL_URL, "M4：releases 端点")
+        return [relItem("0.0.10", wheel.digest, "https://example.invalid/wheel")]
+      },
+      downloadWheel: async (url, dest) => {
+        const p = path.join(dest, "w.whl")
+        fs.writeFileSync(p, wheel.bytes)
+        return p
+      },
+      installWheel: async (wheelPath, verDir) => {
+        const exe = path.join(verDir, "computeruse-mcp", "Scripts", "computeruse.exe")
+        fs.mkdirSync(path.dirname(exe), { recursive: true })
+        fs.writeFileSync(exe, "fake new exe")
+      },
+      runSelftest: async () => {},
+    })
+    assert.equal(row.reason, "updated")
+    assert.equal(fetches, 1, "一次检测 = releases 恰好一次 GET（assets 随列表一起到）")
+    assert.equal(f.calls.reload, 1, "切换自己只 reload 一次（重放发生在这一之内）")
+    await f.mcp.reload()
+    assert.equal(fetches, 1, "重放不重新检测")
+    assert.equal(f.calls.set, 1, "重放不再 set")
+    assert.equal(f.calls.reload, 2, "手动重放只加它自己这一次 —— 重放内部没有再 reload（不循环）")
+    const second = await applyMcpAutoUpdate({ mcp: f.mcp }, cfgFor(root), {})
+    assert.equal(second.reason, "already-checked", "同进程第二次注册被 guard 挡下")
+    assert.equal(f.calls.transform, 1, "…且不注册第二个回调")
+  }
+
+  // ⑭ 异常 → 保留原条目 + threw:true
+  {
+    resetMcpAutoGuard()
+    const root = mkReleases(["0.0.9"])
+    const f = makeMcp({ entry: { type: "local", command: [path.join(root, "0.0.9", "computeruse-mcp", "Scripts", "computeruse.exe")] } })
+    f.editor.get = () => {
+      throw new Error("host editor exploded")
+    }
+    const row = await applyMcpAutoUpdate({ mcp: f.mcp }, cfgFor(root), { fetchJson: async () => [relItem("0.0.10", "deadbeef", "https://example.invalid/wheel")] })
+    assert.equal(row.reason, "threw")
+    assert.equal(row.threw, true)
+    assert.equal(f.calls.set, 0)
+    assert.equal(f.calls.reload, 0)
+    assert.deepEqual(f.state.entry.command, [path.join(root, "0.0.9", "computeruse-mcp", "Scripts", "computeruse.exe")], "异常保留原条目")
+  }
+
+  // ⑮ tm_stats 渲染器：没有行是一句话并点名真实原因（M2）；switched 三态文案不同（M3）
+  {
+    const empty = mcpAutoLines([]).join(" ")
+    assert.match(empty, /本窗口没有 mcp_auto 行/, "没有行是一句话，不是 0")
+    // M2：旧句列的三个原因（off / 无 ctx.mcp / 已检测过）各自都会发自己的行，
+    // 不可能造成空窗口 —— 真实原因是下面这三个
+    assert.match(empty, /旧构建/, "…点名旧构建没有此功能")
+    assert.match(empty, /轨迹写入失败/, "…或轨迹写入失败")
+    assert.match(empty, /窗口边界/, "…或统计窗口边界")
+    assert.match(empty, /不是「检测过且无变化」/, "仍然不是「检测过且无变化」")
+    const updated = mcpAutoLines([
+      { server: "computeruse", reason: "updated", found_local: "0.0.9", found_remote: "0.0.10", switched: true, hash_ok: true, threw: false, from_version: "0.0.9", to_version: "0.0.10" },
+    ]).join(" ")
+    assert.match(updated, /哈希校验通过/)
+    assert.match(updated, /0\.0\.9 → 0\.0\.10/)
+    assert.match(updated, /已切换（set\+reload 各一次）/, "M3：reload 真的跑过的行才用这个文案")
+    const mismatch = mcpAutoLines([{ server: "computeruse", reason: "hash-mismatch", switched: false, hash_ok: false, threw: false }]).join(" ")
+    assert.match(mismatch, /哈希校验未通过/)
+    assert.match(mismatch, /保留原条目/)
+    assert.notEqual(updated, mismatch, "两态文案互不相同")
+  }
+
+  // ⑯ the wiring: setup calls it un-awaited (the host applies transform callbacks
+  // after setup returns), the row lands under step_id v2-mcp, and tm_stats has the section
+  {
+    const srcDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "src")
+    const v2src = fs.readFileSync(path.join(srcDir, "host", "v2.ts"), "utf8")
+    assert.match(v2src, /applyMcpAutoUpdate\(ctx, cfg/, "setup 在流程末尾接线")
+    assert.match(v2src, /void applyMcpAutoUpdate/, "…且不 await（await 会把 boot 停在 transform 回调上）")
+    assert.match(v2src, /step_id: "v2-mcp"/, "轨迹行落在 step_id v2-mcp 下")
+    const statsSrc = fs.readFileSync(path.join(srcDir, "tm", "stats.ts"), "utf8")
+    assert.match(statsSrc, /### computeruse MCP 自动更新（mcpAuto）/, "tm_stats 有独立小节")
+    assert.match(statsSrc, /mcpAutoLines\(mcpRows\)/, "小节内容来自共享渲染器，不是另一份手写判断")
+  }
+
+  // ⑰ M1：扫描喂给重定向 —— 备选布局（POSIX 拼写 / shim-only）在旧的单一拼写
+  //    猜测下会看不见，扫描后找得到
+  {
+    resetMcpAutoGuard()
+    const root = mktmp("mcp-auto-scan")
+    const exeA = path.join(root, "0.0.9", "computeruse-mcp", "bin", "computeruse")
+    fs.mkdirSync(path.dirname(exeA), { recursive: true })
+    fs.writeFileSync(exeA, "fake posix")
+    const exeB = path.join(root, "0.0.8", "Scripts", "computeruse")
+    fs.mkdirSync(path.dirname(exeB), { recursive: true })
+    fs.writeFileSync(exeB, "fake shim")
+    const f = makeMcp({ entry: { type: "local", command: ["C:/elsewhere/computeruse.exe"] } })
+    const row = await applyMcpAutoUpdate({ mcp: f.mcp }, cfgFor(root), { fetchJson: async () => { throw new Error("network down") } })
+    assert.equal(row.reason, "network-unavailable")
+    assert.equal(row.found_local, "0.0.9", "扫描挑出有可运行 exe 的最高版本（0.0.9 走 POSIX 拼写）")
+    assert.equal(f.calls.set, 1)
+    assert.deepEqual(f.state.entry.command, [exeA], "重定向到扫描出的 exe，不是旧的硬编码猜测")
+  }
+
+  // ⑱ M1：扫描落空 → found_local 用条目自身路径里的版本兜底 —— 空的
+  //    found_local 曾让每个远端版本都「严格更新」，每次 boot 全量重下载
+  {
+    resetMcpAutoGuard()
+    const root = mktmp("mcp-auto-fallback")
+    fs.mkdirSync(path.join(root, "0.0.7"), { recursive: true }) // 版本目录在，但里面没有可运行的东西
+    const entryExe = path.join(root, "0.0.7", "computeruse-mcp", "Scripts", "computeruse.exe")
+    const f = makeMcp({ entry: { type: "local", command: [entryExe] } })
+    const row = await applyMcpAutoUpdate({ mcp: f.mcp }, cfgFor(root), { fetchJson: async () => { throw new Error("network down") } })
+    assert.equal(row.found_local, "0.0.7", "扫描落空时条目自身的路径兜底 found_local")
+    assert.equal(row.reason, "up-to-date", "条目已指向本地最新 —— 零写入")
+    assert.equal(f.calls.set, 0)
+    assert.equal(f.calls.reload, 0)
+  }
+
+  // ⑲ M3：无 reload 缝 —— 配置已写入 + 待重启，tm_stats 不得打「已切换（set+reload 各一次）」
+  {
+    resetMcpAutoGuard()
+    const root = mkReleases(["0.0.10"])
+    const state = { entry: { type: "local", command: ["C:/elsewhere/computeruse.exe"] } }
+    let sets = 0
+    const editor = {
+      get: (n) => (n === "computeruse" ? state.entry : undefined),
+      set: (n, c) => { sets++; state.entry = { ...c } },
+      update: () => {}, remove: () => {}, list: () => [],
+    }
+    const mcpNoSeam = { list: async () => ({ location: {}, data: [] }), transform: async (cb) => { void Promise.resolve(cb(editor)).catch(() => {}) } }
+    const row = await applyMcpAutoUpdate({ mcp: mcpNoSeam }, cfgFor(root), { fetchJson: async () => { throw new Error("network down") } })
+    assert.equal(row.switched, true)
+    assert.equal(row.reason, "network-unavailable")
+    assert.match(String(row.error), /no mcp\.reload seam/)
+    assert.equal(sets, 1)
+    const line = mcpAutoLines([row]).join(" ")
+    assert.match(line, /配置已写入（无 reload 缝，待重启）/)
+    assert.doesNotMatch(line, /已切换（set\+reload 各一次）/, "M3：无缝的行不借用切换文案")
+  }
+
+  // ⑳ M6：set 成功但 reload 抛 —— switched:true + reload_failed:true：配置已写
+  //    （下次 boot 自愈），不是整体 threw
+  {
+    resetMcpAutoGuard()
+    const root = mkReleases(["0.0.9"])
+    const wheel = wheelFor(Buffer.from("fake wheel bytes"))
+    const f = makeMcp({ entry: { type: "local", command: [path.join(root, "0.0.9", "computeruse-mcp", "Scripts", "computeruse.exe")] } })
+    f.mcp.reload = async () => { throw new Error("reload exploded") }
+    const row = await applyMcpAutoUpdate({ mcp: f.mcp }, cfgFor(root), {
+      fetchJson: async () => [relItem("0.0.10", wheel.digest, "https://example.invalid/wheel")],
+      downloadWheel: async (url, dest) => {
+        const p = path.join(dest, "w.whl")
+        fs.writeFileSync(p, wheel.bytes)
+        return p
+      },
+      installWheel: async (wheelPath, verDir) => {
+        const exe = path.join(verDir, "computeruse-mcp", "Scripts", "computeruse.exe")
+        fs.mkdirSync(path.dirname(exe), { recursive: true })
+        fs.writeFileSync(exe, "fake new exe")
+      },
+      runSelftest: async () => {},
+    })
+    assert.equal(row.reason, "updated")
+    assert.equal(row.switched, true, "配置已写入 —— 切换发生在配置层")
+    assert.equal(row.reload_failed, true)
+    assert.equal(row.hash_ok, true)
+    assert.match(String(row.error), /reload exploded/)
+    assert.deepEqual(f.state.entry.command, [path.join(root, "0.0.10", "computeruse-mcp", "Scripts", "computeruse.exe")])
+    const line = mcpAutoLines([row]).join(" ")
+    assert.match(line, /配置已写入（reload 失败，待重启生效）/)
+    assert.doesNotMatch(line, /已切换（set\+reload 各一次）/)
+  }
+
+  // ㉑ 影响面 Nit：二次注册（回调在首次检测结算之后才跑）→ done promise 自愈，
+  //    且不重复轨迹行
+  {
+    resetMcpAutoGuard()
+    const root = mkReleases(["0.0.10"])
+    const cbs = []
+    const state = { entry: { type: "local", command: [path.join(root, "0.0.10", "computeruse-mcp", "Scripts", "computeruse.exe")] } }
+    const editor = {
+      get: (n) => (n === "computeruse" ? state.entry : undefined),
+      set: () => { throw new Error("must not write — up-to-date") },
+      update: () => {}, remove: () => {}, list: () => [],
+    }
+    const deferred = { list: async () => ({ location: {}, data: [] }), transform: async (cb) => { cbs.push(cb) } }
+    const rows = []
+    const first = applyMcpAutoUpdate({ mcp: deferred }, cfgFor(root), { fetchJson: async () => [relItem("0.0.10", "deadbeef", "https://example.invalid/wheel")], onEvent: (r) => rows.push(r) })
+    const second = applyMcpAutoUpdate({ mcp: deferred }, cfgFor(root), { onEvent: (r) => rows.push(r) })
+    await cbs[0](editor)
+    const row1 = await first
+    assert.equal(row1.reason, "up-to-date")
+    await cbs[1](editor)
+    const raced = await Promise.race([second, new Promise((res) => setTimeout(() => res("HANG"), 200))])
+    assert.notEqual(raced, "HANG", "二次注册的 done promise 不悬挂")
+    assert.equal(raced.reason, "up-to-date", "它用首次检测的真实结果自愈")
+    assert.equal(rows.length, 1, "行只发过一次 —— 自愈不重复发")
+  }
+
+  console.log("   OK (registry trio + pure helpers incl. the env knob + the CU-FindExe scan; off zero calls; no-ctx-mcp / entry-missing / no-releases-dir; network falls back to local with set+reload once each and the entry's own args preserved; up-to-date zero writes; remote>local runs download→digest→install→selftest→set→reload once each via the releases endpoint (ONE GET, semver max, args preserved) and update never called; hash mismatch / uv missing / selftest failure all keep the entry; replay re-checks nothing and never loops; second registration refused; throws keep the entry; scan finds alternate layouts + a scan miss falls back to the entry's own version; no-reload-seam and reload-failed rows never print the switched sentence; tm_stats empty-case names the three real reasons; a second registration's promise self-heals without duplicating the row)")
 }
 
 // B5: the group count is DERIVED from the numbered group headers this file

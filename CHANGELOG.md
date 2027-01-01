@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning is semver (the 1.4.x train shipped under working labels; the
 registry saw 1.5.0 as the install-script fix release).
 
+## [Unreleased] - 2027-01-01
+
+### Added
+
+- **computeruse MCP 自动更新（插件侧 · `mcpAuto`）**（`src/host/v2-mcp.ts`，接线于 `src/host/v2.ts` setup 末尾）：已安装的 computeruse MCP 不再落后于最新发布——每次宿主启动（每进程一次）查 GitHub `releases`（一次 GET，newest-first）里最高的 `computeruse-v` release → 取它的资产 `computeruse_mcp-<ver>-py3-none-any.whl` 的 sha256 `digest` → 下载并**比对 digest** → `uv tool install --force`（与安装器同一 `UV_TOOL_DIR`/`UV_TOOL_BIN_DIR` 布局）→ 新 exe 由与安装器 `CU-FindExe` 相同的扫描定位（子目录优先、三种拼写；扫描落空时用条目自身路径里的版本兜底）且 `--selftest` 必须退出 0 → 经 `ctx.mcp` 的 `editor.set` 把 `command` 改指新路径（条目自带的参数保留）并 `reload()` 一次（实测 2.7.0：`set`+`get` 可靠、`update` 不生效故从不调用；实测：旧进程退出，新进程接管未在真实宿主验证；set 成功而 reload 抛 = `switched:true` + `reload_failed:true`，不是整体 `threw`）。任何失败面（digest 不符 / uv 缺失 / selftest 失败 / 安装失败 / 异常）都**保留原条目**；网络失败回落本地最新；远端==本地且条目已对则零写入。新配置键 `mcpAuto`（默认 `on`）/ `mcpAutoServerName`（默认 `computeruse`）/ `mcpReleasesDir`（默认空 = 自动：先读 env `TEAMMODE_CU_RELEASE_DIR`——安装器同名旋钮，再平台默认），注册表 59 → 62。轨迹行 `{tool:"host", step_id:"v2-mcp", event:"mcp_auto", …}`，`tm_stats` 新增「computeruse MCP 自动更新」小节（无行时点名三个真实原因：旧构建没有此功能 / 轨迹写入失败 / 统计窗口边界，不是 0）。默认实现只用 node `https`/`child_process`，**零新依赖**；`deps` 可注入 fetchJson/downloadWheel/installWheel/runSelftest/now。测试：`test-v2-adapter.mjs` group 48（21 例：注册表/纯函数/env 旋钮优先/扫描备选布局/扫描落空兜底/off 零调用/无缝/缺条目/无目录/网络回落/最新零写入/完整升级（releases 单 GET）/哈希不符/uv 缺失/selftest 失败/reload 失败文案/重放不循环/异常保留/二次注册自愈/渲染器/接线锚）。文档：`docs/computer-use.md` 新小节「Auto-update / mcpAuto」、`AGENTS.md`、README 双语对与安装文档的 59→62 口径同步。
+
 ## [computer-use 0.0.10] - 2027-01-01
 
 ### Added

@@ -410,6 +410,40 @@ Installs made by the OLD layout still sit in uv's own tool dir (`uv tool dir` �
 `computeruse-mcp`); `uv tool uninstall computeruse-mcp` clears that one, and the next install
 writes a versioned directory in its place.
 
+## Auto-update / 自动更新（插件侧 · `mcpAuto`）
+
+安装器负责「装某一个钉住的版本」；这一节是插件侧的补充——让**已装好**的 computeruse MCP 不
+落后于最新发布。它不替代安装器：安装器拥有钉住的 wheel 哈希与配置写入，自动更新只把条目跟到
+最新的 `computeruse-v` 标签。
+
+**键**（`team-mode.jsonc` 注册表，均非红线，项目层可设）：
+
+| key | default | meaning |
+|---|---|---|
+| `mcpAuto` | `"on"` | `on` = 每次宿主启动检测一次；`off` = 完全不检测（用户出口） |
+| `mcpAutoServerName` | `"computeruse"` | 管理的 MCP server 名（`mcp.<name>` / `mcp.servers.<name>` 条目） |
+| `mcpReleasesDir` | `""` | releases 目录；非空即优先；空 = 自动（先读 env `TEAMMODE_CU_RELEASE_DIR`——安装器 `CU-ReleasesRoot` 同名旋钮；再平台默认：win32 `%LOCALAPPDATA%\te-river\computeruse\releases`；POSIX `${XDG_DATA_HOME:-~/.local/share}/te-river/computeruse/releases`） |
+
+**流程**（`src/host/v2-mcp.ts`，每进程只检测一次；`ctx.mcp.reload()` 重放 transform 回调时不重跑、
+不循环）：查 GitHub `releases`（一次 GET，newest-first）里最高的 `computeruse-v` release → 取它的
+资产 `computeruse_mcp-<ver>-py3-none-any.whl` 的 `digest`（sha256）与下载地址 → 下载 → **sha256 与
+digest 比对** → `uv tool install --force`（`UV_TOOL_DIR`/`UV_TOOL_BIN_DIR` 与安装器同一布局）→
+新 exe 由与安装器 `CU-FindExe` 相同的扫描定位（子目录优先、三种拼写），`--selftest` 必须退出 0 →
+经 `ctx.mcp` 的 `editor.set` 把 `command` 改指新路径（条目自带的参数保留）并
+`reload()` 一次（实测：旧进程退出；新进程接管未在真实宿主验证）。
+
+**分支与失败语义**（每一条都保留原条目在跑的版本，且每个分支在轨迹里都有自己的名字）：网络失败/超时 → 目标回落
+本地最新；远端==本地且条目已指向本地最新 → 零写入（`up-to-date`）；digest 不符（`hash-mismatch`）、
+uv 不在 PATH（`uv-missing`）、selftest 失败（`selftest-failed`）、安装失败（`install-failed`）、
+任何异常（`threw`）→ 保留原条目，一个配置字节都不改。
+
+**信任锚**是 GitHub Release 资产的 `digest`：下载件哈希对不上就什么都不装——与安装器
+「先校验再安装」同一条纪律。**可观测**：每次检测写一行轨迹 `{tool:"host", step_id:"v2-mcp",
+event:"mcp_auto", server, found_remote, found_local, switched, reload_failed?, reason, hash_ok, threw,
+target_version, from_version, to_version}`；`tm_stats` 有「computeruse MCP 自动更新」小节，
+没有行时点名三个真实原因（旧构建没有此功能 / 轨迹写入失败 / 行落在统计窗口边界之外），
+不是「检测过且无变化」，当然也不是 0。
+
 ---
 
 ## Budgets / 预算与回收旋钮（**历史：随 computer-use 0.0.7 引入；0.0.8 起仍有效**）

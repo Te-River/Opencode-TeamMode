@@ -163,6 +163,12 @@ export interface TmConfig {
   hostNamespaceGate: "on" | "off"
   /** 会话内 CLI 拦截（宿主 shell create.before）；`off` = 完全不注册该钩子。 */
   nestedCliGuard: "on" | "off"
+  /** computeruse MCP 自动更新（on/off）。 */
+  mcpAuto: "on" | "off"
+  /** 自动更新管理的 MCP server 名。 */
+  mcpAutoServerName: string
+  /** computeruse releases 目录；"" = 按平台自动。 */
+  mcpReleasesDir: string
 }
 
 /** The registry's defaults, keyed by canonical key.  Derived from
