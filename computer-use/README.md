@@ -1,24 +1,31 @@
 # computeruse — 计算机使用 MCP 服务器
 
-一个独立的 Python 子包，向 OpenCode 宿主的 MCP 通道提供 **16 个工具**：会话起止 `start` / `stop`，UI 观测 `inspect`（UIA 无障碍树）、元素动作 `click_element` / `set_value`，外加截图、点击、输入文本、按键、滚轮、拖拽、列窗口、聚焦窗口、移动指针、等待、状态。除 `start` / `stop` 外的工具**必须在 `start` 之后调用**（见「会话括号」一节）。
+一个独立的 Python 子包，向 OpenCode 宿主的 MCP 通道提供 **17 个工具**：会话起止 `start` / `stop`，UI 观测 `inspect`（UIA 无障碍树）、元素动作 `click_element` / `set_value`、受控短批 `act`，外加截图、点击、输入文本、按键、滚轮、拖拽、列窗口、聚焦窗口、移动指针、等待、状态。除 `start` / `stop` 外的工具**必须在 `start` 之后调用**（见「会话括号」一节）。
 
 ```
 computer-use/
   pyproject.toml            包名 computeruse-mcp，入口 computeruse = computeruse.cli:main；依赖 mss / Pillow / comtypes>=1.4,<2
-  src/computeruse/server.py MCP stdio 服务；16 个工具的 schema 与分发；唯一的返回组装点
+  src/computeruse/server.py MCP stdio 服务；17 个工具的 schema 与分发；唯一的返回组装点
   src/computeruse/dpi.py    进程级 PER_MONITOR_AWARE_V2，必须在首次抓屏前执行
   src/computeruse/capture.py mss 抓屏；虚拟屏幕矩形（原点可为负）；sha1 对 raw 字节算；coord_space 基准表
   src/computeruse/capture_backend.py 窗口捕获后端：screen-crop 遮挡检测 / print-window（PrintWindow，1500ms worker 超时）
-  src/computeruse/diff.py   changed_pixels_pct + 噪声地板 + verdict
+  src/computeruse/diff.py   changed_pixels_pct + 噪声地板 + verdict + changed_regions
   src/computeruse/input.py  ctypes SendInput；绝对坐标归一化；焦点/窗口探测
+  src/computeruse/native_input.py  物理输入监听（WH_KEYBOARD_LL/WH_MOUSE_LL）、礼让策略、确认热键 F9/F8、应用允许/拒绝名单
   src/computeruse/safety.py 动作预算、急停热键、保留热键、终端目标、完整性级别与安全桌面探测
   src/computeruse/session.py 会话状态机：start/stop 括号、租约、空闲/寿命超时、execution_mode
   src/computeruse/uia.py    UIA 树读取（inspect）与 ref 解析 / Pattern 动作（comtypes 静态接口，STA worker；缺 comtypes 或非 Windows 时降级 uia_available:false）
-  src/computeruse/audit.py  actions.jsonl + 前后帧 + TTL 清扫 + 按会话分目录
+  src/computeruse/postcondition.py expect_after 后置条件求值（审计安全的证据）
+  src/computeruse/risk.py   服务端风险分级（sensitive / consequential / reversible）与确认矩阵
+  src/computeruse/confirmation.py 物理确认的绑定摘要与 banner 文案（纯函数）
+  src/computeruse/winevent.py      wait 的事件驱动唤醒（SetWinEventHook，150ms 轮询兜底）
+  src/computeruse/audit.py  actions.jsonl + 前后帧/无损帧 + TTL 清扫 + 按会话分目录
   src/computeruse/indicator.py 桌面操作指示器：整屏连续波光切片、任务栏染色、截图排除
-  src/computeruse/cli.py    --budget（默认 0 = 不限）/ --shared / --audit-ttl-days / --audit-dir / --selftest / --filter-probe / --indicator*
+  src/computeruse/cli.py    --budget（默认 0 = 不限）/ --shared / --fast / --audit-ttl-days / --audit-dir / --selftest / --filter-probe / --indicator*
   scripts/build-wheel.ps1   发版用：uv build + 打印 wheel 的 sha256
-  tests/                    单测（diff / 坐标 / 预算 / 审计 / UIA / 捕获后端 / 工具面与 JSON-RPC），外加两条真实窗口回归：记事本打字、以及"窗口标题不得落盘"。只有真实窗口那条需要前台窗口——抢不到就 skip，且点击注入被打桩，不动用户鼠标
+  scripts/replay.py         确定性回放：无损行逐项复算 / 日常 JPEG 行纯函数确定性（exit 0/1/2）
+  eval/README.md            P5 评测任务集 = Windows VM 人工验收单（无评测代码）
+  tests/                    单测（diff / 坐标 / 预算 / 审计 / UIA / 捕获后端 / 礼让 / act / 风险确认 / 回放 / 工具面与 JSON-RPC），外加两条真实窗口回归：记事本打字、以及"窗口标题不得落盘"。只有真实窗口那条需要前台窗口——抢不到就 skip，且点击注入被打桩，不动用户鼠标
 ```
 
 服务器名是 **`computeruse`**（单个小写 token，无分隔符），因此宿主清洗后的动作名结构稳定为 `computeruse_<tool>`。名字里再带分隔符会让 `<server>_<tool>` 出现双重分隔的歧义拼写，而 deny 一旦拼错就是**静默失配**。
@@ -38,9 +45,9 @@ computer-use/
 | `--budget <int>` 必须被接受，默认 **0 = 不限**（旧的 200 硬顶已去掉），`--help` 里要说明 | `cli.build_parser()`；`--budget` 直达 `safety.ActionBudget` | 子进程 `--budget 7` 后 `control_status.budget.limit == 7`；不传则 `limit == 0` 且 `control_status.budget.unlimited == true` |
 | **未知参数明确报错退出**，不得静默吞掉 | argparse 默认行为：`unrecognized arguments: …` 写 **stderr**，`exit 2`，stdout 零字节 | 拼错一个开关却"看起来装好了"是这条契约专门要防的失败形状，所以选报错而不是忽略 |
 | **stdio 上只有 JSON-RPC** | `main()` 先取走真正的 stdout buffer，再把 `sys.stdout` 指向 stderr，**然后**才 `server.start()`；所有日志写 stderr，payload 落审计目录 | 一行 unparsable 就会让宿主断连；测试断言 stdout 每行都能 `json.loads`、且不含日志前缀 `[computeruse]` |
-| `tools/list` 第一次调用就要正确 | `TOOL_SPECS` 是静态表，不依赖任何初始化 | 宿主启动即调用 `tools/list`；测试断言 16 个名字的顺序 |
+| `tools/list` 第一次调用就要正确 | `TOOL_SPECS` 是静态表，不依赖任何初始化 | 宿主启动即调用 `tools/list`；测试断言 17 个名字的顺序 |
 
-其余可调开关：`--shared`（= `CU_SHARED=1`，跳过跨进程控制器租约）、`--audit-ttl-days <int>`（默认 7）、`--audit-dir <path>`、`--selftest`、`--capture-probe`、`--json`、`--version`、`--indicator auto|on|off`、`--indicator-sound both|start|off`、`--indicator-probe`、`--indicator-preview`、`--filter-probe`（仅与 `--selftest` 合用）。
+其余可调开关：`--shared`（= `CU_SHARED=1`，跳过跨进程控制器租约）、`--fast`（复用上一次 after 帧作基线，见 P4 一节）、`--audit-ttl-days <int>`（默认 7）、`--audit-dir <path>`、`--selftest`、`--capture-probe`、`--json`、`--version`、`--indicator auto|on|off`、`--indicator-sound both|start|off`、`--indicator-probe`、`--indicator-preview`、`--filter-probe`（仅与 `--selftest` 合用）。
 `--help` / `--version` / `--selftest` 是**人/安装器**用的模式，它们退回到普通 stdout 然后退出，不进入服务模式。
 
 ## 会话括号：`start` / `stop`（强制前置）
@@ -52,11 +59,12 @@ computer-use/
 | `start` | lifecycle | `label`（可选，1..80） | 幂等：已 ACTIVE 时返回 `already_active:true`。**不接受 `window`**。回复含 `session_seq` / `role` / `filter` / `execution_mode` / `session` / `budget` / `audit` / `warnings` |
 | `stop` | lifecycle | `reason: "done"\|"abort"\|"need_human"`（默认 `done`） | 幂等、**永远可调**（不受会话 / 急停 / 预算门禁）；撤掉会话滤镜、释放控制器租约、**释放仍按住的键与鼠标键（KEYUP / mouse-up）**；`need_human` 用于 2FA / CAPTCHA / 口令 / 登录交还给人 |
 | `screenshot` `list_windows` `wait` `control_status` `inspect` | 只读（5） | 见 `docs/computer-use.md` | 不计预算；`inspect` 是 UIA 树的唯一读入口（不聚焦）；部分工具 `window` 语义见下节 |
-| `click` `type_text` `key` `scroll` `drag` `focus_window` `move` `click_element` `set_value` | 变动（9） | 同上 + 可选 `dry_run: true` | 计预算（设了上限时）；`dry_run` 走完整预检并返回 `would_do`，不注入、不聚焦、不扣预算、不抓后帧。`click_element` / `set_value` 的 `window:` 只校验 ref 属于这个窗口（不匹配 → `target-mismatch`），**不聚焦** |
+| `click` `type_text` `key` `scroll` `drag` `focus_window` `move` `click_element` `set_value` | 变动（9） | 同上 + 可选 `dry_run: true` + 可选 `expect_after` | 计预算（设了上限时）；`dry_run` 走完整预检并返回 `would_do`，不注入、不聚焦、不扣预算、不抓后帧。`click_element` / `set_value` 的 `window:` 只校验 ref 属于这个窗口（不匹配 → `target-mismatch`），**不聚焦** |
+| `act` | 复合（1） | `steps`（1..16 个 `{tool,args}`）、`include_image`（默认 true）、`max_width`（1280） | 顺序短批；子工具 `click` `click_element` `type_text` `key` `scroll` `set_value` `focus_window` `move` `wait`（批内 `wait` 只允许 `ms<=2000`）；**禁嵌套 `act`、禁 `dry_run`、顶层无 `window`/`dry_run`/`expect_after`**；静态错整批零动作；`act` 自身不扣预算 |
 
 契约要点：
 
-- `start` / `stop` **不接受 `window`**（只有只读 / 变动工具接受）。
+- `start` / `stop` / `act` **不接受 `window`**（只读 / 变动工具接受；`act` 在子步里带）。
 - 状态机 `IDLE → STARTING → ACTIVE → STOPPING → IDLE`；`session_seq` 每次成功 `start` 自增。
 - 空闲超时 `CU_SESSION_IDLE_S`（默认 300 s，任何工具调用都刷新活动）、最长寿命 `CU_SESSION_MAX_S`（默认 0 = 不设）到期自动收尾，等同 `stop`。
 - 跨进程控制器租约：另一进程已持有时，本进程以 `observer` 身份 `start`（只读工具与 `dry_run` 可用，变动调用 `refused:"controller-busy"`，`observer` 不开会话滤镜）。`--shared` 或 `CU_SHARED=1` 跳过这把租约，`warnings` 如实写明。
@@ -73,6 +81,15 @@ computer-use/
 | `CU_EXECUTION_MODE` | `coexist` | 目前只有 `coexist` 生效；其他值在 `warnings` / `fallback_applied` 写明回落 |
 | `CU_ALLOW_TERMINAL_TYPING` | `0` | `1` = 允许 `type_text` / `key` 打向前台终端（默认 `refused:"sensitive-target"`） |
 | `CU_IMAGE_BUDGET_BYTES` | `16 MiB` | **每个 `start()` 会话**的附图字节预算（旧的是每进程 4 MiB）；`0` = 不限；每次 `start()` 重置计数 |
+| `CU_HUMAN_YIELD` | `1` | 物理输入礼让门开关；`0` 不装 LL 钩子（但 `CU_CONFIRM_RISK=1` 仍会装） |
+| `CU_HUMAN_YIELD_MS` | `250` | 人类物理输入后多久内视为忙碌（礼让） |
+| `CU_YIELD_MAX_WAIT_MS` | `1500` | 忙碌时最多等多久，仍忙 → `refused:"user-input-busy"` |
+| `CU_RESTORE_CURSOR` | `0` | `1` = `click`/`drag` 后恢复原光标位置（`cursor_restored`） |
+| `CU_APP_ALLOWLIST` / `CU_APP_DENYLIST` | 空 | 进程名名单；拒绝时 `sensitive-target` + `detail.reason:"app-not-allowed"`（非空 allowlist 对未知进程 fail-closed；denylist 优先） |
+| `CU_CONFIRM_RISK` | `0` | `1` = consequential 风险动作需人类物理确认（`Ctrl+Alt+Shift+F9` 批准 / `F8` 拒绝）；`0` = 执行并标 `confirmation:"not-required-by-config"` |
+| `CU_CONFIRM_TIMEOUT_S` | `15` | 确认等待秒数，硬钳 3..45 |
+| `CU_RISK_PATTERNS` | 空 | 额外风险词正则（逗号/换行分隔）；非法正则 → fail-closed 为 `consequential` |
+| `CU_REPLAY_LOSSLESS` | `0` | `1` = 每动作写全分辨率无损 PNG 证据帧（`lossless` 块），不再写 960 JPEG 帧；评测/调试用 |
 
 ### 迁移：旧脚本要加首尾两行（breaking）
 
@@ -155,12 +172,67 @@ UIA 通过 `comtypes>=1.4,<2`（纯 Python；静态接口）在专用 STA worker
 
 目标窗口截图的回复可带 `capture_backend` / `occlusion_free` / `target_visible` / `occluded_fraction` / `occluded_by` / `pixel_evidence_valid`。`screen-crop` 下只要不是「可见且无遮挡」，`_mutate` 的 verdict 一律 **`capture-contaminated`** + `capture_reason`：`"occluded-target-window"`（被更高 Z 序窗挡住）/ `"occlusion-unknown"`（无法判定）/ `"target-not-visible"`（隐藏或最小化），且 `pixel_evidence_valid:false`；只有无遮挡且帧干净才给 `changed` / `no-observable-change`。`print-window` 拿到窗口自身内容时 `pixel_evidence_valid:true`。`inspect` 附影像时同样带这些字段，并可能标 `capture_contaminated`。
 
+## 物理输入礼让（P1.5）
+
+专用线程装 `WH_KEYBOARD_LL` + `WH_MOUSE_LL`，**只有物理事件算人类输入**（自己的 `SendInput` 带 `LLKHF_INJECTED` / `LLKHF_LOWER_IL_INJECTED` / `LLMHF_INJECTED`，忽略）；`GetLastInputInfo` 不是门禁（它会被 `SendInput` 刷新），只作 `control_status.human_yield.system_idle_ms` 的参考读数。
+
+- **礼让门**（用于 SendInput 动作——含 `click_element` 的 `method:"point"` 与 `move`；原生 UIA pattern 与 `set_value` 走 `yield_gate=False`）：人类在 `CU_HUMAN_YIELD_MS`（250ms）内动过键盘或正按着鼠标键 → 最多等 `CU_YIELD_MAX_WAIT_MS`（1500ms，可被 `stop()` 打断），仍忙 → **`refused:"user-input-busy"`**（`detail.human_yield.reason` = `buttons-down` / `recent-input`）。
+- **动作中断**：分段 `type_text` / `key` repeat / `drag` 途中遇到物理输入或 `stop()` 立即停 → `interrupted:"user-input"` 或 `"stop"`、`ok:false`，并带 `chars_sent_before_interrupt` / `keys_sent_before_interrupt` / `steps_sent_before_interrupt`（审计记 `chars_sent` / `keys_sent` / `steps_sent`、`interrupted`）。
+- **光标礼让**：`click` / `drag` 回 `cursor_before` / `cursor_after` / `cursor_restored`；只有人类设 `CU_RESTORE_CURSOR=1` 才会恢复。
+- **应用名单**：`CU_APP_ALLOWLIST` / `CU_APP_DENYLIST`（进程名）命中拒绝 → `refused:"sensitive-target"` + `detail.reason:"app-not-allowed"`（非空 allowlist 对未知进程 fail-closed；denylist 优先）。
+- **`control_status.human_yield`**：`armed` / `hook_armed` / `last_physical_input_age_ms` / `physical_buttons_down` / `enabled` / `yield_ms` / `max_wait_ms` / `restore_cursor` / `waits` / `total_waited_ms` / `busy_refusals` / `system_idle_ms` / `note`（+ `error`）。钩子线程起不来时降级为焦点/目标门禁，回复带 `warnings:["human-yield hook unavailable"]`。
+- `CU_HUMAN_YIELD=0` 不装 LL 钩子——**除非 `CU_CONFIRM_RISK=1`**（物确认仍要同一把键盘钩子）。
+
+## 后置条件 `expect_after` 与 `changed_regions`（P2-1）
+
+- **`expect_after`**（9 个 MUTATING 工具的可选参数）：四键 `window_title_contains` / `foreground_title_contains` / `element_exists{role?,name?,ref?}` / `element_value{ref,equals}`。回复带 `postcondition: pass|fail|unknown` + `checks:[{name, ok, evidence}]`；未传 → `postcondition:"n/a"`、`checks:[]`（没检查不能长得像检查过）。任一 false → `fail`；全 true 且非空 → `pass`；否则 `unknown`——IsPassword / UIA 不可用 / 未知 ref / 搜索截断 / 读不到值都是 `unknown`，永不 `pass`。`equals` 只在内存比对，证据与审计只记 `equals_len` / `equals_sha1_8`，不记字符串也不记实时值。
+- **`changed_regions`**：仅当 `pixel_evidence_valid` 时给——16×16 网格 top-k（≤5）的 `{rect, changed_pct}`，`rect` 是**帧内像素坐标**；像素证据无效时为 `null`。
+- 审计行带 `postcondition` / `checks` / `changed_regions`；`args_echo.expect_after` 脱敏。`dry_run` 的 `would_do.expect_after = {present, keys, evaluated:false}`。
+- Invoke 的 `postcondition=fail` 会带 hint：动作可能异步生效，先 wait/复核或 `inspect`，别盲重试。
+
+## `act`：受控短批（P2-A；工具面共 17）
+
+- `act(steps[≤16, {tool,args}], include_image=true, max_width=1280)`。子工具白名单：`click` `click_element` `type_text` `key` `scroll` `focus_window` `move` `wait`；批内 `wait` 只允许 `ms<=2000`（禁 `window`/`timeout_ms`/`foreground`）；禁嵌套 `act`、禁 `dry_run`；顶层无 `window` / `dry_run` / `expect_after`（子步按各自 schema 校验，所以变动子步可带自己的 `window` / `expect_after`）。
+- **静态错整批零动作**：任一步非法 → ToolFailure 指明第 N 步（`act step N (tool): …`），不写审计（保留热键的 `key` 也一样）。
+- 每个执行步走完整门禁与预算；**首错即停**：`error` / `refused:<code>` / `interrupted:user-input|stop` / `postcondition-fail` / `session-stopped` / `batch-time-budget`（每批 45s 墙钟上限）——其余步骤 `skipped`，`skipped_reason: "not-executed: earlier step stopped (<reason>)"`，所以 `results` 恒与输入等长。步项：`{index, tool, status: ok|refused|error|skipped, result}`。
+- 顶层：`ok`（= `completed`）、`completed`、`stopped_at`、`stop_reason`、`total_steps`、`executed_steps`、`skipped_steps`、`results`、`batch_id`、`screenshot`、`duration_ms`、`budget`、`audit`、`hint`。批后拍一张截图（`include_image` 默认 **true**，走去重与附图预算；路径与 `coord_map` 总会返回）；`session-stopped` 时跳过尾部截图（`screenshot:{ok:false, skipped:"session-stopped"}`）。
+- 审计：子步行带 `batch_id` + `step_index`；整批写一行 `action:"act"` 汇总（计数 / `stop_reason` / 步工具名）。`act` 自身不扣预算（子步各自扣）；16 步上限是每批上限，不是任务总上限。
+
+## 风险分级与物理确认（P3-1 / P3-2）
+
+**服务端风险分级**（模型不能自报）：`CU_CONFIRM_RISK`(0)、`CU_CONFIRM_TIMEOUT_S`(15，硬钳 3..45)、`CU_RISK_PATTERNS`（非法正则 → fail-closed 为 `consequential`，reason `risk-patterns-invalid-fallback-consequential`）。
+
+| risk | 内容 | 矩阵 |
+|---|---|---|
+| `sensitive` | 终端 typing 未开 `CU_ALLOW_TERMINAL_TYPING=1`（`terminal-input`）、提权（`elevation`）、安全桌面（`secure-desktop`）、IsPassword/密码管理器（`password-field` / `password-manager`）、登录凭据窗的 `type_text`/`key`（`login-credential`）、原生 CAPTCHA（`captcha`）、`CU_APP_DENYLIST`（`app-denylist`） | **永远硬拒**——人类确认也解不开 |
+| `consequential` | 风险名/ID（`consequential-pattern`）、敏感输入字段（`sensitive-input-field`）、同意协议（`agreement-or-consent`）、验证码提交（`captcha-submit`）、回收站/跨进程拖拽（`recycle-bin-drop` / `cross-process-drag`）、`CU_RISK_PATTERNS`（`risk-patterns`）、分类异常（`classification-error-fallback-consequential`） | `CU_CONFIRM_RISK=0`：执行并标 `risk:"consequential", confirmation:"not-required-by-config"`；`=1`：阻塞等物理确认 |
+| `reversible` | 其余一切 | 零摩擦正常执行 |
+
+信封/审计新增 `risk` / `risk_reason` / `confirmation_required` / `confirmation`；`control_status.confirmation`（`confirm_risk` / `confirm_timeout_s` / `confirm_armed` / `risk_patterns_error_count` / `note`）。`dry_run` 的 `would_do` 新增 `target` / `capture_xy` / `delivery` / `risk` / `confirmation_required` / `confirmation` / `would_refuse` / `would_wait_confirmation`（`preflight.risk` / `preflight.would_refuse`）。
+
+**物理确认**：`CU_CONFIRM_RISK=1` 时 consequential 步阻塞等人类按 **`Ctrl+Alt+Shift+F9`（批准）** 或 **`Ctrl+Alt+Shift+F8`（拒绝）**——在既有 `WH_KEYBOARD_LL` 钩子线程上检测，**只认物理键**（过滤 `LLKHF_INJECTED`，修饰键用 `GetAsyncKeyState` 复核；不用 `RegisterHotKey`，不会有 err=1409 冲突）。拒绝码：`confirmation-timeout` / `confirmation-denied` / `confirmation-unavailable`（钩子未武装）/ `confirmation-stale`（`detail` 说明快照为何失效：`session-stopped` / `session-not-started` / `session-seq-changed` / `target-window-gone` / `target-changed` / `binding-mismatch` / `ref-gone` 等）。`binding_sha256`（action + 完整 args + 目标 hwnd + ref/`expect_tree_sha1` + `session_seq`）**只在内存**，批准后执行前再复核；**确认发生在 `window:` 聚焦之前**（确认失败不动焦点）；50ms 等待循环可被 `stop()`（→ `confirmation-stale`）或急停（→ `user-took-control`）打断。banner 显示待确认摘要（含全称热键，绝不含正文；`type_text`/`set_value` 只显示「输入/写入 N 字符文本」）并响 `CU_INDICATOR_SOUND`；批准后信封/审计带 `confirmation:"approved"`。
+
+## `--fast`、事件等待、租约与取消（P4）
+
+- **`--fast`**（默认 off）：只有全部采集条件不变才复用上一次动作的**内存 after 帧**作 before 基线——`capture_backend` / `rect` / `display` / `virtual_screen` / `dpi` / `filter_version` / `desktop_id` / `indicator.capture_mode` / `session_seq`、且上一帧 clean、保留原始帧、age < **2 s**。回复/审计带 `fast_reused`；复用行的 `baseline_pct` 口径是 **after vs 一次现场噪声帧**（不是 first vs before），噪声地板仍现场测。
+- **`wait` 事件驱动**：`wait(window)` 用 `SetWinEventHook`（foreground/create/show，OUTOFCONTEXT）+ 150ms 轮询兜底；回复 `wake:"event"|"poll"`、`events`。`wait(ms)` 与 `wait(window)` 都能被 `stop()` 打断（`interrupted:true`）。
+- `control_status` 新增 `lease`（`held` / `observer` / `shared` / `recovered_from_crash` / `mutex.name_sha256_12` / `note`）、`fast`、`wait_events`、`replay`。
+- `--shared` / `CU_SHARED=1` 在 `start.warnings` 明确警示（控制器互斥体被绕过：并发实例可能交错动作、污染像素 verdict 证据）；`observer` 保留互斥体句柄，`WAIT_ABANDONED` 崩溃接管仍可观察（`recovered_from_crash`）。
+- `settle_ms` 被 `stop()` 截断 → `settle_interrupted:true` + `capture-contaminated`；`interrupted` 区分 `"stop"` 与 `"user-input"`。
+
+## 无损回放与评测任务集（P5-1）
+
+- **`CU_REPLAY_LOSSLESS=1`**（默认 0）：`_mutate` 写全分辨率无损 PNG `frames/<seq6>-first.png` / `-before.png` / `-after.png`（`--fast` 复用行另写 `-noise.png`），审计行带 `lossless{first,before,after[,noise]:{path, raw_bgra_sha1, size}, baseline_source}` 与 `baseline_source`——该模式**不再写 960 px JPEG 证据帧**。代价：每动作 3–4 张全分辨率 PNG（磁盘 + 隐私），评测/调试用；写不全报 `lossless_incomplete`（绝不假装半个 `lossless` 块可验）。
+- **`python scripts/replay.py <run_dir | actions.jsonl> [--json]`**（退出 0 通过 / 1 失败 / 2 用法或路径错）：无损行从 PNG 逐项复算，必须与审计行 100% 一致（BGRA sha1、`baseline_pct`、`noise_floor_pct`、`changed_pixels_pct`、`verdict`、`clean` / `capture_contaminated` 一致性）；日常 JPEG 行只硬性钉「纯函数重复跑两次一致」，JPEG 重算 verdict 一致率仅作参考。
+- 审计行新增 `clean`（动作/截图/inspect 行）与 `session_seq`（所有行）；`control_status.replay = {lossless, frames_written, failures}`。
+- `computer-use/eval/README.md` 把 P5 评测任务集定义为 **Windows VM 人工验收单**；本包不在这里伪装评测代码。
+
 ## 安全层（宿主给不了，只能活在这里）
 
-- **动作预算**：默认 **0 = 不限**（`--budget`；旧的 200 硬顶已去掉）。只统计 **9 个变动工具**（`click` / `type_text` / `key` / `scroll` / `drag` / `focus_window` / `move` / `click_element` / `set_value`）；5 个只读工具（`screenshot` / `list_windows` / `wait` / `control_status` / `inspect`）与 `start` / `stop` 不计。计数在**注入前**自增；设了上限并用满即耗尽态，后续每个变动工具返回 `refused:"budget-exhausted"`，只读工具仍可用。**没有 reset 参数**——预算的意义就是"人类要回来一次"。恢复只能重启服务器或改 `--budget` 后重跑安装器。
-  - 顺序刻意的：所有拒绝（会话未开 / 急停 / 安全桌面 / 提权 / 焦点 / 保留热键 / 终端目标 / 元素 stale·disabled·occluded·offscreen / ref 与 window 不符）都在扣预算**之前**判定，所以一次被拒不是一次消费；`dry_run` 也不扣。
-- **审计轨**：`%LOCALAPPDATA%\te-river\computeruse\audit\<yyyy-mm-dd>\<pid>-<sid8>\s<session_seq:06d>\`（`s000000` 是会话外的行；`start` 进会话目录、`stop` 轮转回去，旧的两级 `<day>/<sid>` 仍能被识别与清扫）。`actions.jsonl` **一行一动作**：9 个变动工具 + `screenshot` + `inspect` 摘要行；被拒绝的调用也写一行（`action_id: null`）；`control_status` / `list_windows` / `wait` 不写（它们只读状态），`start` / `stop` 各写一行 `session-start` / `session-stop`，`dry_run` 写一行（`dry_run: true`）。`action_id` 为**每会话 6 位** `a000001` 起；每行另带进程级单调、跨会话不重置的 `global_seq`。另有 `frames/`（变动工具每动作前后两张 JPEG q60、宽 960）与 `shots/`（显式截图的全尺寸 PNG）。
-  - **凡是能承载用户内容的标识符，只记 `len` + `sha1_8`，永不记文本**：`type_text` 与 `set_value` 的正文（`text_len` / `text_sha1_8`）、审计行里的焦点窗口标题（`title_len` / `title_sha1_8`）、以及调用方给的 `expect_title`（`expect_title_len` / `expect_title_sha1_8`）；`inspect` 的审计行只记计数与 `tree_sha1`，**不记节点 name/value**。理由不是洁癖：**标题就是内容**——往记事本里打完 `S3CRET-…` 之后标题变成 `*S3CRET-….txt - 记事本`（浏览器标签页、终端标题同理），只脱敏 `type_text` 那一行，下一条 `click` 的 `focus.title` 就会把正文原样抄进审计轨。`redact_args()` / `redact_focus()` 是这两条规则的唯一实现，有单测钉住（且幂等——重复脱敏曾把 `text_len` 清成 0）。
+- **动作预算**：默认 **0 = 不限**（`--budget`；旧的 200 硬顶已去掉）。只统计 **9 个变动工具**（`click` / `type_text` / `key` / `scroll` / `drag` / `focus_window` / `move` / `click_element` / `set_value`）；5 个只读工具（`screenshot` / `list_windows` / `wait` / `control_status` / `inspect`）与 `start` / `stop` 不计；复合 `act` 自身不扣预算，子步各自扣。计数在**注入前**自增；设了上限并用满即耗尽态，后续每个变动工具返回 `refused:"budget-exhausted"`，只读工具仍可用。**没有 reset 参数**——预算的意义就是"人类要回来一次"。恢复只能重启服务器或改 `--budget` 后重跑安装器。
+  - 顺序刻意的：所有拒绝（会话未开 / 急停 / 安全桌面 / 提权 / 焦点 / 保留热键 / 终端目标 / 应用名单 / 元素 stale·disabled·occluded·offscreen / ref 与 window 不符 / `user-input-busy` / 确认失败）都在扣预算**之前**判定，所以一次被拒不是一次消费；`dry_run` 也不扣。
+- **审计轨**：`%LOCALAPPDATA%\te-river\computeruse\audit\<yyyy-mm-dd>\<pid>-<sid8>\s<session_seq:06d>\`（`s000000` 是会话外的行；`start` 进会话目录、`stop` 轮转回去，旧的两级 `<day>/<sid>` 仍能被识别与清扫）。`actions.jsonl` **一行一动作**：9 个变动工具 + `screenshot` + `inspect` 摘要行；被拒绝的调用也写一行（`action_id: null`）；`control_status` / `list_windows` / `wait` 不写（它们只读状态），`start` / `stop` 各写一行 `session-start` / `session-stop`，`dry_run` 写一行（`dry_run: true`），`act` 写一行 `action:"act"` 汇总（子步行带 `batch_id` + `step_index`）。`action_id` 为**每会话 6 位** `a000001` 起；每行另带进程级单调、跨会话不重置的 `global_seq` 与 `session_seq`（所有行）；动作 / 截图 / inspect 行带 `clean`。变动行另含 `postcondition` / `checks` / `changed_regions` / `risk` / `risk_reason` / `confirmation_required` / `confirmation` / `fast_reused` / `cursor_before`·`cursor_after`·`cursor_restored` / `chars_sent`·`keys_sent`·`steps_sent`·`interrupted` / `settle_interrupted`。另有 `frames/`（默认：变动工具每动作前后两张 JPEG q60、宽 960；**`CU_REPLAY_LOSSLESS=1` 时改为全分辨率无损 PNG** `frames/<seq6>-first/before/after[.noise].png`，行里带 `lossless{...,raw_bgra_sha1,size}` + `baseline_source`，不再写 JPEG 证据帧）与 `shots/`（显式截图的全尺寸 PNG）。
+  - **凡是能承载用户内容的标识符，只记 `len` + `sha1_8`，永不记文本**：`type_text` 与 `set_value` 的正文（`text_len` / `text_sha1_8`）、审计行里的焦点窗口标题（`title_len` / `title_sha1_8`）、调用方给的 `expect_title`（`expect_title_len` / `expect_title_sha1_8`）、`expect_after.element_value.equals`（`equals_len` / `equals_sha1_8`，只内存比对）；`inspect` 的审计行只记计数与 `tree_sha1`，**不记节点 name/value**；`confirmation` 的 `binding_sha256` 只在内存。理由不是洁癖：**标题就是内容**——往记事本里打完 `S3CRET-…` 之后标题变成 `*S3CRET-….txt - 记事本`（浏览器标签页、终端标题同理），只脱敏 `type_text` 那一行，下一条 `click` 的 `focus.title` 就会把正文原样抄进审计轨。`redact_args()` / `redact_focus()` 是这两条规则的唯一实现，有单测钉住（且幂等——重复脱敏曾把 `text_len` 清成 0）。
   - **`screenshot` 那一行不带图、也不带绝对路径**：只有 `sha1`、宽高、`rect`、`display`、`scale` / `dpi`、相对审计目录的文件名（`shots/a000001.png`）以及指纹化的活动窗口。路径能点名用户的文档，审计轨不该成为那个面。它的回复里也带 `audit:{row,file}`（与变动信封一致——审计写失败必须在回复里可见）。
   - TTL 默认 **7 天**（`--audit-ttl-days`），服务器**启动时与退出时**各清扫一次，只删名字能解析成 `YYYY-MM-DD` 的目录。`control_status` 报告 `audit_bytes` 与 `last_sweep`。
   - 空间上界：审计总量另有 `CU_AUDIT_MAX_BYTES`（默认 64 MiB）上限；200 动作 ≈ 200×(2×40 KB) + 若干 PNG ≈ **20–40 MB 峰值**。
@@ -181,6 +253,7 @@ UIA 通过 `comtypes>=1.4,<2`（纯 Python；静态接口）在专用 STA worker
 4. **没有逐动作确认**：计划批准即同意。
 5. **不做物理输入抢占**（Windows 上区分物理与注入输入需要低级钩子，代价与误判都过高）；**不做进程白名单**（任何窗口都可被点）。
 6. **DPI 只修本进程**；混合缩放下以 `screenshot` 返回的值和图像为准。
+7. **礼让与物理确认都建在 LL 钩子上**：钩子起不来时礼让降级为焦点/目标门禁（`warnings:["human-yield hook unavailable"]`）；确认只对 `consequential` 生效，`sensitive` 是唯一没有确认路径的类；`--shared` 明确绕过控制器互斥体（`start.warnings` 警示）。
 
 **它不是安全边界，是爆炸半径限制器。** 允许角色：`Team` / `computerUser`（其余角色无权）。**角色限制不在本包内**——服务端不知道调用它的 agent 是谁，所以由插件在 `permission.evaluate`、内层 `execute` 事件、外层程序文本**三层**挡住；第三层是文本门禁，把名字拼起来能绕过去，绕过会被插件当场记一行 `computeruse_bypass`（角色 + 工具名）。
 
@@ -268,9 +341,10 @@ computeruse --selftest                          # 打印版本 / dpi_aware / 虚
 computeruse --selftest --capture-probe --json    # 再加一次抓屏的 sha1；--json 多 uia_available / uia_reason
 computeruse --selftest --filter-probe            # 会话屏幕滤镜探针：能否画出且不进 AI 截图，exit 0/1/2
 computeruse                                      # MCP stdio 服务（宿主启动用；--budget 默认 0 = 不限）
+python scripts/replay.py <run_dir> --json       # 确定性回放（CU_REPLAY_LOSSLESS=1 的行 100% 复算）；exit 0/1/2
 ```
 
-`--selftest` 不碰鼠标键盘，不产生审计行。`uia_available:false` 只降级 UIA（`inspect` 返回 `uia_available:false` + reason，`click_element` / `set_value` 拒绝），**不改变退出码**。
+`--selftest` 不碰鼠标键盘，不产生审计行。`uia_available:false` 只降级 UIA（`inspect` 返回 `uia_available:false` + reason，`click_element` / `set_value` 拒绝），**不改变退出码**。评测任务集（Windows VM 人工验收单）见 `computer-use/eval/README.md`。
 
 ## 撤销
 

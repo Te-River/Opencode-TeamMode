@@ -13,16 +13,16 @@
 |---|---|
 | Package | `computeruse-mcp` (Python), released as a **GitHub Release asset**, never on npm |
 | Tag / asset | `computeruse-v<ver>` / `computeruse_mcp-<ver>-py3-none-any.whl` |
-| Current | **0.0.9** —— 已发布（tag `computeruse-v0.0.9`；wheel 即 v6.1 指示器）。0.0.8 的 11 工具面与 0.0.7 的预算旋钮作为历史基线保留，0.0.7 的叙述在下面 **Budgets / 预算与回收旋钮** 一节（那两个环境变量自 0.0.7 起随包发布；0.0.6 及更早没有）。**源码已含 P0（会话括号 `start`/`stop`、会话屏幕滤镜）与 P1（UIA `inspect`/`click_element`/`set_value`、坐标契约、捕获后端），尚未发版**——在发表前以源码为准 |
+| Current | **0.0.9** —— 已发布（tag `computeruse-v0.0.9`；wheel 即 v6.1 指示器）。0.0.8 的 11 工具面与 0.0.7 的预算旋钮作为历史基线保留，0.0.7 的叙述在下面 **Budgets / 预算与回收旋钮** 一节（那两个环境变量自 0.0.7 起随包发布；0.0.6 及更早没有）。**源码已含 P0（会话括号 `start`/`stop`、会话屏幕滤镜）、P1（UIA `inspect`/`click_element`/`set_value`、坐标契约、捕获后端）以及 P1.5–P5（物理输入礼让、`expect_after`/`changed_regions`、`act`、风险分级 + 物理确认、`--fast`/事件等待、无损回放），尚未发版**——在发表前以源码为准 |
 | MCP server name | `computeruse` (one lowercase token — the host's action prefix stays stable) |
-| Tools | **16**: `start` `stop` `screenshot` `click` `type_text` `key` `scroll` `drag` `list_windows` `focus_window` `move` `wait` `control_status` `inspect` `click_element` `set_value` |
-| Budget split | **2 lifecycle** (`start` `stop` — never budget-gated, `stop` always allowed) + **9 mutating** (`click` `type_text` `key` `scroll` `drag` `focus_window` `move` `click_element` `set_value`) count against the action budget; **5 read-only** (`screenshot` `list_windows` `wait` `control_status` `inspect`) do not |
+| Tools | **17**: `start` `stop` `screenshot` `click` `type_text` `key` `scroll` `drag` `list_windows` `focus_window` `move` `wait` `control_status` `inspect` `click_element` `set_value` `act` |
+| Budget split | **2 lifecycle** (`start` `stop` — never budget-gated, `stop` always allowed) + **9 mutating** (`click` `type_text` `key` `scroll` `drag` `focus_window` `move` `click_element` `set_value`) count against the action budget; **5 read-only** (`screenshot` `list_windows` `wait` `control_status` `inspect`) do not; **1 composite** (`act` — charges nothing itself; each sub-step pays its own budget/gates). The five sets' union is 18 with `workspace`, which is not implemented |
 | Allowed roles | `Team` (lead) · `ComputerUser` — the dedicated specialist. `researcher` and `tester` are **not** allowed |
 | Runtime | Python 3.12 + `uv` (`mss`, `Pillow`, `comtypes>=1.4,<2`, `ctypes.SendInput`). `comtypes` is pure Python for the UIA static interfaces; without it (or off Windows) the server still imports and answers `uia_available:false` |
 
 ---
 
-## Tools / 工具面（16）
+## Tools / 工具面（17）
 
 | tool | budget | arguments | notes |
 |---|---|---|---|
@@ -37,13 +37,14 @@
 | `list_windows` | read-only | `pattern`, `limit` (8), `window` (extra title filter) | never focuses; call it before guessing a title |
 | `focus_window` | mutating | `title` (required), `settle_ms`, `window` (used as the title if omitted), `dry_run` | answers `focus_before`/`focus_after` |
 | `move` | mutating | `x`, `y`, `coord_space`, `dry_run` | hover only, never a click; ignores `window` |
-| `wait` | read-only | `ms` **or** `window` + `timeout_ms` + `foreground` | polls every 150 ms for a window to appear |
+| `wait` | read-only | `ms` **or** `window` + `timeout_ms` + `foreground` | event-driven (`SetWinEventHook` foreground/create/show, 150 ms poll fallback; reply `wake:"event"|"poll"`, `events`) — cancel-aware (`stop()` → `interrupted:true`) |
 | `control_status` | read-only | none | the authoritative budget/panic/indicator/session/filter reading |
 | `inspect` | read-only | `window`, `max_depth` (6 / max 16), `max_nodes` (80 / max 500), `control_types` (≤24), `include_offscreen` (false), `root_ref`, `annotate` (false), `include_image` (false), `max_width` (1280) | UIA tree of a window or `root_ref` subtree: short refs `e1..`, roles, names, ids, capture-pixel rects, patterns, `tree_sha1`; password values never read; never focuses, no budget |
 | `click_element` | mutating | `ref` (required), `expect_tree_sha1`, `method` (`auto` default / `pattern` / `point`), `button`, `clicks` (1..2), `settle_ms`, `window`, `dry_run` | native UIA Pattern (Invoke/Toggle/Select/ExpandCollapse) or point click; `window:` only asserts the ref's window (`target-mismatch`) and **never focuses**; answers `delivery` + `element_after` |
 | `set_value` | mutating | `ref` (required), `text`, `expect_tree_sha1`, `window`, `dry_run` | `ValuePattern.SetValue(text)`; disabled / read-only / password / elevated refused; replies `value_matches` / `value_len` / `readback_available`; the text is never echoed or audited |
+| `act` | composite | `steps` (1..16 of `{tool, args}`), `include_image` (default true), `max_width` (1280) | controlled sequential short batch; allowed sub-tools `click` `click_element` `type_text` `key` `scroll` `set_value` `focus_window` `move` `wait` (wait: `ms <= 2000` only, no window polling); **no nested `act`, no `dry_run`, no top-level `window` / `dry_run` / `expect_after`**; static errors reject the whole batch with zero actions |
 
-Read-only and mutating tools accept the generic `window: "<title substring>"` (see the next section); **`start` / `stop` do not**. For `click_element` / `set_value` `window:` is only a check that the ref belongs to that window — it **never takes focus**. Every mutating tool also accepts `dry_run: true`: full preflight (session / keys / reserved hotkey / terminal / hand-off / lease / panic) answering `would_do` + `preflight`, with no injection, no focus change, **no budget charge** and no after-frame — an audit row is still written (`dry_run: true`).
+Read-only and mutating tools accept the generic `window: "<title substring>"` (see the next section); **`start` / `stop` / `act` do not** (`act` carries `window:` inside a sub-step). For `click_element` / `set_value` `window:` is only a check that the ref belongs to that window — it **never takes focus**. Every mutating tool also accepts `dry_run: true`: full preflight (session / keys / reserved hotkey / terminal / hand-off / lease / panic) answering `would_do` + `preflight`, with no injection, no focus change, **no budget charge** and no after-frame — an audit row is still written (`dry_run: true`). Every mutating tool also accepts `expect_after` (structured postcondition, see the P2-1 chapter).
 
 Any tool other than `start` / `stop` called before `start` answers **`refused:"session-not-started"`** (hint: `Call start() before any computeruse tool; stop() is always allowed.`). Refusal codes are one enum in `server.py:REFUSAL_CODES`.
 
@@ -164,6 +165,75 @@ A window-target screenshot can carry `capture_backend` / `occlusion_free` / `tar
 
 ---
 
+## P1.5 — physical-input yield, mid-action interrupt, cursor courtesy
+
+- New env (read once at startup): `CU_HUMAN_YIELD` (default 1), `CU_HUMAN_YIELD_MS` (250), `CU_YIELD_MAX_WAIT_MS` (1500), `CU_RESTORE_CURSOR` (0), `CU_APP_ALLOWLIST` / `CU_APP_DENYLIST` (default empty).
+- **Physical-input monitor**: a dedicated thread owns `WH_KEYBOARD_LL` + `WH_MOUSE_LL`; only PHYSICAL events count (our own `SendInput` carries `LLKHF_INJECTED` / `LLKHF_LOWER_IL_INJECTED` / `LLMHF_INJECTED` and is ignored). `GetLastInputInfo` is NOT the gate (`SendInput` refreshes it); it is only the `system_idle_ms` reference in `control_status.human_yield`.
+- **Yield gate** (SendInput actions, including `click_element` `method:"point"` and `move`; native UIA patterns and `set_value` pass `yield_gate=False`): if the human typed or pressed within `CU_HUMAN_YIELD_MS`, or holds a physical button down, wait up to `CU_YIELD_MAX_WAIT_MS` (interruptible by `stop()`), then refuse **`user-input-busy`** (now reachable; `detail.human_yield.reason` = `buttons-down` / `recent-input`) or proceed once idle. Waits / total-waited / busy-refusals are counted.
+- **Mid-action interrupt**: a physical input event (or `stop()`) during a segmented `type_text`, `key` repeat or `drag` stops immediately: `interrupted:"user-input"` or `"stop"`, `ok:false`, plus `chars_sent_before_interrupt` / `keys_sent_before_interrupt` / `steps_sent_before_interrupt` (audit `chars_sent` / `keys_sent` / `steps_sent`, `interrupted`).
+- **Cursor courtesy**: `click` / `drag` report `cursor_before` / `cursor_after` / `cursor_restored`; the pointer is restored only when the human sets `CU_RESTORE_CURSOR=1` (`cursor_restored` stays false otherwise).
+- **App policy**: `CU_APP_ALLOWLIST` / `CU_APP_DENYLIST` (process names) refuse with `refused:"sensitive-target"` and `detail.reason:"app-not-allowed"` (a non-empty allowlist fails closed for unknown processes; the denylist wins).
+- **`control_status.human_yield`**: `armed` / `hook_armed` / `last_physical_input_age_ms` / `physical_buttons_down` / `enabled` / `yield_ms` / `max_wait_ms` / `restore_cursor` / `waits` / `total_waited_ms` / `busy_refusals` / `system_idle_ms` / `note` (+ `error`). If the hook thread cannot start, the gate degrades to the focus/target gates and the reply carries `warnings:["human-yield hook unavailable"]`.
+- `CU_HUMAN_YIELD=0` installs no LL hooks at all — **unless `CU_CONFIRM_RISK=1`** (physical confirmation still needs the same keyboard hook).
+
+---
+
+## P2-1 — postconditions (`expect_after`) and `changed_regions`
+
+- **`expect_after`** (optional on all 9 MUTATING tools): an object with any of four keys — `window_title_contains`, `foreground_title_contains`, `element_exists{role?,name?,ref?}`, `element_value{ref,equals}`. The reply carries **`postcondition: "pass"|"fail"|"unknown"`** and `checks:[{name, ok:true|false|null, evidence}]`. With no `expect_after`, `postcondition:"n/a"` and `checks:[]` (not checked never looks like checked). Any check false → `fail`; all true and at least one → `pass`; otherwise `unknown` — IsPassword, unavailable UIA, unknown ref, truncated search and unreadable values are `unknown`, never `pass`. `equals` is compared in memory only; evidence and audit store `equals_len` / `equals_sha1_8` and never the string or the live value.
+- **`changed_regions`**: on every pixel-valid action reply and audit row — a 16×16 grid top-k (≤5) list of `{rect, changed_pct}` where `rect` is in frame-local pixels; `null` when `pixel_evidence_valid` is false.
+- Audit rows carry `postcondition` / `checks` / `changed_regions`; `args_echo.expect_after` is redacted. `dry_run` reports `would_do.expect_after = {present, keys, evaluated:false}` — never evaluated without an action.
+- A UIA Invoke whose `postcondition` is `fail` returns a hint saying the effect may be asynchronous: wait and re-check (or `inspect` again) rather than retrying blindly.
+
+---
+
+## P2-A — `act` (controlled batch; the surface is 17 tools)
+
+- `act(steps[≤16, {tool,args}], include_image=true, max_width=1280)`. Allowed sub-tools: `click` `click_element` `type_text` `key` `scroll` `set_value` `focus_window` `move` `wait`. Inside a batch `wait` accepts **only `ms <= 2000`** (no `window` / `timeout_ms` / `foreground`); nested `act` and `dry_run` are forbidden; the top level carries no `window` / `dry_run` / `expect_after` (a sub-step's args validate against its own tool schema, so a mutating sub-step may carry its own `window` / `expect_after`).
+- **Static errors reject the WHOLE batch with zero actions**: any invalid step raises a ToolFailure naming the step index (`act step N (tool): …`) and writes no audit rows (including reserved-hotkey `key` combos).
+- Each executed step runs the **full gates and action budget** through the normal entry. **First stop wins**: `error` (isError / `injection_error`), `refused:<code>`, `interrupted:user-input|stop`, `postcondition-fail`, `session-stopped`, `batch-time-budget` (45 s wall-clock cap per batch) — remaining steps become `skipped` with `skipped_reason: "not-executed: earlier step stopped (<reason>)"`, so `results` always has one entry per input step. A step entry is `{index, tool, status: ok|refused|error|skipped, result}`.
+- Top-level reply: `ok` (= `completed`), `completed`, `stopped_at`, `stop_reason`, `total_steps`, `executed_steps`, `skipped_steps`, `results`, `batch_id`, `screenshot`, `duration_ms`, `budget`, `audit`, `hint`. After the batch one screenshot is taken (`include_image` default **true**, subject to repeat-frame dedup and the per-session image budget; path + `coord_map` always returned). If the session was stopped mid-batch, the trailing screenshot is skipped: `screenshot:{ok:false, skipped:"session-stopped"}`.
+- Audit: each sub-step row carries `batch_id` + `step_index`; the batch writes one `action:"act"` summary row (`batch_id`, counts, `stop_reason`, step tool names). `act` charges no budget itself — sub-steps pay individually. The 16-step cap is per batch, never a task-wide cap.
+
+---
+
+## P3 — risk grading and physical confirmation
+
+**Risk grading (server-side; the model can never self-report it).** Env: `CU_CONFIRM_RISK` (default 0), `CU_CONFIRM_TIMEOUT_S` (15, clamped 3..45), `CU_RISK_PATTERNS` (extra regexes; an invalid regex fails closed to `consequential` with reason `risk-patterns-invalid-fallback-consequential`).
+
+| risk | what | matrix |
+|---|---|---|
+| `sensitive` | terminal typing without `CU_ALLOW_TERMINAL_TYPING=1` (`terminal-input`), elevated (`elevation`), secure desktop (`secure-desktop`), IsPassword / password manager (`password-field` / `password-manager`), login-credential windows for `type_text`/`key` (`login-credential`), native CAPTCHA (`captcha`), `CU_APP_DENYLIST` (`app-denylist`) | **always hard-refused** — human confirmation cannot unlock it |
+| `consequential` | risky names/ids (`consequential-pattern`), sensitive-input fields (`sensitive-input-field`), agreement/consent (`agreement-or-consent`), CAPTCHA submit (`captcha-submit`), recycle-bin or cross-process drag (`recycle-bin-drop` / `cross-process-drag`), `CU_RISK_PATTERNS` (`risk-patterns`), classifier exception (`classification-error-fallback-consequential`) | `CU_CONFIRM_RISK=0`: executes, marked `risk:"consequential"`, `confirmation:"not-required-by-config"`; `=1`: **blocks** for physical confirmation |
+| `reversible` | everything else | normal execution, zero friction |
+
+Envelopes and audit add `risk` / `risk_reason` / `confirmation_required` / `confirmation`. `control_status.confirmation` reports `confirm_risk` / `confirm_timeout_s` / `confirm_armed` / `risk_patterns_error_count` / `note`. `dry_run` `would_do` gains `target`, `capture_xy`, `delivery`, `risk`, `risk_reason`, `confirmation_required`, `confirmation`, `would_refuse`, `would_wait_confirmation` (plus `preflight.risk` / `preflight.would_refuse`).
+
+**Physical confirmation (P3-2).** With `CU_CONFIRM_RISK=1` a `consequential` step blocks until the human presses **`Ctrl+Alt+Shift+F9` (approve)** or **`Ctrl+Alt+Shift+F8` (deny)** on the existing `WH_KEYBOARD_LL` hook thread — **physical keys only** (`LLKHF_INJECTED` filtered, modifiers re-checked with `GetAsyncKeyState`; never `RegisterHotKey`, so there is no err=1409 reservation conflict). `control_status.confirmation.confirm_armed` says whether it armed.
+
+Refusals: `confirmation-timeout` (after `CU_CONFIRM_TIMEOUT_S`), `confirmation-denied`, `confirmation-unavailable` (hook not armed — `CU_CONFIRM_RISK=1` hard-refuses instead of proceeding), `confirmation-stale` with `detail` naming why the approved snapshot no longer holds (`session-stopped`, `session-not-started`, `session-seq-changed`, `target-window-gone`, `target-changed`, `binding-mismatch`, `ref-gone`, …). The binding (`binding_sha256` of action + full args + target hwnd + ref/`expect_tree_sha1` + `session_seq`) stays in memory only — never written or returned; it is re-checked after approval and again right before execution. Confirmation runs **before** `window:` focusing (a refused confirmation never moves focus). The 50 ms wait loop is interrupted by `stop()` (→ `confirmation-stale`) or by panic (→ `user-took-control`). The indicator banner shows a pending summary with the FULL hotkey names and never the typed body (`type_text` / `set_value` show only the char count), plus the configured indicator sound (`CU_INDICATOR_SOUND`). An approved call carries `confirmation:"approved"` into envelope and audit.
+
+---
+
+## P4 — `--fast`, event-driven wait, lease and cancel details
+
+- **`--fast`** (CLI, default off): reuse the previous action's in-memory after frame as this action's before baseline only when every capture condition is unchanged — `capture_backend`, `rect`, `display`, `virtual_screen`, `dpi`, `filter_version`, `desktop_id`, `indicator.capture_mode`, `session_seq`, the stored frame was clean, the raw frame is retained, and it is younger than **2 s**. Replies and audit carry `fast_reused`; on a reused row `baseline_pct` is measured **after vs one live noise frame** (not first vs before), while the noise floor is still measured live.
+- **Event-driven `wait`**: `wait(window)` uses `SetWinEventHook` (`foreground` / `create` / `show`, OUTOFCONTEXT) with the original 150 ms polling as fallback; the reply reports `wake:"event"|"poll"` and `events` (count). Both `wait(ms)` and `wait(window)` are cancel-aware: `stop()` ends them early with `interrupted:true`.
+- `control_status` adds `lease` (`held` / `observer` / `shared` / `recovered_from_crash` / `mutex.name_sha256_12` / `note`), `fast` (`enabled` / `last_reused` / `max_age_s`), `wait_events` (armed / events / waiters / hooks / watched) and `replay` (below).
+- `--shared` / `CU_SHARED=1` puts an explicit warning into `start.warnings` (controller mutex bypassed: concurrent instances can interleave actions and pollute pixel verdict evidence). An `observer` keeps its mutex handle so a `WAIT_ABANDONED` crash takeover stays observable (`recovered_from_crash`).
+- Cancellation: a `settle_ms` sleep cut short by `stop()` sets `settle_interrupted:true` and makes the frame `capture-contaminated`; `interrupted` distinguishes `"stop"` from `"user-input"`.
+
+---
+
+## P5 — lossless replay and the evaluation set
+
+- **`CU_REPLAY_LOSSLESS=1`** (default 0): `_mutate` writes raw-size lossless PNGs `frames/<seq6>-first.png` / `-before.png` / `-after.png` (a `--fast` reuse row also writes `-noise.png`) and the audit row carries `lossless{first,before,after[,noise]:{path, raw_bgra_sha1, size}, baseline_source}` plus `baseline_source` — **the 960 px JPEG evidence frames are NOT written** in this mode. Cost: 3–4 full-resolution PNGs per action (disk + privacy); meant for evaluation/debugging. A partial write is reported as `lossless_incomplete` (never a half-verifiable `lossless` block).
+- **`python scripts/replay.py <run_dir | actions.jsonl> [--json]`** (exit 0 pass / 1 fail / 2 usage or unreadable path): lossless rows are recomputed from the PNGs and must match the row 100 % (BGRA sha1, `baseline_pct`, `noise_floor_pct`, `changed_pixels_pct`, `verdict`, `clean` / `capture_contaminated` consistency). Daily JPEG rows get the deliberately weaker contract: pure-function determinism (the same JPEG pair recomputed twice) is the only hard check; the JPEG-recomputed verdict agreement rate is informational.
+- Audit rows carry `clean` (all action / screenshot / inspect rows) and `session_seq` (every row — the audit appender stamps it). `control_status.replay = {lossless, frames_written, failures}`.
+- `computer-use/eval/README.md` defines the P5 evaluation task set as a **manual Windows-VM acceptance checklist** (three-way comparison, parallel/human-entry metrics, filter correctness, manual red-team parts); this build ships no evaluation harness there.
+
+---
+
 ## Indicator / 桌面操作指示器（source v6.1；0.0.9 wheel 即 v6.1）
 
 > This chapter describes the **v6.1 source** (faint aurora + 2 px gold edge + top banner + 84 px cursor glow).
@@ -262,7 +332,9 @@ opencode service restart
 
 Verify with `tools.computeruse.control_status({})` over `execute`: `version` must equal the
 release you just installed, and `panic_armed` must be `true` (it names the hotkey that
-actually registered).
+actually registered). The same reply carries the newer blocks — `human_yield`, `confirmation`,
+`lease`, `fast`, `wait_events`, `replay`, `session`, `filter` — so a degraded seam is a read,
+not a rumour.
 
 **为什么以前非要两次重启** — the old layout upgraded IN PLACE, so `uv tool install` had to
 replace an executable the host was still running as its child process, and Windows refuses
@@ -323,7 +395,7 @@ writes a versioned directory in its place.
 
 ## Budgets / 预算与回收旋钮（**历史：随 computer-use 0.0.7 引入；0.0.8 起仍有效**）
 
-两个环境变量，都在**生成侧**生效，都遵循"非法值回落默认而非关掉闸门"。（动作预算的 `--budget` 自 P0 起**默认 0 = 不限**，旧的 200 硬顶已去掉；`control_status.budget` 用 `limit` / `used` / `unlimited` 如实报告。P1 起 **9 个变动工具**计预算：`click` / `type_text` / `key` / `scroll` / `drag` / `focus_window` / `move` / `click_element` / `set_value`；5 个只读工具 `screenshot` / `list_windows` / `wait` / `control_status` / `inspect` 与 `start` / `stop` 不计。）
+两个环境变量，都在**生成侧**生效，都遵循"非法值回落默认而非关掉闸门"。（动作预算的 `--budget` 自 P0 起**默认 0 = 不限**，旧的 200 硬顶已去掉；`control_status.budget` 用 `limit` / `used` / `unlimited` 如实报告。P1 起 **9 个变动工具**计预算：`click` / `type_text` / `key` / `scroll` / `drag` / `focus_window` / `move` / `click_element` / `set_value`；5 个只读工具 `screenshot` / `list_windows` / `wait` / `control_status` / `inspect` 与 `start` / `stop` 不计；P2-A 的 `act` 自身不扣预算，子步各自扣。）
 
 - `CU_AUDIT_MAX_BYTES`（默认 64 MiB；`0` = 不设上限）：审计轨的**总量**上限——TTL 只回答"多旧"，
   从不回答"多少"（本机实测过 27 MB 而时钟远未到点的 run 目录）。回收单位是**整个 run 目录**，
@@ -378,6 +450,14 @@ rm -f <config dir>/team-mode.computeruse-declined   # 4. only if you declined
   (a missing `is_password` flag is treated as password) and `set_value` refuses password fields
   with `sensitive-target`, but UIA still drives whatever the target window exposes; stale refs
   after a rebuild are caught only when `expect_tree_sha1` is passed.
+- **Human yield and physical confirmation are hook-based, not airtight.** The yield gate depends on
+  `WH_KEYBOARD_LL` / `WH_MOUSE_LL` (a failed hook degrades to focus/target gates with a warning);
+  physical confirmation is detected on the same hook and cannot be triggered by injected input, but
+  it is a courtesy/consent gate on `consequential` actions — `risk` grading is deterministic pattern
+  matching, so `sensitive` is the only class with no confirmation path. `--shared` deliberately
+  bypasses the controller mutex and says so in `start.warnings`.
+- **`--fast` reuses an in-memory frame.** A reused baseline is only valid under the logged signature
+  (same capture conditions, clean raw frame, < 2 s); the noise floor is still measured live.
 
 ---
 
@@ -386,15 +466,22 @@ rm -f <config dir>/team-mode.computeruse-declined   # 4. only if you declined
 | | |
 |---|---|
 | Session | bracketed by `start` / `stop`; non-lifecycle calls before `start` refuse `session-not-started`; `stop` is idempotent and always allowed; idle `CU_SESSION_IDLE_S` (300 s) / max `CU_SESSION_MAX_S` (0 = off); cross-process controller lease (`observer` unless `--shared` / `CU_SHARED=1`); `CU_EXECUTION_MODE` only `coexist` effective |
-| Budget | `--budget` default **0 = unlimited** (was 200); 9 mutating tools (`click` `type_text` `key` `scroll` `drag` `focus_window` `move` `click_element` `set_value`) count, 5 read-only (`screenshot` `list_windows` `wait` `control_status` `inspect`) + `start`/`stop` do not; optional `dry_run: true` previews without charging; exhaustion refuses mutating calls and keeps read-only ones working |
-| Audit | `<audit-root>\<date>\<pid>-<sid8>\s<session_seq:06d>\actions.jsonl` (`s000000` outside a session; `start` enters, `stop` rotates back), one row per action incl. `screenshot` and an `inspect` summary row (counts + `tree_sha1`, never node name/value), plus `session-start` / `session-stop` and `dry_run` rows; `action_id` six-digit per session (`a000001`), plus process-wide monotonic `global_seq`; window titles and `expect_title` stored as length + sha1 **fingerprint**, never text; `type_text` and `set_value` record `text_len` + `text_sha1_8`; 7-day TTL |
+| Budget | `--budget` default **0 = unlimited** (was 200); 9 mutating tools (`click` `type_text` `key` `scroll` `drag` `focus_window` `move` `click_element` `set_value`) count, 5 read-only (`screenshot` `list_windows` `wait` `control_status` `inspect`) + `start`/`stop` + composite `act` do not (`act` sub-steps pay individually); optional `dry_run: true` previews without charging; exhaustion refuses mutating calls and keeps read-only ones working |
+| Audit | `<audit-root>\<date>\<pid>-<sid8>\s<session_seq:06d>\actions.jsonl` (`s000000` outside a session; `start` enters, `stop` rotates back), one row per action incl. `screenshot` and an `inspect` summary row (counts + `tree_sha1`, never node name/value), plus `session-start` / `session-stop`, `dry_run`, `act` summary and per-step-atom rows; every row carries `session_seq` (appender-stamped) and action / screenshot / inspect rows carry `clean`; `action_id` six-digit per session (`a000001`), plus process-wide monotonic `global_seq`; window titles and `expect_title` stored as length + sha1 **fingerprint**, never text; `type_text` and `set_value` record `text_len` + `text_sha1_8`; mutating rows add `postcondition` / `checks` / `changed_regions` / `risk` / `risk_reason` / `confirmation_required` / `confirmation` / `fast_reused` / `cursor_*` / `batch_id`+`step_index` / `chars_sent`·`keys_sent`·`steps_sent`·`interrupted`; `CU_REPLAY_LOSSLESS=1` adds `lossless` (and drops the 960 px JPEG evidence frames); 7-day TTL |
 | UIA | `comtypes>=1.4,<2` static interfaces on a STA worker (CacheRequest); missing `comtypes` / non-Windows → `uia_available:false` + `uia_reason` (`comtypes-unavailable` / `not-windows`), server still imports; `inspect` returns `tree_sha1` (DEFAULT projection: depth 6, 80 nodes, no offscreen, no filters), refs `e1..`, password `value` never read; `click_element` patterns Invoke/Toggle/Select/ExpandCollapse, point fallback checks occlusion/offscreen; `set_value` uses `ValuePattern.SetValue` and reports `value_matches` / `value_len` / `readback_available`; new refusal codes `element-stale` `element-not-found` `element-disabled` `element-occluded` `element-offscreen` `coord-basis-missing` `target-mismatch` |
 | Capture | `screenshot(window=…, capture_backend="auto"|"screen-crop"|"print-window")`; `print-window` tries `PrintWindow` flags 0→2 on a 1500 ms worker, rejects all-black/all-white, falls back to `screen-crop` with `print_window_failed`; `auto` probes PrintWindow when occlusion is not proven clean; occluded/hidden target → `capture-contaminated` + `capture_reason` `occluded-target-window` / `occlusion-unknown` / `target-not-visible` and `pixel_evidence_valid:false` |
 | Coordinates | `coord_map` on `screenshot` / `inspect`; `coord_space:"capture"|"image"` on `click`/`scroll`/`drag`/`move` with `coord_mapping` echo (`used_from_sha1`, `mapped_xy`); no basis or ambiguous multi-display bases → `coord-basis-missing` (never defaults to `display:0`); `drag` `path` waypoints `<=64` |
 | Filter | session screen filter on by default on an interactive desktop (`CU_SCREEN_FILTER=auto`, style via `CU_SCREEN_FILTER_STYLE`, default `aurora-tint`); fail-closed `CU_SCREEN_FILTER_FAIL_CLOSED=1` refuses `start` (`filter-unavailable` / `filter-capture-leak`); probe in `control_status.filter.probe`; `--indicator off` does **not** affect it; one extra window per monitor |
-| Input safety | injected Esc (`LLKHF_INJECTED`) never toggles panic; reserved combo (`Ctrl+Alt+Shift` + `F6..F12`) via `key`/`click` modifiers refuses `reserved-hotkey`; `key` whole-combo preflight (bad key name → isError text, no budget charge); terminal foreground `type_text` / `key` refuses `sensitive-target` unless `CU_ALLOW_TERMINAL_TYPING=1`; `stop` releases still-held keys/buttons |
+| Input safety | injected Esc (`LLKHF_INJECTED`) never toggles panic; reserved combo (`Ctrl+Alt+Shift` + `F6..F12`) via `key`/`click` modifiers refuses `reserved-hotkey`; `key` whole-combo preflight (bad key name → isError text, no budget charge); terminal foreground `type_text` / `key` refuses `sensitive-target` unless `CU_ALLOW_TERMINAL_TYPING=1`; `CU_APP_ALLOWLIST`/`CU_APP_DENYLIST` refuse `sensitive-target` with `detail.reason:"app-not-allowed"`; `stop` releases still-held keys/buttons |
+| Human yield | `CU_HUMAN_YIELD` (1) / `CU_HUMAN_YIELD_MS` (250) / `CU_YIELD_MAX_WAIT_MS` (1500) gate SendInput actions on a physical-input LL hook (never `GetLastInputInfo`); refuses `user-input-busy`; mid-action physical input or `stop()` yields `interrupted:"user-input"|"stop"` with `*_sent_before_interrupt`; `CU_RESTORE_CURSOR` (0) restores cursor; `control_status.human_yield`; hook failure → `warnings:["human-yield hook unavailable"]`; `CU_HUMAN_YIELD=0` installs no hooks unless `CU_CONFIRM_RISK=1` |
+| Postconditions | `expect_after` on the 9 mutating tools → `postcondition: pass|fail|unknown` (or `n/a` when absent) + `checks[]`; password/unavailable/unknown ref → `unknown`; `element_value.equals` only compared in memory (evidence len/sha1_8); `changed_regions` 16×16 top-k ≤5 `{rect, changed_pct}` (frame-local pixels, null when `pixel_evidence_valid` false); `dry_run.would_do.expect_after.evaluated=false` |
+| Act | `act` (≤16 steps) allows click/click_element/type_text/key/scroll/set_value/focus_window/move/wait (`wait` ms ≤ 2000 only; no nested act/dry_run; no top-level window/dry_run/expect_after); static error = whole batch zero actions; first error/refusal/interrupt/postcondition-fail/session-stopped/batch-time-budget (45 s) stops the batch, rest skipped; `results` always one per step; audit `batch_id` + `step_index` and one `action:"act"` row |
+| Risk & confirmation | server-side `risk` = `sensitive` (always refused) / `consequential` / `reversible` with `risk_reason`; `CU_CONFIRM_RISK` (0) / `CU_CONFIRM_TIMEOUT_S` (15, clamp 3..45) / `CU_RISK_PATTERNS` (invalid regex → fail-closed consequential); `CU_CONFIRM_RISK=1` blocks consequential on physical `Ctrl+Alt+Shift+F9` approve / `F8` deny (LL hook, `LLKHF_INJECTED` filtered, no RegisterHotKey); refusals `confirmation-timeout` / `confirmation-denied` / `confirmation-stale` (detail) / `confirmation-unavailable`; binding in memory only, re-checked before execution and before `window:` focus; `confirmation:"approved"` in envelope/audit; `control_status.confirmation` |
+| Fast | `--fast` (default off) reuses the previous after frame as before baseline when the signature matches (`capture_backend`/`rect`/`display`/`virtual_screen`/`dpi`/`filter_version`/`desktop_id`/`indicator.capture_mode`/`session_seq`, clean, raw frame kept, age < 2 s); `fast_reused` in envelope/audit; reused row's `baseline_pct` = after vs live noise frame; noise floor always measured live; `control_status.fast` |
+| Wait & lease | `wait(window)` is event-driven (`SetWinEventHook` foreground/create/show, OUTOFCONTEXT) with 150 ms poll fallback → `wake:"event"|"poll"`, `events`; `wait(ms)`/`wait(window)` cancelled by `stop()` → `interrupted:true`; `control_status.lease` (`held`/`observer`/`shared`/`recovered_from_crash`/`mutex.name_sha256_12`) and `wait_events`; `--shared` warns in `start.warnings`; `settle_ms` cut short → `settle_interrupted:true` + `capture-contaminated` |
+| Replay | `CU_REPLAY_LOSSLESS=1` writes `frames/<seq6>-first/before/after.png` (+`noise.png` on a `--fast` reuse) with `lossless{...,raw_bgra_sha1,size}` + `baseline_source` and no JPEG evidence frames; partial → `lossless_incomplete`; `scripts/replay.py <run_dir|actions.jsonl> [--json]` (exit 0/1/2) recomputes lossless rows 100 %, daily JPEG rows only pin pure-function determinism; `control_status.replay`; `eval/README.md` is a manual VM checklist |
 | Panic | a global hotkey toggles model ↔ human control; the ladder tries `Ctrl+Alt+Shift+F12`, then `F11`, then `F10` — `control_status` reports the one that **actually armed**, and `panic_armed:false` with an `error` means none did |
-| Verdict | every mutating tool returns `{before_sha1, after_sha1, changed_pixels_pct, verdict}`; `verdict` is `changed`, `no-observable-change` (an answer, not a failure) or `capture-contaminated` (the frame is not evidence: the indicator could not be excluded, or a window target is occluded / not visible / occlusion unknown — `capture_reason` says which); `pixel_evidence_valid` is the boolean |
+| Verdict | every mutating tool returns `{before_sha1, after_sha1, changed_pixels_pct, verdict}`; `verdict` is `changed`, `no-observable-change` (an answer, not a failure) or `capture-contaminated` (the frame is not evidence: the indicator could not be excluded, a window target is occluded / not visible / occlusion unknown, or `settle_interrupted` — `capture_reason` says which); `pixel_evidence_valid` is the boolean |
 | DPI | the process is per-monitor-v2 aware; coordinates are capture pixels of the same space |
 
 ---
@@ -409,7 +496,14 @@ rm -f <config dir>/team-mode.computeruse-declined   # 4. only if you declined
 | `control_status.version` ≠ the release you installed | the host is still running the old process → restart once more |
 | `keep <dir> — 有进程从这个目录跑着` | 正常：旧版本还在宿主手里活着。回收从不杀进程；重启之后再来一趟（或直接删 `<releases>` 整棵树） |
 | `computeruse_absent: "declaration-unread"` | the config file could not be parsed; a UTF-8 BOM is handled, anything else is reported rather than guessed |
-| Tools missing from the Code Mode catalog while `mcp connected … tools=16` appears in the log | the request surface and the catalog are different layers — `tm_stats` names which one is empty |
+| Tools missing from the Code Mode catalog while `mcp connected … tools=17` appears in the log | the request surface and the catalog are different layers — `tm_stats` names which one is empty |
+| `refused:"user-input-busy"` | a physical human key press / held mouse button is active (yield gate). Wait for the human to go idle; `control_status.human_yield` shows `last_physical_input_age_ms` / `physical_buttons_down` / waits |
+| `interrupted:"user-input"` / `"stop"` | a physical input or `stop()` interrupted segmented `type_text`/`key`/`drag`; read `chars_sent_before_interrupt` / `keys_sent_before_interrupt` / `steps_sent_before_interrupt` before retrying |
+| `refused:"confirmation-timeout"` / `confirmation-denied` / `confirmation-stale` / `confirmation-unavailable` | `CU_CONFIRM_RISK=1` blocks consequential actions: the human did not press `Ctrl+Alt+Shift+F9` in time, pressed `F8`, the approved snapshot changed (`detail` names why), or the keyboard hook is not armed. Nothing was injected; ask the human or set `CU_CONFIRM_RISK=0` |
+| `act` returned `ok:false` / `stop_reason` set | the batch stopped at `stopped_at`; `stop_reason` is one of `error` / `refused:<code>` / `interrupted:user-input|stop` / `postcondition-fail` / `session-stopped` / `batch-time-budget`; the remaining entries are `skipped` with `skipped_reason` |
+| `warnings:["human-yield hook unavailable"]` | the `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hook thread could not start; the yield gate degrades to the focus/target gates (`control_status.human_yield.armed:false`) |
+| `fast_reused:true` and a different `baseline_pct` | `--fast` reused the previous after frame; on a reused row `baseline_pct` is after vs one live noise frame, not first vs before (noise floor is still live) |
+| `lossless_incomplete` in an audit row | `CU_REPLAY_LOSSLESS=1` could not write all PNG frames for that action; `replay.py` reports it in its own bucket, never as a mismatch |
 | `uia_available: false` in `--selftest` / `inspect` | `comtypes` missing (`comtypes-unavailable`) or not Windows (`not-windows`); server still runs: use `screenshot` + coordinates (scale by `coord_map`) instead of UIA |
 | `refused:"coord-basis-missing"` | `coord_space:"image"` needs a basis from the last **attached** image of that target (or multi-display `display:N` bases are ambiguous). Take `screenshot(..., include_image=true)` (same `window:`), or use `coord_space:"capture"` |
 | `refused:"element-stale"` / `element-not-found` | the UIA tree changed and the ref's element is gone (or its ControlType/AutomationId changed): call `inspect` again and use the fresh ref — never act on a look-alike |
@@ -419,5 +513,5 @@ rm -f <config dir>/team-mode.computeruse-declined   # 4. only if you declined
 | `refused:"session-not-started"` | the caller did not bracket the work: call `start({})` first (see **Session bracket & screen filter**). `stop({})` is always allowed |
 | `refused:"filter-unavailable"` / `refused:"filter-capture-leak"` on `start` | the session screen filter could not be enabled, or could not prove it stays out of AI captures, with `CU_SCREEN_FILTER_FAIL_CLOSED=1` (default). Check `control_status.filter.probe` / `computeruse --selftest --filter-probe`; the human exits are `CU_SCREEN_FILTER=off` or `CU_SCREEN_FILTER_FAIL_CLOSED=0` |
 | `refused:"reserved-hotkey"` | the combo is `Ctrl+Alt+Shift` + `F6..F12` (human-only panic ladder); nothing was injected and no budget was charged |
-| `refused:"sensitive-target"` | the foreground window is a terminal; use `stop(reason:"need_human")` or have the human set `CU_ALLOW_TERMINAL_TYPING=1` |
+| `refused:"sensitive-target"` | the foreground window is a terminal (use `stop(reason:"need_human")` or have the human set `CU_ALLOW_TERMINAL_TYPING=1`), or the target process is excluded by `CU_APP_ALLOWLIST`/`CU_APP_DENYLIST` (`detail.reason:"app-not-allowed"`) |
 | Audit path changed after P0 | rows now live under `<date>\<pid>-<sid8>\s<session_seq:06d>\actions.jsonl` with 6-digit `action_id` (`a000001`) and a `global_seq`; legacy `<date>\<sid8>` directories are still recognised and swept |
