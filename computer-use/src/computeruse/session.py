@@ -79,9 +79,10 @@ EXEC_MODES = ("parallel", "coexist", "virtual-desktop")
 def execution_mode_setting(env: dict | None = None) -> dict:
     """(requested, warning) for CU_EXECUTION_MODE, read once at process start.
 
-    The P0 build only implements the local `coexist` channel; a requested
-    `parallel` / `virtual-desktop` is reported (never silently dropped) and the
-    effective mode stays `coexist` with an explicit warning.
+    `coexist` and `virtual-desktop` are implemented (the latter enters a virtual
+    desktop workspace on start and leaves it on stop); `parallel` (child session)
+    is not implemented in this build, so it is reported (never silently dropped)
+    and the effective mode falls back to `coexist` with an explicit warning.
     """
     source = os.environ if env is None else env
     raw = source.get("CU_EXECUTION_MODE")
@@ -96,7 +97,7 @@ def execution_mode_setting(env: dict | None = None) -> dict:
                 "falling back to 'coexist'"
             ),
         }
-    if value != "coexist":
+    if value == "parallel":
         return {
             "requested": value,
             "warning": (
@@ -104,7 +105,7 @@ def execution_mode_setting(env: dict | None = None) -> dict:
                 "running 'coexist'"
             ),
         }
-    return {"requested": "coexist", "warning": None}
+    return {"requested": value, "warning": None}
 
 
 # =========================================================================

@@ -11,8 +11,9 @@ These are the independent spot-checks for the first P0 package:
   documented priority (panic > exhausted finite budget > ready);
 * a finite `--budget 7` allows exactly seven mutating actions and refuses the
   eighth as `budget-exhausted` without charging it;
-* `stop` still hides the session filter and reports `workspace_left:false`
-  when a session believed it entered a virtual desktop.
+* `stop` still hides the session filter and leaves the virtual desktop
+  workspace the session entered; a failed leave reports `workspace_left:false`
+  with a warning while the filter is still taken down.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from computeruse import cli as cli_mod
 from computeruse import input as input_mod
 from computeruse import safety as safety_mod
 from computeruse import session as session_mod
+from computeruse import workspace as workspace_mod
 from computeruse.capture import Frame
 from computeruse.server import ComputerUseServer
 
@@ -299,22 +301,85 @@ def test_finite_budget_of_seven_allows_seven_and_refuses_the_eighth(
     assert srv.budget.used == 7
 
 
-def test_stop_still_hides_the_filter_and_reports_workspace_left_false(
+class FakeWorkspaceDriver:
+    """No COM, no real desktop: an in-memory two-desktop world."""
+
+    method = "hotkey"
+
+    def __init__(self):
+        self.current = "user-desk"
+        self.hotkeys: list[str] = []
+        self.fail_switch = False
+
+    def current_desktop_id(self):
+        return self.current
+
+    def new_desktop(self):
+        self.hotkeys.append("win+ctrl+d")
+        self.current = "agent-desk"
+
+    def switch_right(self):
+        self.hotkeys.append("win+ctrl+right")
+        if self.fail_switch:
+            raise RuntimeError("hotkey blocked")
+        self.current = "user-desk" if self.current == "agent-desk" else "agent-desk"
+
+    def move_window_to_desktop(self, hwnd, desktop_id):
+        pass
+
+
+def _enter_workspace(srv, driver):
+    ws = workspace_mod.VirtualDesktopWorkspace(
+        driver=driver, allow_move=False, idle_s=0.0, sleep=lambda _s: None
+    )
+    ws.entered = True
+    ws.name = "task"
+    ws.user_desktop_id = "user-desk"
+    ws.bound_desktop_id = "agent-desk"
+    ws.active_desktop_id = "agent-desk"
+    driver.current = "agent-desk"
+    srv.workspace = ws
+    srv.session.exec_mode_effective = "virtual-desktop"
+    srv.session.workspace_entered_by_session = True
+    return ws
+
+
+def test_stop_hides_the_filter_and_leaves_the_virtual_desktop_workspace(
     tmp_path, monkeypatch, isolated_lease
 ):
     fake = FakeFilter()
     srv = make_server(tmp_path, monkeypatch, filter_backend=fake)
     srv.call_tool("start", {})
     assert fake.active is True
-    # A session that believes it entered a virtual desktop: this build has no
-    # leave primitive, and stop must say so instead of claiming it left.
-    srv.session.exec_mode_effective = "virtual-desktop"
-    srv.session.workspace_entered_by_session = True
+    driver = FakeWorkspaceDriver()
+    ws = _enter_workspace(srv, driver)
+    stopped = body_of(srv.call_tool("stop", {}))
+    assert stopped["ok"] is True and stopped["was_active"] is True
+    assert stopped["result"]["filter_off"] is True
+    assert stopped["result"]["workspace_left"] is True
+    assert "win+ctrl+right" in driver.hotkeys
+    assert driver.current == "user-desk"
+    assert ws.entered is False
+    assert not stopped["warnings"]
+    assert fake.active is False and fake.hide_calls == 1
+    assert srv.session.workspace_entered_by_session is False
+    assert srv.session.state == "IDLE"
+
+
+def test_stop_still_hides_the_filter_when_workspace_leave_fails(
+    tmp_path, monkeypatch, isolated_lease
+):
+    fake = FakeFilter()
+    srv = make_server(tmp_path, monkeypatch, filter_backend=fake)
+    srv.call_tool("start", {})
+    driver = FakeWorkspaceDriver()
+    _enter_workspace(srv, driver)
+    driver.fail_switch = True
     stopped = body_of(srv.call_tool("stop", {}))
     assert stopped["ok"] is True and stopped["was_active"] is True
     assert stopped["result"]["filter_off"] is True
     assert stopped["result"]["workspace_left"] is False
-    assert any("workspace" in warning for warning in stopped["warnings"])
+    assert any("workspace leave failed" in warning for warning in stopped["warnings"])
     assert fake.active is False and fake.hide_calls == 1
     assert srv.session.workspace_entered_by_session is False
     assert srv.session.state == "IDLE"

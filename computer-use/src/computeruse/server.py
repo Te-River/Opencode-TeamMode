@@ -28,10 +28,12 @@ import time
 import traceback
 from datetime import datetime
 
-from . import SERVER_NAME, __version__, audit as audit_mod, capture, capture_backend as capture_backend_mod, confirmation as confirmation_mod, diff, dpi, indicator as indicator_mod, input as input_mod, native_input, postcondition as postcondition_mod, risk as risk_mod, safety, session as session_mod, uia as uia_mod, winevent as winevent_mod
+from . import SERVER_NAME, __version__, audit as audit_mod, capture, capture_backend as capture_backend_mod, confirmation as confirmation_mod, diff, dpi, indicator as indicator_mod, input as input_mod, native_input, postcondition as postcondition_mod, risk as risk_mod, safety, session as session_mod, uia as uia_mod, winevent as winevent_mod, workspace as workspace_mod
 
 DEFAULT_BUDGET = 0
 DEFAULT_TTL_DAYS = 7
+# Poll interval of the CU_WORKSPACE_IDLE_S timer (seconds).
+WORKSPACE_IDLE_POLL_S = 0.05
 
 # `--fast` rolling baseline: reuse the previous action's after frame as this
 # action's before frame ONLY when every condition still holds and it is fresh.
@@ -78,6 +80,32 @@ HINT_BUDGET = (
     "adjust --budget or restart this MCP server."
 )
 HINT_NOT_STARTED = "Call start() before any computeruse tool; stop() is always allowed."
+HINT_WORKSPACE_NOT_ACTIVE = (
+    "The active virtual desktop is not this session's bound agent desktop (or its id could not "
+    "be read): nothing was done. workspace(action='enter') switches back to the bound desktop, "
+    "workspace(action='status') is a read-only look, workspace(action='leave') returns to the "
+    "user desktop, and stop() is never blocked."
+)
+HINT_WORKSPACE_UNAVAILABLE = (
+    "The virtual desktop workspace is not available here (Windows-only COM "
+    "IVirtualDesktopManager or COM initialisation failed, or workspace(enter) was called in a "
+    "session that is not CU_EXECUTION_MODE=virtual-desktop): nothing was changed; continue on "
+    "the current desktop."
+)
+HINT_WORKSPACE_UNVERIFIED = (
+    "The virtual desktop switch could not be verified (the active desktop id was not readable "
+    "back): nothing is assumed about where the desktop went; call workspace(action='status'), "
+    "or stop() / start() to recover from an orphan workspace desktop."
+)
+HINT_WORKSPACE_SWITCH_FAILED = (
+    "The virtual desktop switch did not reach the target desktop within the hotkey step limit "
+    "(Win+Ctrl+D / Win+Ctrl+Right, at most 12 steps; a third-party shortcut may conflict): check "
+    "workspace(action='status') and retry."
+)
+HINT_WORKSPACE_ERROR = (
+    "The virtual desktop operation raised an error; nothing else was changed. Check "
+    "workspace(action='status') and continue on the current desktop."
+)
 HINT_RESERVED_HOTKEY = (
     "This key combination is reserved for the human (panic ladder / confirmation / hand-off). "
     "Nothing was injected and the action budget was not charged; call stop(reason='need_human') "
@@ -535,6 +563,32 @@ TOOL_SPECS: list[dict] = [
             "unsure what state the desktop is in."
         ),
         "inputSchema": {"type": _OBJECT, "additionalProperties": False, "properties": {}},
+    },
+    {
+        "name": "workspace",
+        "description": (
+            "Virtual desktop workspace. action='enter' creates (or reuses the bound) agent virtual "
+            "desktop and switches to it (charges 1 action budget); action='leave' switches back to "
+            "the user desktop (never budget-charged and never refused by the budget); action='status' "
+            "reads the desktop ids without changing anything. stop() leaves a workspace the session "
+            "entered. action='enter' is only available when the session's execution mode is "
+            "virtual-desktop (CU_EXECUTION_MODE=virtual-desktop); a coexist session refuses it with "
+            "workspace-unavailable. action='leave' and action='status' work in every mode."
+        ),
+        "inputSchema": {
+            "type": _OBJECT,
+            "additionalProperties": False,
+            "required": ["action"],
+            "properties": {
+                "action": {"type": "string", "enum": ["enter", "leave", "status"]},
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80,
+                    "description": "optional workspace name: re-enter with the same name reuses the bound desktop, a different name creates a new one",
+                },
+            },
+        },
     },
     {
         "name": "inspect",
@@ -1066,6 +1120,7 @@ class ComputerUseServer:
         filter_backend: session_mod.FilterBackend | None = None,
         input_monitor=None,
         fast: bool = False,
+        workspace=None,
     ):
         self.budget = safety.ActionBudget(budget)
         # `--fast` rolling-baseline reuse (default off; see _fast_signature).
@@ -1086,7 +1141,18 @@ class ComputerUseServer:
             os.environ.get("CU_REPLAY_LOSSLESS"), False
         )
         self._replay_stats = {"frames_written": 0, "failures": 0}
-        self.panic = safety.PanicHotkey()
+        # P0.5 virtual desktop workspace: the panic hotkey thread only QUEUES a
+        # leave request (`request_leave`); the COM/hotkey leave runs on the
+        # server thread, drained at the top of call_tool.
+        self.workspace = (
+            workspace if workspace is not None else workspace_mod.VirtualDesktopWorkspace()
+        )
+        # CU_WORKSPACE_IDLE_S: independent idle timer (suspended while the
+        # session is ACTIVE; started lazily on the first successful enter).
+        self._workspace_activity_mono: float | None = None
+        self._workspace_idle_stop: threading.Event | None = None
+        self._workspace_idle_thread: threading.Thread | None = None
+        self.panic = safety.PanicHotkey(on_user_takeover=self.workspace.request_leave)
         # P1.5 shared-channel policy: env knobs are read ONCE at startup.
         self._human_policy = native_input.read_policy()
         self.input_monitor = (
@@ -1215,6 +1281,13 @@ class ComputerUseServer:
         # stopped, or the overlay outlives the server that owns it.
         try:
             self._teardown_session(trigger="shutdown", fast=True)
+        except Exception:
+            pass
+        # Stop the workspace idle timer BEFORE closing the workspace driver: a
+        # tick in flight would otherwise rebuild the driver after close().
+        self._stop_workspace_idle_timer()
+        try:
+            self.workspace.close()
         except Exception:
             pass
         self._stop_lease_timer()
@@ -2915,6 +2988,16 @@ class ComputerUseServer:
                 {"detail": probe["reason"], **self._sensitive_fields("secure-desktop")},
                 redact_from=redact_from,
             )
+        if sess.exec_mode_effective == "virtual-desktop":
+            # TOCTOU recheck right before the injection: a Win+Ctrl+Left just
+            # before SendInput must not deliver the click to the user's desktop.
+            active = self.workspace.current_desktop_id()
+            bound = self.workspace.bound_desktop_id
+            if not active or not bound or active != bound:
+                return self._refuse(
+                    action, "workspace-not-active", args_echo, HINT_WORKSPACE_NOT_ACTIVE,
+                    {"workspace": self._workspace_status()}, redact_from=redact_from,
+                )
         return None
 
     def _mutate(
@@ -3329,6 +3412,11 @@ class ComputerUseServer:
             "capture_timeouts": capture_timeouts,
             "capture_reason": reason,
             "focus": audit_mod.redact_focus(focus),
+            "active_desktop_id": (
+                self.workspace.active_desktop_id
+                if self.session.exec_mode_effective == "virtual-desktop"
+                else None
+            ),
             "duration_ms": duration_ms,
             "budget_used": self.budget.snapshot()["used"],
             "frames": frames,
@@ -3857,6 +3945,7 @@ class ComputerUseServer:
                 "dpi_method": report["method"],
             },
             "session": self._session_summary(),
+            "workspace": self._workspace_status(),
             "lease": self._lease_block(),
             "fast": {
                 "enabled": bool(self._fast),
@@ -4953,6 +5042,11 @@ class ComputerUseServer:
                 "cursor_before": cursor_before,
                 "cursor_after": cursor_after,
                 "moved": moved,
+                "active_desktop_id": (
+                    self.workspace.active_desktop_id
+                    if self.session.exec_mode_effective == "virtual-desktop"
+                    else None
+                ),
                 "postcondition": postcondition,
                 "checks": checks,
                 "duration_ms": duration_ms,
@@ -5142,6 +5236,11 @@ class ComputerUseServer:
         if not isinstance(args, dict):
             raise ToolFailure("args: expected object")
         self._confirmed_binding = None
+        # Any call (refused or not) is activity for the workspace idle timer.
+        self._workspace_activity_mono = self.session.clock()
+        # A leave queued by the panic hotkey thread runs here, on the server
+        # thread, before any gate can refuse the call.
+        self._drain_workspace_leave_request()
         if self.session.state == session_mod.ACTIVE:
             # Any MCP call — refused or not — is activity for the idle lease.
             self.session.refresh_lease()
@@ -5194,22 +5293,34 @@ class ComputerUseServer:
                     {"target": terminal_detail, **self._sensitive_fields("terminal-input")},
                     redact_from=args,
                 ))
+        workspace_status_only = self._is_workspace_status(name, args)
         # c. human hand-off
-        if sess.session_mode == "human-handoff" and not (name in READ_ONLY or dry_run):
+        if sess.session_mode == "human-handoff" and not (name in READ_ONLY or dry_run or workspace_status_only):
             return _content(self._refuse(
                 name, "user-took-control", args, HINT_HANDOFF,
                 {"session": {"handoff": True}}, redact_from=args,
             ))
         # d. controller lease
-        if sess.role == "observer" and not (name in READ_ONLY or dry_run):
+        if sess.role == "observer" and not (name in READ_ONLY or dry_run or workspace_status_only):
             return _content(self._refuse(
                 name, "controller-busy", args, HINT_OBSERVER,
                 {"session": {"role": "observer", "session_seq": sess.session_seq}}, redact_from=args,
             ))
-        # e. workspace gate — only virtual-desktop sessions bind a workspace, and
-        #    this build only runs coexist sessions.
+        # e. workspace gate — only virtual-desktop sessions bind a workspace;
+        #    the active desktop id must equal the session's bound desktop id.
+        #    The `workspace` tool itself is exempt: `status` is a pure read,
+        #    `enter` switches back to the bound desktop (the only way back),
+        #    `leave` returns the user's desktop.  `stop` never reaches this gate.
+        if sess.exec_mode_effective == "virtual-desktop" and name != "workspace":
+            active = self.workspace.current_desktop_id()
+            bound = self.workspace.bound_desktop_id
+            if not active or not bound or active != bound:
+                return _content(self._refuse(
+                    name, "workspace-not-active", args, HINT_WORKSPACE_NOT_ACTIVE,
+                    {"workspace": self._workspace_status()}, redact_from=args,
+                ))
         # f. panic gate
-        if self.panic.state != "ai" and name not in READ_ONLY and not dry_run:
+        if self.panic.state != "ai" and name not in READ_ONLY and not dry_run and not workspace_status_only:
             self._indicate_for_args(name, args)
             return _content(self._refuse(
                 name, "user-took-control", args, self._hint_user_control(),
@@ -5240,6 +5351,11 @@ class ComputerUseServer:
                 if blocked is not None:
                     return blocked
         return sess.executor.execute(name, args)
+
+    @staticmethod
+    def _is_workspace_status(name: str, args: dict) -> bool:
+        """`workspace(action='status')` is the workspace's pure read: allowed where READ_ONLY is."""
+        return name == "workspace" and str(args.get("action") or "") == "status"
 
     def _preflight_key(self, args: dict) -> dict | None:
         """Whole-combo key validation: every segment must resolve, reserved combos refuse."""
@@ -6071,9 +6187,23 @@ class ComputerUseServer:
         }
 
     def _workspace_status(self) -> dict:
+        sess = self.session
+        info = self.workspace.status_info()
+        idle_s = float(info.get("idle_s") or 0.0)
         return {
-            "entered": bool(self.session.workspace_entered_by_session),
-            "mode": self.session.exec_mode_effective,
+            "entered": bool(sess.workspace_entered_by_session or info.get("entered")),
+            "mode": sess.exec_mode_effective,
+            "exec_mode": sess.exec_mode_effective,
+            "name": info.get("name"),
+            "active_desktop_id": info.get("active_desktop_id"),
+            "bound_desktop_id": info.get("bound_desktop_id"),
+            "user_desktop_id": info.get("user_desktop_id"),
+            "method": info.get("method", "hotkey"),
+            "allow_move": bool(info.get("allow_move")),
+            "idle_s": idle_s,
+            # CU_WORKSPACE_IDLE_S is suspended while the session is ACTIVE:
+            # CU_SESSION_IDLE_S owns the lease and stop() owns the leave then.
+            "idle_effective_s": 0.0 if sess.state == session_mod.ACTIVE else idle_s,
         }
 
     def _already_active_envelope(self) -> dict:
@@ -6135,6 +6265,7 @@ class ComputerUseServer:
             sess.session_seq += 1
             sess.attempt_stop_event = attempt_stop
             sess.label = args.get("label")
+            sess.workspace_entered_by_session = False
             sess.state = session_mod.STARTING
         lease = None
         filter_started = False
@@ -6198,10 +6329,35 @@ class ComputerUseServer:
             sess.exec_mode_effective = "coexist"
             sess.execution_backend = "local"
             sess.fallback_applied = None
-            if sess.requested_exec_mode != "coexist":
+            if sess.requested_exec_mode == "virtual-desktop" and role == "controller":
+                sess.exec_mode_effective = "virtual-desktop"
+            elif sess.requested_exec_mode != "coexist":
                 sess.fallback_applied = f"{sess.requested_exec_mode}->coexist"
             if sess.exec_mode_warning:
                 start_warnings.append(sess.exec_mode_warning)
+            if sess.requested_exec_mode == "virtual-desktop" and role != "controller":
+                start_warnings.append(
+                    "observer session does not enter a virtual desktop workspace; running 'coexist'"
+                )
+            if sess.exec_mode_effective == "virtual-desktop":
+                if attempt_stop.is_set():
+                    return self._rollback_start(
+                        args, "session-busy", "start aborted by stop()",
+                        lease=lease, filter_started=filter_started,
+                    )
+                try:
+                    self.workspace.enter(None)
+                except Exception as exc:
+                    code, detail = self._workspace_error_code(exc)
+                    return self._rollback_start(
+                        args, code, self._workspace_hint(code),
+                        {"workspace": self._workspace_status(), "detail": detail},
+                        lease=lease, filter_started=filter_started,
+                    )
+                with sess.cv:
+                    sess.workspace_entered_by_session = True
+                self._workspace_activity_mono = sess.clock()
+                self._ensure_workspace_idle_timer()
             if role == "controller":
                 try:
                     fres = sess.filter_backend.start_session_filter()
@@ -6236,7 +6392,6 @@ class ComputerUseServer:
                     sess.started_at_mono = sess.clock()
                     sess.last_activity_mono = sess.started_at_mono
                     sess.session_mode = "running"
-                    sess.workspace_entered_by_session = False
                     sess.stop_event = threading.Event()
                     sess.attempt_stop_event = None
                     sess.session_start_used = self.budget.used
@@ -6330,6 +6485,14 @@ class ComputerUseServer:
             except Exception as exc:
                 warnings.append(f"filter hide failed: {type(exc).__name__}: {exc}")
             sess.filter_active = False
+        if sess.workspace_entered_by_session:
+            # Rollback is reverse order: filter off -> leave the workspace the
+            # start entered -> release the controller lease.
+            try:
+                self.workspace.leave()
+            except Exception as exc:
+                warnings.append(f"workspace leave failed: {type(exc).__name__}: {exc}")
+            sess.workspace_entered_by_session = False
         if lease is not None:
             try:
                 lease.release()
@@ -6501,9 +6664,17 @@ class ComputerUseServer:
             self._release_held_inputs(warnings)
             filter_off = self._hide_session_filter(warnings)
             workspace_left: bool | str = "n/a"
-            if sess.exec_mode_effective == "virtual-desktop" and sess.workspace_entered_by_session:
-                workspace_left = False
-                warnings.append("workspace leave is not available in this build")
+            if sess.workspace_entered_by_session:
+                # Leave bypasses the workspace-not-active gate: stop always tries
+                # to hand the user's desktop back.  A failed leave still takes the
+                # filter down (done above) and reports workspace_left:false; a
+                # no-op leave (left False) is reported as NOT left, never as True.
+                try:
+                    leave_result = self.workspace.leave()
+                    workspace_left = bool(leave_result.get("left"))
+                except Exception as exc:
+                    workspace_left = False
+                    warnings.append(f"workspace leave failed: {type(exc).__name__}: {exc}")
                 sess.workspace_entered_by_session = False
             held = sess.owns_controller_mutex
             lease_released = sess.release_lease()
@@ -6610,7 +6781,9 @@ class ComputerUseServer:
 
     def _dispatch_tool(self, name: str, args: dict) -> dict:
         """Run one tool body after preflight and routing.  No gates live here."""
-        assert name in MUTATING or name in READ_ONLY or name in COMPOSITE, f"{name} is missing from the tool contract sets"
+        assert (
+            name in MUTATING or name in READ_ONLY or name in COMPOSITE or name in WORKSPACE_SET
+        ), f"{name} is missing from the tool contract sets"
         self._ensure_runtime()
         target = getattr(self, "_dispatch_target", None)
         target_window = dict(target) if target else None
@@ -6620,6 +6793,8 @@ class ComputerUseServer:
             return self._screenshot(args)
         if name == "control_status":
             return self._control_status(args)
+        if name == "workspace":
+            return self._workspace_tool(args)
         if name == "list_windows":
             return self._list_windows(args)
         if name == "wait":
@@ -6810,6 +6985,238 @@ class ComputerUseServer:
             raise ToolFailure(f"unhandled tool: {name}")
 
         return {"content": [{"type": "text", "text": _one_line(envelope)}], "isError": False}
+
+    # -- workspace tool (P0.5) ---------------------------------------------
+    @staticmethod
+    def _workspace_hint(code: str) -> str:
+        return {
+            "workspace-not-active": HINT_WORKSPACE_NOT_ACTIVE,
+            "workspace-unavailable": HINT_WORKSPACE_UNAVAILABLE,
+            "workspace-unverified": HINT_WORKSPACE_UNVERIFIED,
+            "workspace-switch-failed": HINT_WORKSPACE_SWITCH_FAILED,
+        }.get(code, HINT_WORKSPACE_ERROR)
+
+    @staticmethod
+    def _workspace_error_code(exc: Exception) -> tuple[str, str]:
+        if isinstance(exc, workspace_mod.WorkspaceError):
+            code = getattr(exc, "code", "workspace-error")
+            if code not in REFUSAL_CODES:
+                code = "workspace-error"
+            return code, str(exc)
+        return "workspace-error", f"{type(exc).__name__}: {exc}"
+
+    def _refuse_workspace(self, args: dict, exc: Exception) -> dict:
+        code, detail = self._workspace_error_code(exc)
+        return self._refuse(
+            "workspace", code, args, self._workspace_hint(code),
+            {"workspace": self._workspace_status(), "detail": detail},
+            redact_from=args,
+        )
+
+    def _workspace_tool(self, args: dict) -> dict:
+        """workspace(action=enter|leave|status[, name]): enter charges 1 budget; leave/status free."""
+        action = str(args.get("action") or "")
+        raw_name = args.get("name")
+        name = str(raw_name).strip() if isinstance(raw_name, str) and str(raw_name).strip() else None
+        started = time.perf_counter()
+        if action == "enter":
+            # Only a virtual-desktop session may enter a workspace: that mode
+            # runs the workspace-not-active gate.  A coexist session has no
+            # desktop gate protecting the user's desktop, so enter is refused
+            # before any budget charge or driver call.
+            if self.session.exec_mode_effective != "virtual-desktop":
+                return _content(self._refuse(
+                    "workspace", "workspace-unavailable", args,
+                    HINT_WORKSPACE_UNAVAILABLE,
+                    {
+                        "workspace": self._workspace_status(),
+                        "detail": (
+                            "workspace(enter) is only available in a CU_EXECUTION_MODE=virtual-desktop "
+                            f"session; this session runs '{self.session.exec_mode_effective}' and has "
+                            "no workspace-not-active gate protecting the user's desktop"
+                        ),
+                    },
+                    redact_from=args,
+                ))
+            if not self.budget.try_consume():
+                snapshot = self.budget.snapshot()
+                return _content(self._refuse(
+                    "workspace", "budget-exhausted", args,
+                    HINT_BUDGET.format(**snapshot), {"budget": snapshot}, redact_from=args,
+                ))
+            try:
+                result = self.workspace.enter(name)
+            except Exception as exc:
+                self.budget.refund()
+                return _content(self._refuse_workspace(args, exc))
+            self.session.workspace_entered_by_session = True
+            self._workspace_activity_mono = self.session.clock()
+            self._ensure_workspace_idle_timer()
+        elif action == "leave":
+            try:
+                result = self.workspace.leave()
+            except Exception as exc:
+                return _content(self._refuse_workspace(args, exc))
+            if result.get("left"):
+                self.session.workspace_entered_by_session = False
+        elif action == "status":
+            try:
+                result = self.workspace.status()
+            except Exception as exc:
+                return _content(self._refuse_workspace(args, exc))
+        else:  # pragma: no cover - the enum schema already rejects anything else
+            raise ToolFailure(f"workspace: unknown action {action!r}")
+        action_id = self.audit.next_action_id() if action in ("enter", "leave") else None
+        audit_info = self.audit.append(
+            {
+                "ts": datetime.now().isoformat(timespec="milliseconds"),
+                "action_id": action_id,
+                "action": "workspace",
+                "workspace_action": action,
+                "args_echo": audit_mod.redact_args("workspace", args),
+                "entered": bool(self.workspace.entered),
+                "name": self.workspace.name,
+                "active_desktop_id": self.workspace.active_desktop_id,
+                "bound_desktop_id": self.workspace.bound_desktop_id,
+                "steps": result.get("steps"),
+                "reused": result.get("reused"),
+                "duration_ms": int(round((time.perf_counter() - started) * 1000)),
+                "budget_used": self.budget.snapshot()["used"],
+            }
+        )
+        envelope = {
+            "ok": True,
+            "action": "workspace",
+            "workspace_action": action,
+            **result,
+            "workspace": self._workspace_status(),
+            "budget": self._budget_block(),
+            "audit": audit_info,
+            "hint": None,
+        }
+        return _content(envelope)
+
+    def _drain_workspace_leave_request(self) -> None:
+        """Run a leave queued by the panic hotkey thread on THIS (server) thread.
+
+        The hotkey thread must never touch COM; it only sets a flag.  The leave
+        is executed on the next call on the server thread.
+        """
+        if not self.workspace.take_leave_request():
+            return
+        if not getattr(self.workspace, "entered", False):
+            # Nothing entered: leave() would be a no-op anyway, and must not
+            # initialise COM on a session that never used a workspace.
+            return
+        try:
+            result = self.workspace.leave()
+        except Exception as exc:
+            self._log(f"queued workspace leave failed: {type(exc).__name__}: {exc}")
+            return
+        if result.get("left"):
+            self.session.workspace_entered_by_session = False
+
+    # -- CU_WORKSPACE_IDLE_S: independent idle timer -----------------------
+    def _workspace_idle_s(self) -> float:
+        try:
+            return float(getattr(self.workspace, "idle_s", 0.0) or 0.0)
+        except Exception:
+            return 0.0
+
+    def _ensure_workspace_idle_timer(self) -> None:
+        """Start the idle timer lazily (only when CU_WORKSPACE_IDLE_S > 0)."""
+        if self._workspace_idle_s() <= 0:
+            return
+        thread = self._workspace_idle_thread
+        stop = self._workspace_idle_stop
+        if thread is not None and thread.is_alive() and (stop is None or not stop.is_set()):
+            return
+        stop = threading.Event()
+        self._workspace_idle_stop = stop
+        thread = threading.Thread(
+            target=self._workspace_idle_loop, args=(stop,),
+            name="computeruse-workspace-idle", daemon=True,
+        )
+        self._workspace_idle_thread = thread
+        thread.start()
+
+    def _stop_workspace_idle_timer(self, join_s: float = 0.2) -> None:
+        stop = self._workspace_idle_stop
+        thread = self._workspace_idle_thread
+        if stop is not None:
+            stop.set()
+        if thread is not None and thread.is_alive() and join_s > 0:
+            try:
+                thread.join(join_s)
+            except Exception:
+                pass
+        self._workspace_idle_stop = None
+        self._workspace_idle_thread = None
+
+    def _workspace_idle_tick(self, now: float | None = None) -> bool:
+        """One CU_WORKSPACE_IDLE_S check; True when an idle leave was performed.
+
+        Only an IDLE session may be auto-left: STARTING/ACTIVE/STOPPING are all
+        suspended (ACTIVE defers to CU_SESSION_IDLE_S; STARTING/STOPPING may be
+        mid-enter/teardown and must not race a leave).  Safe on the timer
+        thread: ComDesktopDriver creates its own COM manager/CoInitialize per
+        call.
+        """
+        sess = self.session
+        idle_s = self._workspace_idle_s()
+        if idle_s <= 0 or not self.workspace.entered:
+            return False
+        if sess.state != session_mod.IDLE:
+            return False
+        last = self._workspace_activity_mono
+        if last is None:
+            return False
+        now = sess.clock() if now is None else now
+        if (now - last) < idle_s:
+            return False
+        started = time.perf_counter()
+        try:
+            result = self.workspace.leave()
+        except Exception as exc:
+            self._log(f"workspace idle leave failed: {type(exc).__name__}: {exc}")
+            return False
+        if not result.get("left"):
+            return False
+        sess.workspace_entered_by_session = False
+        try:
+            self.audit.append(
+                {
+                    "ts": datetime.now().isoformat(timespec="milliseconds"),
+                    "action_id": None,
+                    "action": "workspace",
+                    "workspace_action": "leave",
+                    "trigger": "idle",
+                    "args_echo": {},
+                    "entered": bool(self.workspace.entered),
+                    "name": self.workspace.name,
+                    "active_desktop_id": self.workspace.active_desktop_id,
+                    "bound_desktop_id": self.workspace.bound_desktop_id,
+                    "steps": result.get("steps"),
+                    "reused": None,
+                    "duration_ms": int(round((time.perf_counter() - started) * 1000)),
+                    "budget_used": self.budget.snapshot()["used"],
+                }
+            )
+        except Exception as exc:
+            self._log(f"workspace idle audit failed: {type(exc).__name__}: {exc}")
+        return True
+
+    def _workspace_idle_loop(self, stop: threading.Event) -> None:
+        while not stop.is_set():
+            if not self.workspace.entered or self._workspace_idle_s() <= 0:
+                return
+            try:
+                if self._workspace_idle_tick():
+                    return
+            except Exception as exc:
+                self._log(f"workspace idle timer error: {type(exc).__name__}: {exc}")
+            if stop.wait(WORKSPACE_IDLE_POLL_S):
+                return
 
     def _instructions(self) -> str:
         """The initialize instructions, generated from the live tool table and budget."""

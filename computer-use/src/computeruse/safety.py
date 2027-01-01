@@ -208,14 +208,20 @@ PANIC_CANDIDATES = [
 ]
 
 class PanicHotkey:
-    """Global toggle between model control ("ai") and human control ("user")."""
+    """Global toggle between model control ("ai") and human control ("user").
 
-    def __init__(self) -> None:
+    `on_user_takeover` is called when the toggle flips to "user".  It runs ON
+    THE HOTKEY THREAD and must only QUEUE work (e.g. the workspace leave
+    request): COM and desktop switching stay on the server thread.
+    """
+
+    def __init__(self, on_user_takeover=None) -> None:
         self.state = "ai"
         self.count = 0
         self.armed = False
         self.combo: str | None = None
         self.error: str | None = None
+        self.on_user_takeover = on_user_takeover
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
@@ -226,6 +232,18 @@ class PanicHotkey:
         with self._lock:
             self.state = "user" if self.state == "ai" else "ai"
             self.count += 1
+            took_over = self.state == "user"
+        if took_over:
+            self._notify_user_takeover()
+
+    def _notify_user_takeover(self) -> None:
+        callback = self.on_user_takeover
+        if not callable(callback):
+            return
+        try:
+            callback()
+        except Exception:
+            pass  # the panic thread must never die on a queued callback
 
     def start(self, wait_s: float = 2.0) -> dict:
         if not IS_WINDOWS:

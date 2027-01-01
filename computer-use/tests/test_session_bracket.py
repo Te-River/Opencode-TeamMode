@@ -49,6 +49,7 @@ MINIMAL_ARGS = {
     "move": {"x": 5, "y": 6},
     "wait": {"ms": 0},
     "control_status": {},
+    "workspace": {"action": "status"},
     "inspect": {},
     "click_element": {"ref": "e1"},
     "set_value": {"ref": "e1", "text": TEXT_MARKER},
@@ -217,7 +218,7 @@ def test_terminal_contract_sets_and_session_gate_coverage():
     union = set().union(*sets)
     non_lifecycle = READ_ONLY | WORKSPACE_SET | MUTATING | COMPOSITE
     assert len(union) == 18
-    assert len(non_lifecycle) == 16  # includes unimplemented workspace (17 shipped = left minus workspace)
+    assert len(non_lifecycle) == 16  # all 16 non-lifecycle names are shipped (18 tools incl. start/stop)
     assert non_lifecycle.isdisjoint(LIFECYCLE)
     assert non_lifecycle | LIFECYCLE == union
     for spec in TOOL_SPECS:

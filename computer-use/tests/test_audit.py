@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import threading
 from datetime import date
 from pathlib import Path
 
@@ -443,3 +444,30 @@ def test_a_root_that_cannot_be_walked_is_named_not_reported_as_clean(tmp_path):
     assert "NotADirectoryError" in result["ttl_error"]
     assert "read error" in result["cap_reason"], result["cap_reason"]
     assert result["bytes"] == 0  # only what could be read, and the reason says so
+
+
+def test_concurrent_appends_keep_global_seq_unique_and_contiguous(tmp_path):
+    """The idle workspace timer is a second writer: append must be serialized."""
+    trail = make_trail(tmp_path)
+    per_thread = 25
+    errors = []
+    barrier = threading.Barrier(2)
+
+    def worker():
+        try:
+            barrier.wait(2.0)
+            for i in range(per_thread):
+                trail.append({"action": "noop", "i": i})
+        except Exception as exc:  # pragma: no cover - the assertion names it
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10.0)
+    assert errors == []
+    lines = trail.rows_file.read_text(encoding="utf-8").splitlines()
+    seqs = [json.loads(line)["global_seq"] for line in lines if line.strip()]
+    assert len(seqs) == 2 * per_thread
+    assert sorted(seqs) == list(range(1, 2 * per_thread + 1))

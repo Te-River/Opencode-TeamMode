@@ -51,6 +51,7 @@ import re
 import secrets
 import shutil
 import stat
+import threading
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -286,6 +287,9 @@ class AuditTrail:
         self.pid = int(os.getpid())
         self.clock = clock
         self._today = today
+        # The idle workspace timer is a second background writer: the append
+        # path (global_seq/_rows read-modify-write + file append) is serialized.
+        self._lock = threading.Lock()
         self._seq = 0
         self._session_seq = 0
         self._global_seq = 0
@@ -348,31 +352,36 @@ class AuditTrail:
         return path
 
     def append(self, row: dict) -> dict:
-        """Append one row; returns {row: <1-based line>, file: <abs path>}."""
-        target = self._ensure()
-        line = target / "actions.jsonl"
-        try:
-            self._global_seq += 1
-            row = dict(row)
-            row.setdefault("global_seq", self._global_seq)
-            # Every row names the session run it belongs to (an explicit value
-            # from the caller — session-start/stop pass it — always wins).
-            row.setdefault("session_seq", int(self._session_seq))
-            with line.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-            self._rows += 1
-            # Housekeeping rides the WRITE path (throttled), not only start-up
-            # and shutdown: a session that runs for hours must hit its own cap
-            # while it runs.  It cannot cost us the row — see _maybe_maintain.
-            self._rows_since_maintain += 1
-            self._maybe_maintain()
-            return {"row": self._rows, "file": str(line)}
-        except OSError as exc:
-            # An audit failure must be visible in the reply, never swallowed —
-            # an unaudited action is exactly the thing this file exists to stop.
-            return {"row": None, "file": None, "error": f"{type(exc).__name__}: {exc}"}
+        """Append one row; returns {row: <1-based line>, file: <abs path>}.
+
+        Serialized by an instance lock: the idle workspace timer writes rows
+        from its own thread, and `_global_seq` / `_rows` are read-modify-write.
+        """
+        with self._lock:
+            target = self._ensure()
+            line = target / "actions.jsonl"
+            try:
+                self._global_seq += 1
+                row = dict(row)
+                row.setdefault("global_seq", self._global_seq)
+                # Every row names the session run it belongs to (an explicit value
+                # from the caller — session-start/stop pass it — always wins).
+                row.setdefault("session_seq", int(self._session_seq))
+                with line.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                self._rows += 1
+                # Housekeeping rides the WRITE path (throttled), not only start-up
+                # and shutdown: a session that runs for hours must hit its own cap
+                # while it runs.  It cannot cost us the row — see _maybe_maintain.
+                self._rows_since_maintain += 1
+                self._maybe_maintain()
+                return {"row": self._rows, "file": str(line)}
+            except OSError as exc:
+                # An audit failure must be visible in the reply, never swallowed —
+                # an unaudited action is exactly the thing this file exists to stop.
+                return {"row": None, "file": None, "error": f"{type(exc).__name__}: {exc}"}
 
     def save_frame(self, image, action_id: str, kind: str) -> str | None:
         try:
