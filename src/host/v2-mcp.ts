@@ -47,6 +47,9 @@ const WHEEL_NAME = (ver: string): string => `computeruse_mcp-${ver}-py3-none-any
 const NET_TIMEOUT_MS = 15_000
 const INSTALL_TIMEOUT_MS = 300_000
 const SELFTEST_TIMEOUT_MS = 120_000
+/** How much of a failed child's stdout/stderr TAIL rides the reject message —
+ *  the evidence a trajectory row can show when `uv tool install` exits != 0. */
+const OUTPUT_TAIL_CHARS = 400
 // Anonymous (no credentials anywhere); GitHub's API requires a User-Agent, so
 // this is the minimum honest header set.
 const USER_AGENT = "opencode-team-mode"
@@ -191,7 +194,10 @@ function samePath(a: string, b: string): boolean {
 
 function errMessage(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err)
-  return msg.length > 200 ? `${msg.slice(0, 199)}…` : msg
+  // 1200, not 200: the install-failure message now carries a ~400-char
+  // stdout/stderr tail plus the uv provenance, and cutting that away is the
+  // diagnosis this change exists to keep (tm_stats renders error verbatim).
+  return msg.length > 1200 ? `${msg.slice(0, 1199)}…` : msg
 }
 
 function digestHex(digest: string): string {
@@ -369,12 +375,31 @@ function sha256OfFile(p: string): string {
   return h.digest("hex")
 }
 
-function runProcess(cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv; timeoutMs: number }): Promise<void> {
+/** Spawn with stdout/stderr piped: the TAIL of both streams travels with the
+ *  failure, because two live `mcp_auto` rows answered `uv exited 2` with no
+ *  evidence and the root cause stayed unknown — the row has to be able to say
+ *  WHY.  Accumulation keeps only the last OUTPUT_TAIL_CHARS, so a chatty child
+ *  cannot grow this process's memory. */
+export function runProcess(cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv; timeoutMs: number }): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { env: opts.env, windowsHide: true, stdio: "ignore" })
+    const child = spawn(cmd, args, { env: opts.env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
+    let out = ""
+    let errOut = ""
+    child.stdout?.on("data", (chunk) => {
+      out = (out + chunk.toString()).slice(-OUTPUT_TAIL_CHARS)
+    })
+    child.stderr?.on("data", (chunk) => {
+      errOut = (errOut + chunk.toString()).slice(-OUTPUT_TAIL_CHARS)
+    })
+    const failTail = (): string => {
+      const parts: string[] = []
+      if (errOut.trim()) parts.push(`stderr: ${errOut.trim()}`)
+      if (out.trim()) parts.push(`stdout: ${out.trim()}`)
+      return parts.length ? ` | ${parts.join(" | ")}` : ""
+    }
     const timer = setTimeout(() => {
       child.kill()
-      reject(new Error(`${cmd} timed out after ${opts.timeoutMs}ms`))
+      reject(new Error(`${cmd} timed out after ${opts.timeoutMs}ms${failTail()}`))
     }, opts.timeoutMs)
     child.on("error", (err) => {
       clearTimeout(timer)
@@ -382,26 +407,57 @@ function runProcess(cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv
     })
     child.on("close", (code) => {
       clearTimeout(timer)
-      if (code === 0) resolve()
-      else reject(new Error(`${cmd} exited ${code ?? "null"}`))
+      if (code === 0) resolve({ stdout: out, stderr: errOut })
+      else reject(new Error(`${cmd} exited ${code ?? "null"}${failTail()}`))
     })
   })
 }
 
+/** Where the `uv` this process spawns actually resolves from — the same PATH
+ *  walk spawn itself applies (win32 checks PATHEXT spellings).  "?" when PATH
+ *  names nothing: the failure line then says so instead of guessing. */
+export function resolveUvPath(): string {
+  const exts = process.platform === "win32" ? [...(process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";"), ""] : [""]
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+    if (!dir) continue
+    for (const ext of exts) {
+      const cand = path.join(dir, `uv${ext}`)
+      try {
+        if (fs.statSync(cand).isFile()) return cand
+      } catch {
+        /* keep walking PATH — one miss is not an answer */
+      }
+    }
+  }
+  return "?"
+}
+
 /** The installer's own recipe (scripts/install.ps1): UV_TOOL_DIR + UV_TOOL_BIN_DIR
  *  pinned to the version dir, then `uv tool install --force <wheel>`.  A uv that
- *  cannot even print its version is `uv-missing` — the entry stays. */
-async function defaultInstallWheel(wheelPath: string, verDir: string): Promise<void> {
+ *  cannot even print its version is `uv-missing` — the entry stays.  A FAILED
+ *  install also names where uv resolved from and which version it is: two live
+ *  rows said `uv exited 2` and nothing else, which could not be diagnosed. */
+export async function defaultInstallWheel(wheelPath: string, verDir: string, opts: { run?: typeof runProcess } = {}): Promise<void> {
+  // The runner seam exists so the suite can exercise THIS function's failure
+  // path (the uv provenance suffix) without a real uv on PATH; the default is
+  // runProcess, so production behaviour is byte-identical.
+  const run = opts.run ?? runProcess
+  let uvVersion = "?"
   try {
-    await runProcess("uv", ["--version"], { timeoutMs: 10_000 })
+    const probe = await run("uv", ["--version"], { timeoutMs: 10_000 })
+    uvVersion = probe.stdout.trim().split(/\r?\n/, 1)[0] || "?"
   } catch (err) {
     throw Object.assign(new Error(`uv not usable: ${errMessage(err)}`), { code: "uv-missing" })
   }
   fs.mkdirSync(verDir, { recursive: true })
-  await runProcess("uv", ["tool", "install", "--force", wheelPath], {
-    env: { ...process.env, UV_TOOL_DIR: verDir, UV_TOOL_BIN_DIR: path.join(verDir, "bin") },
-    timeoutMs: INSTALL_TIMEOUT_MS,
-  })
+  try {
+    await run("uv", ["tool", "install", "--force", wheelPath], {
+      env: { ...process.env, UV_TOOL_DIR: verDir, UV_TOOL_BIN_DIR: path.join(verDir, "bin") },
+      timeoutMs: INSTALL_TIMEOUT_MS,
+    })
+  } catch (err) {
+    throw Object.assign(new Error(`${errMessage(err)} | uv=${resolveUvPath()} (${uvVersion})`), { code: (err as { code?: string }).code })
+  }
 }
 
 async function defaultRunSelftest(exePath: string): Promise<void> {

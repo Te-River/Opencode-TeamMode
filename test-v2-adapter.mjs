@@ -7766,7 +7766,7 @@ console.log("47. 会话内嵌套 CLI 拦截 — create.before 判定表、注册
   console.log("   OK (roster one list; 11-row decision table + non-string inputs + quote protection; off/missing/register-failed distinct; refusal throws with exits and no command line; foreign/unknown/nameless skipped and counted; analysis throw fail-open; config key drives the boot; tm_stats four-way wording)")
 }
 
-console.log("48. computeruse MCP 自动更新（mcpAuto）— off/无缝/缺条目/网络回落/digest/uv/selftest/重放/异常，每态保留原条目；扫描镜像 CU-FindExe/releases 单 GET/env 旋钮/reload 失败文案/二次注册自愈")
+console.log("48. computeruse MCP 自动更新（mcpAuto）— off/无缝/缺条目/网络回落/digest/uv/selftest/重放/异常，每态保留原条目；扫描镜像 CU-FindExe/releases 单 GET/env 旋钮/reload 失败文案/二次注册自愈；resolveUvPath PATH 解析/install 失败 uv 出处后缀/1200 截断留尾/runProcess 超时分支")
 {
   const {
     applyMcpAutoUpdate,
@@ -7775,6 +7775,9 @@ console.log("48. computeruse MCP 自动更新（mcpAuto）— off/无缝/缺条�
     resolveReleasesDir,
     findExeInVersionDir,
     versionFromCommand,
+    runProcess,
+    resolveUvPath,
+    defaultInstallWheel,
   } = await import("./dist/host/v2-mcp.js")
   const { mcpAutoLines } = await import("./dist/tm/stats.js")
   const { CONFIG_KEYS } = await import("./dist/tm/config-layers.js")
@@ -8340,7 +8343,144 @@ console.log("48. computeruse MCP 自动更新（mcpAuto）— off/无缝/缺条�
     assert.equal(rows.length, 1, "行只发过一次 —— 自愈不重复发")
   }
 
-  console.log("   OK (registry trio + pure helpers incl. the env knob + the CU-FindExe scan; off zero calls; no-ctx-mcp / entry-missing / no-releases-dir; network falls back to local with set+reload once each and the entry's own args preserved; up-to-date zero writes; remote>local runs download→digest→install→selftest→set→reload once each via the releases endpoint (ONE GET, semver max, args preserved) and update never called; hash mismatch / uv missing / selftest failure all keep the entry; replay re-checks nothing and never loops; second registration refused; throws keep the entry; scan finds alternate layouts + a scan miss falls back to the entry's own version; no-reload-seam and reload-failed rows never print the switched sentence; tm_stats empty-case names the three real reasons; a second registration's promise self-heals without duplicating the row)")
+  // ㉒ install 失败 → 行契约不变，诊断全进 error；fake error ~296 字符且带独特尾标记，
+  //    钉住 errMessage 的 1200 上限（变异 1200→200 会切掉尾部，本例红）
+  {
+    resetMcpAutoGuard()
+    const root = mkReleases(["0.0.9"])
+    const wheel = wheelFor(Buffer.from("fake wheel bytes"))
+    const f = makeMcp({ entry: { type: "local", command: [path.join(root, "0.0.9", "computeruse-mcp", "Scripts", "computeruse.exe")] } })
+    // ~296-char error (head + 260 filler + unique tail marker): longer than the
+    // mutated cap (200), shorter than the real cap (1200)
+    const tailMark = "TAIL-PIN-7c4e"
+    const longErr = `uv exited 2 | stderr: ${"x".repeat(260)}${tailMark}`
+    assert.ok(longErr.length > 200, "fixture must outgrow the mutated cap or the case cannot go red")
+    const row = await applyMcpAutoUpdate({ mcp: f.mcp }, cfgFor(root), {
+      fetchJson: async () => [relItem("0.0.10", wheel.digest, "https://example.invalid/wheel")],
+      downloadWheel: async (url, dest) => {
+        const p = path.join(dest, "w.whl")
+        fs.writeFileSync(p, wheel.bytes)
+        return p
+      },
+      installWheel: async () => {
+        throw new Error(longErr)
+      },
+      runSelftest: async () => {
+        throw new Error("must not run")
+      },
+    })
+    assert.equal(row.reason, "install-failed")
+    assert.equal(row.error, longErr, "296 字符 < 1200 上限：error 逐字节原样，内层尾标记未被切（变异 1200→200 红）")
+    assert.equal(f.calls.set, 0, "安装失败不切换")
+    assert.deepEqual(f.state.entry.command, [path.join(root, "0.0.9", "computeruse-mcp", "Scripts", "computeruse.exe")], "保留原条目")
+  }
+
+  // ㉓ runProcess 捕获：必写 stderr 且退 2 的命令 → reject message 含 stderr 尾部 + 原 exited 前缀
+  {
+    let seen = null
+    try {
+      await runProcess(process.execPath, ["-e", "process.stderr.write('boom');process.exit(2)"], { timeoutMs: 10_000 })
+    } catch (err) {
+      seen = err
+    }
+    assert.ok(seen, "退 2 的命令必须 reject")
+    assert.match(seen.message, /boom/, "stderr 尾部进 message")
+    assert.match(seen.message, /exited 2/, "保留原 exited 前缀")
+  }
+
+  // ㉔ resolveUvPath：假 PATH 解析到该路径；PATH 指不到 = "?"；
+  //    win32 PATHEXT 序：带扩展名先于无扩展名（裸 uv 只作最后一档）
+  {
+    const root = mktmp("mcp-auto-uvpath")
+    const isWin = process.platform === "win32"
+    const eqPath = (got, want, msg) => assert.equal(isWin ? got.toLowerCase() : got, isWin ? want.toLowerCase() : want, msg)
+    const binDir = path.join(root, "bin")
+    fs.mkdirSync(binDir, { recursive: true })
+    const target = isWin ? path.join(binDir, "uv.exe") : path.join(binDir, "uv")
+    fs.writeFileSync(target, "fake uv")
+    const prevPath = process.env.PATH
+    const prevPatheXT = process.env.PATHEXT
+    try {
+      process.env.PATH = binDir
+      if (isWin) process.env.PATHEXT = ".EXE;.CMD;.BAT;.COM"
+      eqPath(resolveUvPath(), target, "假 PATH 上的 uv 被解析到（spawn 同一条走法）")
+      const emptyDir = path.join(root, "empty")
+      fs.mkdirSync(emptyDir, { recursive: true })
+      process.env.PATH = emptyDir
+      assert.equal(resolveUvPath(), "?", "PATH 指不到任何东西 = ?，不猜")
+      if (isWin) {
+        // 裸 uv 与 uv.cmd 同目录共存：.CMD 扩展名先于末尾空扩展名（裸拼写）被命中
+        const orderDir = path.join(root, "order")
+        fs.mkdirSync(orderDir, { recursive: true })
+        fs.writeFileSync(path.join(orderDir, "uv"), "bare")
+        fs.writeFileSync(path.join(orderDir, "uv.cmd"), "cmd")
+        process.env.PATH = orderDir
+        process.env.PATHEXT = ".EXE;.CMD;.BAT;.COM"
+        eqPath(resolveUvPath(), path.join(orderDir, "uv.cmd"), "PATHEXT 序：带扩展名先于无扩展名")
+      } else {
+        console.log("   SKIP (PATHEXT 序用例仅 win32 适用)")
+      }
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH
+      else process.env.PATH = prevPath
+      if (prevPatheXT === undefined) delete process.env.PATHEXT
+      else process.env.PATHEXT = prevPatheXT
+    }
+  }
+
+  // ㉕ defaultInstallWheel 本体失败路径（组 48 其余各例都注入 fake installWheel，绕过了本体）：
+  //    fake runner —— --version 成功、tool install 抛错 → 抛出的 message 含 uv exited + stderr 尾部 +
+  //    " | uv=" 出处后缀 + 版本串；安装方的 UV_TOOL_DIR/UV_TOOL_BIN_DIR 配方同时保留
+  {
+    const root = mktmp("mcp-auto-install")
+    const wheelPath = path.join(root, "w.whl")
+    const verDir = path.join(root, "0.0.10")
+    const calls = []
+    let seen = null
+    try {
+      await defaultInstallWheel(wheelPath, verDir, {
+        run: async (cmd, args, opts) => {
+          calls.push({ cmd, args, env: opts?.env })
+          if (args[0] === "--version") return { stdout: "uv 0.9.99-fake\n", stderr: "" }
+          throw new Error("uv exited 2 | stderr: fake-uv-tail")
+        },
+      })
+    } catch (err) {
+      seen = err
+    }
+    assert.ok(seen, "install 失败必须抛")
+    assert.match(seen.message, /uv exited 2/, "原退出原因带出")
+    assert.match(seen.message, /fake-uv-tail/, "stderr 尾部带出")
+    assert.match(seen.message, / \| uv=/, "uv 出处后缀被追加（变异：去掉后缀 → 红）")
+    assert.match(seen.message, /uv 0\.9\.99-fake/, "版本串来自 --version 探针")
+    assert.deepEqual(calls.map((c) => c.args.join(" ")), ["--version", `tool install --force ${wheelPath}`], "先探版本，再 tool install --force <wheel>")
+    assert.equal(calls[1].env?.UV_TOOL_DIR, verDir, "UV_TOOL_DIR 钉在版本目录（安装方配方）")
+    assert.equal(calls[1].env?.UV_TOOL_BIN_DIR, path.join(verDir, "bin"), "UV_TOOL_BIN_DIR 钉在版本目录的 bin")
+  }
+
+  // ㉖ runProcess 超时分支：睡过 timeoutMs 的命令 → reject 含 timed out；
+  //    超时前已写 stderr 的命令，尾部同时带出（超时分支带尾此前无测试）
+  {
+    let seen = null
+    try {
+      await runProcess(process.execPath, ["-e", "setTimeout(()=>{},2000)"], { timeoutMs: 300 })
+    } catch (err) {
+      seen = err
+    }
+    assert.ok(seen, "超时命令必须 reject")
+    assert.match(seen.message, /timed out after 300ms/, "超时 message 带超时值")
+    let seen2 = null
+    try {
+      await runProcess(process.execPath, ["-e", "process.stderr.write('slow-tail-marker');setTimeout(()=>{},4000)"], { timeoutMs: 1500 })
+    } catch (err) {
+      seen2 = err
+    }
+    assert.ok(seen2, "第二条超时命令必须 reject")
+    assert.match(seen2.message, /timed out/, "超时 message")
+    assert.match(seen2.message, /slow-tail-marker/, "超时前写入的 stderr 随尾部带出")
+  }
+
+  console.log("   OK (registry trio + pure helpers incl. the env knob + the CU-FindExe scan; off zero calls; no-ctx-mcp / entry-missing / no-releases-dir; network falls back to local with set+reload once each and the entry's own args preserved; up-to-date zero writes; remote>local runs download→digest→install→selftest→set→reload once each via the releases endpoint (ONE GET, semver max, args preserved) and update never called; hash mismatch / uv missing / selftest failure all keep the entry; replay re-checks nothing and never loops; second registration refused; throws keep the entry; scan finds alternate layouts + a scan miss falls back to the entry's own version; no-reload-seam and reload-failed rows never print the switched sentence; tm_stats empty-case names the three real reasons; a second registration's promise self-heals without duplicating the row; install failure carries the uv stderr tail in error with the row contract unchanged; runProcess rejects naming the exit code and the captured stderr tail; resolveUvPath resolves a fake PATH / empty = ? / win32 PATHEXT order extension-before-bare; defaultInstallWheel's own failure path carries uv exited + stderr tail + the | uv= provenance suffix + the version + the UV_TOOL_DIR recipe; errMessage's 1200 cap pinned by a ~296-char error (mutation 1200->200 goes red); runProcess timeout branch rejects with timed out and rides a stderr tail written before the kill)")
 }
 
 // B5: the group count is DERIVED from the numbered group headers this file
