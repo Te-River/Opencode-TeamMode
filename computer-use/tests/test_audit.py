@@ -391,10 +391,18 @@ def test_session_rotation_lands_in_pid_sid_run_dir_and_resets_action_seq(tmp_pat
     trail.append({"action": "key"})
     rows = [json.loads(line) for line in trail.rows_file.read_text(encoding="utf-8").splitlines()]
     assert [row["global_seq"] for row in rows] == [2, 3]
+    assert [row["session_seq"] for row in rows] == [1, 1], (
+        "append() stamps every row with the session run it belongs to"
+    )
+    # an explicit session_seq from the caller always wins (setdefault)
+    trail.append({"action": "note", "session_seq": 99})
+    rows = [json.loads(line) for line in trail.rows_file.read_text(encoding="utf-8").splitlines()]
+    assert rows[-1]["session_seq"] == 99
     trail.rotate_session(0)
     trail.append({"action": "wait"})
     rows = [json.loads(line) for line in trail.rows_file.read_text(encoding="utf-8").splitlines()]
-    assert [row["global_seq"] for row in rows] == [1, 4]
+    assert [row["global_seq"] for row in rows] == [1, 5]
+    assert [row["session_seq"] for row in rows] == [0, 0]
 
 
 def test_new_session_layout_evicts_the_session_run_and_its_empty_containers(tmp_path):

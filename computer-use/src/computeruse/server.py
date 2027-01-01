@@ -1079,6 +1079,13 @@ class ComputerUseServer:
         # mutex-name -> sha256[:12] digest, so control_status does not rehash
         # the SID-derived mutex name on every read.
         self._lease_digest_cache: dict[str, str] = {}
+        # P5: CU_REPLAY_LOSSLESS=1 writes raw-size lossless PNG frames
+        # (first/before/after) for 100%-deterministic replay; human/eval env,
+        # read once at startup.
+        self._replay_lossless = native_input._env_flag(
+            os.environ.get("CU_REPLAY_LOSSLESS"), False
+        )
+        self._replay_stats = {"frames_written": 0, "failures": 0}
         self.panic = safety.PanicHotkey()
         # P1.5 shared-channel policy: env knobs are read ONCE at startup.
         self._human_policy = native_input.read_policy()
@@ -1318,6 +1325,69 @@ class ComputerUseServer:
             time.sleep(seconds)
             return False
         return bool(cancel_event.wait(seconds))
+
+    # -- P5 lossless replay frames -------------------------------------------
+    def _save_lossless_frames(
+        self, action_id, first_img, before_img, after_img, *,
+        noise_img=None, baseline_source="first_vs_before",
+    ) -> tuple[dict | None, str | None]:
+        """Audit payload for CU_REPLAY_LOSSLESS: relative paths + BGRA sha1.
+
+        ALL THREE frames must be written (plus the noise frame when a `--fast`
+        reuse measured its floor from it); a partial set is reported as
+        `lossless_incomplete` instead of a half-verifiable `lossless` block —
+        replay has its own bucket for that and never mistakes it for a
+        mismatch.  Never raises: a failure returns (None, reason) and logs.
+
+        Only frames that were ACTUALLY used are written (never invented): the
+        normal path uses first/before/after; a `--fast` reuse has first == the
+        reused previous after frame and measures its floor from after vs noise
+        — that noise frame is saved too and `baseline_source` names the pair.
+        """
+        written = 0
+        failed = False
+        try:
+            def _write(kind, img):
+                nonlocal written
+                rel = self.audit.save_lossless_frame(img, action_id, kind)
+                if rel:
+                    written += 1
+                return rel
+
+            entries: dict = {}
+            for kind, img in (("first", first_img), ("before", before_img), ("after", after_img)):
+                if img is None:
+                    failed = True
+                    return None, f"missing-{kind}-image"
+                rel = _write(kind, img)
+                if not rel:
+                    failed = True
+                    return None, f"{kind}-save-failed"
+                entries[kind] = {
+                    "path": rel,
+                    "raw_bgra_sha1": capture.raw_bgra_sha1(img),
+                    "size": [int(img.width), int(img.height)],
+                }
+            if noise_img is not None:
+                rel = _write("noise", noise_img)
+                if not rel:
+                    failed = True
+                    return None, "noise-save-failed"
+                entries["noise"] = {
+                    "path": rel,
+                    "raw_bgra_sha1": capture.raw_bgra_sha1(noise_img),
+                    "size": [int(noise_img.width), int(noise_img.height)],
+                }
+            entries["baseline_source"] = baseline_source
+            return entries, None
+        except Exception as exc:
+            failed = True
+            self._log(f"WARNING lossless frame save failed: {type(exc).__name__}: {exc}")
+            return None, f"{type(exc).__name__}"
+        finally:
+            self._replay_stats["frames_written"] += written
+            if failed:
+                self._replay_stats["failures"] += 1
 
     # -- `--fast` rolling baseline (P4) --------------------------------------
     def _fast_signature(self, region, display=None) -> dict:
@@ -3132,6 +3202,7 @@ class ComputerUseServer:
         after_frame, after_img, after_clean, after_reason = self._shot(region, display)
         noise_clean = True
         noise_reason = None
+        noise_img = None
         if fast_hit is not None:
             # Live noise floor: one consecutive grab after the after-frame (no
             # injection between) — never the stale reused frame pair.
@@ -3216,10 +3287,25 @@ class ComputerUseServer:
         # cumulative count (a previous action's timeout is not this frame's cause).
         capture_timeouts = max(0, self._indicator_timeouts() - timeouts_before) if not clean else 0
 
-        frames = {
-            "before": self.audit.save_frame(before_img, action_id, "before"),
-            "after": self.audit.save_frame(after_img, action_id, "after"),
-        }
+        frames: dict = {}
+        lossless = None
+        lossless_error = None
+        if self._replay_lossless:
+            # CU_REPLAY_LOSSLESS=1: no lossy 960px JPEG evidence frames — the
+            # raw-size lossless PNGs ARE the evidence (replay recomputes every
+            # number from them).  Disk/privacy cost: 3 full-res PNGs per action.
+            lossless, lossless_error = self._save_lossless_frames(
+                action_id, first_img, before_img, after_img,
+                noise_img=noise_img,
+                baseline_source=(
+                    "after_vs_noise" if fast_hit is not None else "first_vs_before"
+                ),
+            )
+        else:
+            frames = {
+                "before": self.audit.save_frame(before_img, action_id, "before"),
+                "after": self.audit.save_frame(after_img, action_id, "after"),
+            }
 
         duration_ms = int(round((time.perf_counter() - started) * 1000))
         audit_row = {
@@ -3239,6 +3325,7 @@ class ComputerUseServer:
             "checks": checks,
             "capture_contaminated": not pixel_evidence_valid,
             "pixel_evidence_valid": pixel_evidence_valid,
+            "clean": bool(clean),
             "capture_timeouts": capture_timeouts,
             "capture_reason": reason,
             "focus": audit_mod.redact_focus(focus),
@@ -3249,6 +3336,11 @@ class ComputerUseServer:
             **risk_fields,
             **self._batch_audit_fields(),
         }
+        if lossless is not None:
+            audit_row["lossless"] = lossless
+        elif lossless_error:
+            audit_row["lossless_incomplete"] = True
+            audit_row["lossless_error"] = lossless_error
         if settle_interrupted:
             audit_row["settle_interrupted"] = True
         if target_window is not None:
@@ -3770,6 +3862,11 @@ class ComputerUseServer:
                 "enabled": bool(self._fast),
                 "last_reused": self._fast_last_reused,
                 "max_age_s": float(FAST_BASELINE_MAX_AGE_S),
+            },
+            "replay": {
+                "lossless": bool(self._replay_lossless),
+                "frames_written": int(self._replay_stats["frames_written"]),
+                "failures": int(self._replay_stats["failures"]),
             },
             "wait_events": (
                 self._win_events.snapshot()

@@ -87,6 +87,28 @@ def virtual_screen() -> dict:
     return {"x": int(mon["left"]), "y": int(mon["top"]), "w": int(mon["width"]), "h": int(mon["height"])}
 
 
+def _raw_bgra_bytes(image) -> bytes:
+    """Canonical raw BGRA bytes for a PIL image (the CU_REPLAY_LOSSLESS hash input).
+
+    The lossless replay PNG stores RGB; the alpha byte is not pixel evidence, so
+    it is fixed at 0.  The SAME helper runs online (audit `raw_bgra_sha1`) and in
+    scripts/replay.py (PNG reload -> BGRA -> sha1), which is what makes the
+    comparison byte-exact instead of depending on mss's alpha carrier.
+    Private on purpose: `raw_bgra_sha1` is the only public contract.
+    """
+    from PIL import Image
+
+    rgb = image.convert("RGB")
+    r, g, b = rgb.split()
+    alpha = Image.new("L", rgb.size, 0)
+    return Image.merge("RGBA", (b, g, r, alpha)).tobytes()
+
+
+def raw_bgra_sha1(image) -> str:
+    """sha1 over the canonical raw BGRA bytes — recorded per lossless frame."""
+    return hashlib.sha1(_raw_bgra_bytes(image)).hexdigest()
+
+
 def monitors() -> list[dict]:
     """One entry per physical monitor (index 1..N of mss), 0-based here."""
     out = []

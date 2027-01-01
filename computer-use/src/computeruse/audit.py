@@ -355,6 +355,9 @@ class AuditTrail:
             self._global_seq += 1
             row = dict(row)
             row.setdefault("global_seq", self._global_seq)
+            # Every row names the session run it belongs to (an explicit value
+            # from the caller — session-start/stop pass it — always wins).
+            row.setdefault("session_seq", int(self._session_seq))
             with line.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
                 fh.flush()
@@ -380,6 +383,25 @@ class AuditTrail:
                 img = img.resize((FRAME_MAX_WIDTH, max(1, int(img.height * ratio))), _resample())
             img.save(path, "JPEG", quality=FRAME_QUALITY, optimize=True)
             return str(path)
+        except Exception:
+            return None
+
+    def save_lossless_frame(self, image, action_id: str, kind: str) -> str | None:
+        """Raw-size lossless PNG for CU_REPLAY_LOSSLESS: frames/<seq6>-<kind>.png.
+
+        Returns the path RELATIVE to the session run dir (posix form) — exactly
+        what the audit row records.  A different name family from the 960px
+        JPEG evidence frames (a000001-before.jpg), so the two never collide and
+        replay never mistakes a lossy frame for a lossless one.
+        """
+        try:
+            seq = str(action_id)
+            if seq.startswith("a"):
+                seq = seq[1:]
+            name = f"{seq}-{kind}.png"
+            path = self._ensure("frames") / name
+            image.convert("RGB").save(path, "PNG")
+            return f"frames/{name}"
         except Exception:
             return None
 

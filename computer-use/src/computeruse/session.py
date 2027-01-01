@@ -25,6 +25,8 @@ import threading
 import time
 from ctypes import wintypes
 
+from . import native_input
+
 IDLE = "IDLE"
 STARTING = "STARTING"
 ACTIVE = "ACTIVE"
@@ -61,17 +63,13 @@ def _env_seconds(raw, default: float) -> float:
     return value
 
 
-def _env_flag(raw) -> bool:
-    return str(raw or "").strip().lower() in ("1", "true", "yes", "on")
-
-
 def session_env_settings(env: dict | None = None) -> dict:
     """The session knobs: CU_SESSION_IDLE_S (300), CU_SESSION_MAX_S (0), CU_SHARED."""
     source = os.environ if env is None else env
     return {
         "idle_timeout_s": _env_seconds(source.get("CU_SESSION_IDLE_S"), 300.0),
         "max_lifetime_s": _env_seconds(source.get("CU_SESSION_MAX_S"), 0.0),
-        "shared": _env_flag(source.get("CU_SHARED")),
+        "shared": native_input._env_flag(source.get("CU_SHARED"), False),
     }
 
 
